@@ -1,0 +1,26 @@
+[package]
+name = "hd"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Instant file search CLI for the hyperdrive-helper daemon (JSONL over a Unix socket)"
+readme = "README.md"
+keywords = ["search", "files", "cli", "locate", "find"]
+categories = ["command-line-utilities", "filesystem"]
+publish = false
+
+[[bin]]
+name = "hd"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
