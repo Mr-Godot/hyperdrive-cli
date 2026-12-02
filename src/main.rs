@@ -1,6 +1,8 @@
 #[cfg(unix)]
 mod client;
 mod format;
+#[cfg(unix)]
+mod grep;
 
 #[cfg(not(unix))]
 fn main() {
@@ -73,6 +75,8 @@ enum CommandMode {
     Help,
     Version,
     Doctor,
+    GrepHelp,
+    Grep(grep::GrepOpts),
     Find(SearchOpts),
     Sizes {
         paths: Vec<PathBuf>,
@@ -104,6 +108,7 @@ hd {VERSION} - instant file search (talks to hyperdrive-helper)
 
 USAGE:
   hd [FLAGS] <WORDS...> [DIR]    search names (all words must match)
+  hd g [FLAGS] <PATTERN> [DIR]   search file contents (= hd grep; 'hd g -h')
   hd recent [--since 5m] [DIR]   files changed or deleted recently
   hd sizes [DIR...]              folder size, file and folder counts
   hd status                      index root, coverage, entries
@@ -119,6 +124,7 @@ EXAMPLES:
   hd -H zshrc                      include dotfiles
   hd --size-min 1g -t f -L         big files, with size and age
   hd recent --since 10m -c         what changed here in the last 10 minutes
+  hd g -e rs 'fn main'             .rs files under the current dir containing 'fn main'
   hd -a -c parser                  compact JSON for LLM agents
   nvim \"$(hd --dmenu -e md | fzf)\" pipe into a picker
 
@@ -216,6 +222,12 @@ fn parse_args(args: &[String]) -> Result<CommandMode, String> {
         "-h" | "--help" | "help" => return Ok(CommandMode::Help),
         "-V" | "--version" | "version" => return Ok(CommandMode::Version),
         "doctor" => return Ok(CommandMode::Doctor),
+        "grep" | "g" => {
+            return Ok(match grep::parse_grep_args(&args[1..])? {
+                None => CommandMode::GrepHelp,
+                Some(opts) => CommandMode::Grep(opts),
+            });
+        }
         "info" | "status" => {
             let mut json = false;
             let mut agent = false;
@@ -621,6 +633,10 @@ fn unix_main() -> Result<(), String> {
             }
             return Ok(());
         }
+        CommandMode::GrepHelp => {
+            println!("{}", grep::GREP_HELP);
+            return Ok(());
+        }
         _ => {}
     }
 
@@ -629,7 +645,9 @@ fn unix_main() -> Result<(), String> {
     let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
 
     match mode {
-        CommandMode::Help | CommandMode::Version | CommandMode::Doctor => unreachable!(),
+        CommandMode::Help | CommandMode::Version | CommandMode::Doctor | CommandMode::GrepHelp => {
+            unreachable!()
+        }
         CommandMode::Info { json, agent } => {
             let reply = client.request(json!({"op": "info"}))?;
             if reply["ok"] != true {
@@ -827,6 +845,22 @@ fn unix_main() -> Result<(), String> {
             } else {
                 format::write_recent_output(&mut out, &reply, opts.json)
                     .map_err(|e| e.to_string())?;
+            }
+        }
+        CommandMode::Grep(opts) => {
+            let (req, need_hidden) = grep::build_grep_request(&opts);
+            if need_hidden {
+                client.ensure_hidden_ready(None)?;
+            }
+            let reply = client.request_waiting_for_base(req, !opts.no_wait)?;
+            if reply["ok"] != true {
+                return Err(grep::grep_error(&reply));
+            }
+            grep::write_grep_output(&mut out, &reply, &opts).map_err(|e| e.to_string())?;
+            if !opts.agent && !opts.json {
+                for note in grep::grep_notes(&reply) {
+                    eprintln!("hd: {note}");
+                }
             }
         }
         CommandMode::Find(opts) => {

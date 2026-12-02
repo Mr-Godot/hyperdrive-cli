@@ -1,15 +1,8 @@
 # hd: instant file search from the terminal
 
-`hd` finds files by name in under a millisecond. It is a small client. The index lives in `hyperdrive-helper`, a per-user daemon that keeps your home folder indexed and up to date. `hd` sends one JSON line over a Unix socket and prints the reply.
+`hd` finds files by name in under a millisecond, and searches file contents with `hd grep`. It is a small client. The index lives in `hyperdrive-helper`, a per-user daemon that keeps your home folder indexed and up to date. `hd` sends one JSON line over a Unix socket and prints the reply.
 
-`hd` has two dependencies (`serde_json`, `libc`) and works on Linux and macOS. This repository holds only the MIT client. `hyperdrive-helper` is distributed separately.
-
-## Build
-
-```sh
-cargo build --release
-install -m 755 target/release/hd ~/.local/bin/hd
-```
+`hd` has two dependencies (`serde_json`, `libc`) and works on Linux and macOS.
 
 ## Quickstart
 
@@ -41,11 +34,12 @@ On Linux, prefer systemd socket activation (see [systemd setup](#systemd-setup-l
 | # | Command | What it does |
 |---|---------|--------------|
 | 1 | `hd [FLAGS] <WORDS...> [DIR]` | Search file and folder names. |
-| 2 | `hd recent [--since 5m] [DIR]` | Files changed or deleted recently (default: last 5 minutes). |
-| 3 | `hd sizes [DIR...]` | Total size, file count and folder count of each folder (default: current folder). |
-| 4 | `hd status` | Helper pid, root, coverage, entry count, memory. `hd info` is the same. |
-| 5 | `hd doctor` | Checks the socket, the published endpoint, the helper binary and the live index. Never starts anything. Exits 1 when `hd` cannot work. |
-| 6 | `hd root [list\|add DIR\|rm DIR]` | List, add or remove indexed roots. |
+| 2 | `hd grep [FLAGS] <PATTERN> [DIR]` | Search file contents. `hd g` is the same. See [content search](#content-search-hd-grep). |
+| 3 | `hd recent [--since 5m] [DIR]` | Files changed or deleted recently (default: last 5 minutes). |
+| 4 | `hd sizes [DIR...]` | Total size, file count and folder count of each folder (default: current folder). |
+| 5 | `hd status` | Helper pid, root, coverage, entry count, memory. `hd info` is the same. |
+| 6 | `hd doctor` | Checks the socket, the published endpoint, the helper binary and the live index. Never starts anything. Exits 1 when `hd` cannot work. |
+| 7 | `hd root [list\|add DIR\|rm DIR]` | List, add or remove indexed roots. |
 
 ## Flags
 
@@ -104,6 +98,52 @@ hd sizes ~/Downloads ~/Videos           # folder totals in milliseconds
 hd -0 -e log --since 7d | xargs -0 ls -lh
 ```
 
+## Content search (hd grep)
+
+`hd grep` (or `hd g`) searches inside files. The index first picks the candidate files by name, extension, size, age and folder. Only those files are opened. Binary files, cloud-only placeholders (iCloud, OneDrive) and files over 4 MiB are skipped unless you ask for them.
+
+- The search folder is the current folder. Give another one as a trailing `DIR` or with `-d DIR`.
+- The pattern is literal text by default. `-E` makes it a regex. `-w` matches a whole word or identifier.
+- Case is smart by default: a lowercase pattern ignores case, a pattern with an uppercase letter does not. `-i` and `-s` force it.
+- Results are capped at 50 files and 10 matches per file. Use `-l` and `-m` to change the caps. A note on stderr tells you when results were cut.
+- Dotfiles and build folders are skipped by default. Add `-H` and `--include-artifacts` to search them.
+
+```sh
+hd g TODO                               # literal text under the current folder
+hd g -e rs 'fn main' ~/proj             # only .rs files under ~/proj
+hd g -E 'todo|fixme' -i                 # regex, ignore case
+hd g -w HelperClient                    # whole identifier, not a substring
+hd g -P alpha -P beta                   # lines with alpha or beta (up to 16 -P)
+hd g -C 2 -m 3 'panic!'                 # 2 lines of context, 3 matches per file
+hd g --files -0 TODO | xargs -0 nvim    # open every file that matches
+hd g --count -g '*.md' draft            # match count per file
+hd g --since 1d -e py import            # only files changed in the last day
+hd g -- -v                              # a pattern that starts with '-'
+```
+
+Default output groups matches by file:
+
+```text
+/home/me/proj/src/main.rs (2):
+  12:5: fn main() {
+  40:9: main_loop();
+```
+
+| # | Flag | Meaning |
+|---|------|---------|
+| 1 | `-F`, `-E`, `-w` (`--sym`) | Literal (default), regex, or whole word. |
+| 2 | `-P, --pattern PAT` | Extra literal pattern; any may match. Repeatable. |
+| 3 | `-S`, `-i`, `-s` | Smart case (default), ignore case, match case. |
+| 4 | `-e`, `-g`, `--not-glob`, `--name-is`, `--exclude WORD` | Same file filters as a name search. |
+| 5 | `--since T`, `--max-filesize SIZE` | Only files changed within T; skip files over SIZE (max 64m). |
+| 6 | `-H`, `--include-artifacts`, `--binary` | Also search dotfiles, build folders, binary files. |
+| 7 | `-l, -n, --limit N`, `-m, --max-count N`, `--offset N` | Max files (default 50), matches per file (default 10), paging. |
+| 8 | `-C, --context N`, `--max-columns N` | Context lines (0 to 10); clip lines to N chars. |
+| 9 | `--files`, `--count`, `-0` | Paths only, `path:count`, or NUL-separated paths. |
+| 10 | `-j`, `-a`, `--token-budget N` | Full JSON; compact agent JSON; agent reply cap in tokens. |
+
+If `hd grep` says the helper is too old, restart it so the updated binary runs (`pkill -x hyperdrive-helper`, or `systemctl --user restart hyperdrive-helper.service` on Linux).
+
 ## Agent mode for LLMs
 
 `-a` (or `--agent`) prints one compact JSON object. It is built to spend as few tokens as possible without losing information.
@@ -129,6 +169,14 @@ $ hd -a -c parser
 | 2 | `hd recent -a` | `b`, `m` (modified: `rel\tsize\tage`), `d` (deleted: `rel\tage`), `trunc`, `cov`, `us` |
 | 3 | `hd sizes -a` | `f` (`[path, size, files, folders]` or `[path, "err", message]`), `b` when there are several folders, `cov`, `us` |
 | 4 | `hd status -a` | `root`, `entries`, `cov`, `why`, `be` (backend) |
+| 5 | `hd grep -a` | `b`, `m` (total matches), `us`, `f` (`[rel, count, ["line:text", "line-context"]]`; `--files`: `[rel]`; `--count`: `[rel, count]`), `hm` (`[dir, matches, files]`), `trunc`, `cov` |
+
+`hd grep -a` defaults to 25 files, 3 matches per file, 160-char lines and a 1500-token reply. The helper escapes control and bidi characters in every line. It replaces matches in secret files (`.env`, `*.pem`, `id_rsa`, `.npmrc` and similar) with `<redacted-secret-file>`.
+
+```sh
+$ hd g -a -e rs unwrap
+{"b":"/home/me/proj/src","m":3,"us":1840,"f":[["main.rs",2,["12:let cfg = load().unwrap();","40:x.unwrap()"]],["lib.rs",1,["7:v.unwrap()"]]]}
+```
 
 ## Desktop and editor integration
 
