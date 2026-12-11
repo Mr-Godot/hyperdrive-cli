@@ -1,8 +1,8 @@
-# hd / hyp: instant file and content search from the terminal
+# hd: instant file search from the terminal
 
-`hd` (also installed as `hyp`) finds files by name in under a millisecond and searches file contents with `hyp grep` / `hd grep`. It is a small MIT-licensed client. The index lives in `hyperdrive-helper`, a per-user daemon that keeps your home folder indexed and up to date. The CLI sends one JSON line over a Unix socket (Linux, macOS) or a Windows Named Pipe (`\\.\pipe\hyperdrive-helper`) and prints the reply.
+`hd` finds files by name in under a millisecond. It is a small client. The index lives in `hyperdrive-helper`, a per-user daemon that keeps your home folder indexed and up to date. `hd` sends one JSON line over a Unix socket and prints the reply.
 
-`hd` / `hyp` depends only on `serde_json` (plus `libc` on Unix and `windows-sys` on Windows) with zero private crate dependencies, and runs on macOS, Linux, and Windows.
+`hd` has three dependencies (`serde_json`, `regex-lite` for the direct-scan fallback, `libc`) and works on Linux and macOS.
 
 ## Quickstart
 
@@ -34,12 +34,11 @@ On Linux, prefer systemd socket activation (see [systemd setup](#systemd-setup-l
 | # | Command | What it does |
 |---|---------|--------------|
 | 1 | `hd [FLAGS] <WORDS...> [DIR]` | Search file and folder names. |
-| 2 | `hd grep [FLAGS] <PATTERN> [DIR]` | Search file contents. `hd g` is the same. See [content search](#content-search-hd-grep). |
-| 3 | `hd recent [--since 5m] [DIR]` | Files changed or deleted recently (default: last 5 minutes). |
-| 4 | `hd sizes [DIR...]` | Total size, file count and folder count of each folder (default: current folder). |
-| 5 | `hd status` | Helper pid, root, coverage, entry count, memory. `hd info` is the same. |
-| 6 | `hd doctor` | Checks the socket, the published endpoint, the helper binary and the live index. Never starts anything. Exits 1 when `hd` cannot work. |
-| 7 | `hd root [list\|add DIR\|rm DIR\|content]` | List, add, or remove indexed roots, or manage the Tier 2 `.hdtri` content index (`on\|status\|rebuild\|off`). |
+| 2 | `hd recent [--since 5m] [DIR]` | Files changed or deleted recently (default: last 5 minutes). |
+| 3 | `hd sizes [DIR...]` | Total size, file count and folder count of each folder (default: current folder). `-b`/`--bytes` prints exact `<bytes>\t<path>` like `du -sb`; `-h`, `-s`, `-L`, `-a`, `-j` work before or after `sizes`. Bad flags exit 2. |
+| 4 | `hd status` | Helper pid, root, coverage, entry count, memory. `hd info` is the same. |
+| 5 | `hd doctor` | Checks the socket, the published endpoint, the helper binary and the live index. Never starts anything. Exits 1 when `hd` cannot work. |
+| 6 | `hd root [list\|add DIR\|rm DIR]` | List, add or remove indexed roots. |
 
 ## Flags
 
@@ -98,64 +97,22 @@ hd sizes ~/Downloads ~/Videos           # folder totals in milliseconds
 hd -0 -e log --since 7d | xargs -0 ls -lh
 ```
 
-## Content search (hyp grep / hd grep)
+## Content search (`hd g`)
 
-`hyp grep` / `hd grep` (or `hyp g` / `hd g`, or `--grep`) searches inside files using metadata pruning (Tier 1) and an optional `.hdtri` trigram index (Tier 2). The index first picks candidate files by name, extension, size, age, and folder, and opens only surviving files. Binary files, cloud-only placeholders (iCloud, OneDrive), and files over 4 MiB are skipped unless you ask for them.
+`hd g PATTERN [PATH...]` searches file contents. Highlights:
 
-Enable or manage the Tier 2 `.hdtri` trigram index for sub-millisecond rare content queries:
+- Patterns with an unescaped `|`, `\b`, `\s`, `\d`, `\w` (and their uppercase forms), `.*`, `.+`, a leading `^` or a trailing `$` switch to regex by themselves. Plain punctuation (`foo.rs`, `Vec<u8>`, `a::b`) stays literal. `-F`, `-E`, `-w` or `-P` turn this off. An automatic regex that does not compile is retried as text.
+- grep flags: `-v` (invert), `-L` (files without a match), `-o` (only the match), `-x` (whole line), `-A N`, `-B N`, `-C N`, `-h`/`--no-filename`, `-c`, `-l`, `-q`, `--stats` (summary on stderr). `hd g -h` alone prints help.
+- `-e VALUE` is an extension when a pattern is also given and every value reads as one (`hd g -e rs 'fn main' src/`); otherwise it is a POSIX pattern (`hd g -rn -e 'fn main' src/`, `hd g -e alpha -e beta src/`).
+- `-j` and `-a` replies carry `total_matching_files`, the full count even when `-N` cuts the list.
+- Paths the index does not serve (for example `/tmp`, an excluded folder), or no running helper, are searched directly (Tier 0) with the same rules: dotfiles and build folders skipped unless asked for, binary and large files skipped, and credential files redacted in `-a` mode. `HYPERDRIVE_TIER0=1` forces this; `HYPERDRIVE_NO_TIER0=1` turns it off.
+- `-v` and `-L` never use the Tier 2 trigram index, because it can only prove that a file may contain a match.
 
-```sh
-hyp root content on [DIR]        # build and enable .hdtri for DIR (or primary root)
-hyp root content status [DIR]    # show doc/trigram counts, size, and dirty count
-hyp root content rebuild [DIR]   # force a full rebuild
-hyp root content off [DIR]       # disable and remove .hdtri
-```
+## Agent setup and install
 
-- Accepts up to 16 scopes as trailing `PATH...` arguments or `-d DIR` (defaults to the current folder).
-- Supports POSIX `grep` and `rg` drop-in flags (`-r`, `-n`, `-H`, `-rn`, `-l`, `-c`, `-q`, `--include`, `--exclude-dir`, `-t`).
-- The pattern is literal text by default. `-E` makes it a regex. `-w` matches a whole word or identifier.
-- Case is smart by default: a lowercase pattern ignores case, a pattern with an uppercase letter does not. `-i` and `-s` force it.
-- Results are capped at 50 files (`-M` / `--max-files`) and 10 matches per file (`-m`). A note on stderr tells you when results were cut.
-- Dotfiles and build folders are skipped by default. Add `--hidden` (or `-.`) and `--include-artifacts` to search them.
+`hd setup` (or `hyp setup --agents`) registers `hyperdrive-mcp` with every detected AI coding agent (27 supported: claude, claude-desktop, agy, gemini, grok, hermes, openclaw, omp, pi, opencode, codex, cursor, windsurf, zed, copilot, cline, roo-code, kilo, continue, goose, amp, kiro, qwen, droid, devin, qoder, kimi). It is idempotent and keeps existing settings. `--all` configures every agent, `--agent SLUG` picks some, `--dry-run` writes nothing, `--json` prints a summary, `--content-index` also turns on the Tier 2 content index in the running helper. It also creates the missing `hd`/`hyp` sibling link next to the binary when it can.
 
-```sh
-hyp g TODO                                # literal text under the current folder
-hyp g -rn -e rs 'fn main' ~/proj          # POSIX -rn style, only .rs files under ~/proj
-hyp g -t rust 'fn main' ~/proj            # rg-style type filter (-t rust, -t py, -t ts)
-hyp g -E 'todo|fixme' -i                  # regex, ignore case
-hyp g -w HelperClient                     # whole identifier, not a substring
-hyp g -P alpha -P beta                    # lines with alpha or beta (up to 16 -P)
-hyp g -C 2 -m 3 'panic!'                  # 2 lines of context, 3 matches per file
-hyp g -l -0 TODO | xargs -0 nvim          # matching file paths only (POSIX -l)
-hyp g -c -g '*.md' draft                  # match count per file (POSIX -c)
-hyp g -q 'secret_guard' src && echo hit   # quiet exit-status mode (0=match, 1=none)
-hyp g --since 1d -e py import             # only files changed in the last day
-hyp g -- -v                               # a pattern that starts with '-'
-```
-
-Default output groups matches by file on a TTY, and switches to `path:line:text` automatically when piped:
-
-```text
-/home/me/proj/src/main.rs (2):
-  12:5: fn main() {
-  40:9: main_loop();
-```
-
-| # | Flag | Meaning |
-|---|------|---------|
-| 1 | `-F`, `-E`, `-w` (`--sym`) | Literal (default), regex, or whole word. |
-| 2 | `-P, --pattern PAT` | Extra literal pattern; any may match. Repeatable. |
-| 3 | `-S`, `-i`, `-s` | Smart case (default), ignore case, match case. |
-| 4 | `-e`, `-t`, `-g`, `--include`, `--not-glob`, `--name-is`, `--exclude`, `--exclude-dir` | File extension, language type, glob, and folder filters. |
-| 5 | `--since T`, `--max-filesize SIZE` | Only files changed within T; skip files over SIZE (max 64m). |
-| 6 | `--hidden` (`-.`), `--include-artifacts`, `--binary` | Also search dotfiles, build folders, binary files. |
-| 7 | `-M, --max-files N`, `-m, --max-count N`, `--offset N` | Max files (default 50), matches per file (default 10), paging. |
-| 8 | `-C, --context N`, `--max-columns N` | Context lines (0 to 10); clip lines to N chars. |
-| 9 | `-l` (`--files`), `-c` (`--count`), `-q` (`--quiet`), `-0` | Paths only, `path:count`, exit-code only, or NUL-separated paths. |
-| 10 | `-r`, `-n`, `-H` | Accepted as POSIX `grep -rnH` compatibility no-ops (recursive with line numbers and filenames). |
-| 11 | `-j`, `-a`, `--token-budget N` | Full JSON; compact agent JSON; agent reply cap in tokens. |
-
-If `hyp grep` says the helper is too old, restart it so the updated binary runs (`pkill -x hyperdrive-helper`, `systemctl --user restart hyperdrive-helper.service` on Linux, or restart FastFinder on macOS/Windows).
+`apps/hd/install.sh` (macOS and Linux) and `apps/hd/install.ps1` (Windows) copy `hyp`, `hd`, `hyperdrive-helper` and `hyperdrive-mcp` into `~/.local/bin` (Windows: `%LOCALAPPDATA%\FastFinder\bin`), add it to `PATH`, then run `hyp setup --agents`.
 
 ## Agent mode for LLMs
 
@@ -182,14 +139,6 @@ $ hd -a -c parser
 | 2 | `hd recent -a` | `b`, `m` (modified: `rel\tsize\tage`), `d` (deleted: `rel\tage`), `trunc`, `cov`, `us` |
 | 3 | `hd sizes -a` | `f` (`[path, size, files, folders]` or `[path, "err", message]`), `b` when there are several folders, `cov`, `us` |
 | 4 | `hd status -a` | `root`, `entries`, `cov`, `why`, `be` (backend) |
-| 5 | `hd grep -a` | `b`, `m` (total matches), `us`, `f` (`[rel, count, ["line:text", "line-context"]]`; `--files`: `[rel]`; `--count`: `[rel, count]`), `hm` (`[dir, matches, files]`), `trunc`, `cov` |
-
-`hd grep -a` defaults to 25 files, 3 matches per file, 160-char lines and a 1500-token reply. The helper escapes control and bidi characters in every line. It replaces matches in secret files (`.env`, `*.pem`, `id_rsa`, `.npmrc` and similar) with `<redacted-secret-file>`.
-
-```sh
-$ hd g -a -e rs unwrap
-{"b":"/home/me/proj/src","m":3,"us":1840,"f":[["main.rs",2,["12:let cfg = load().unwrap();","40:x.unwrap()"]],["lib.rs",1,["7:v.unwrap()"]]]}
-```
 
 ## Desktop and editor integration
 
@@ -283,16 +232,16 @@ systemctl --user enable --now hyperdrive-helper.socket
 hd doctor
 ```
 
-## How hd / hyp finds the helper
+## How hd finds the helper
 
-`hd` / `hyp` tries these in order and uses the first that answers:
+`hd` tries these in order and uses the first that answers:
 
-1. `$HYPERDRIVE_SOCK`, when set (Unix socket path, or `\\.\pipe\...` on Windows). It does not fall back if it fails.
-2. On Linux/macOS: `$XDG_RUNTIME_DIR/hyperdrive/hyperdrive.sock` (or `/tmp/hyperdrive-$UID/hyperdrive.sock`), then the endpoint published in `hyperdrive-endpoint.json` (macOS `_CS_DARWIN_USER_CACHE_DIR` / `FastFinder` cache or `~/.cache/ca.talk2me.fastfinder/`).
-3. On Windows: the Named Pipe published in `%LOCALAPPDATA%\FastFinder\Cache\hyperdrive-endpoint.json`, then the default `\\.\pipe\hyperdrive-helper` Named Pipe.
-4. Otherwise it starts `hyperdrive-helper` itself: `$HYPERDRIVE_HELPER`, then beside the CLI binary, then `FastFinder.app` (macOS) / `PATH` / `/usr/local/bin` / `/usr/bin`.
+1. `$HYPERDRIVE_SOCK`, when set. `hd` does not fall back if it fails.
+2. `$XDG_RUNTIME_DIR/hyperdrive/hyperdrive.sock` (or `/tmp/hyperdrive-$UID/hyperdrive.sock` without `XDG_RUNTIME_DIR`).
+3. The endpoint published in `~/.cache/ca.talk2me.fastfinder/hyperdrive-endpoint.json` by a running helper (for example the FastFinder app on macOS).
+4. Otherwise it starts `hyperdrive-helper` itself: `$HYPERDRIVE_HELPER`, then the folder of `hd`, then `PATH`, then `/usr/local/bin` and `/usr/bin`.
 
-The client verifies same-user socket ownership on Unix and server PID identity on Windows Named Pipes.
+`hd` refuses a socket owned by another user.
 
 ## Troubleshooting
 

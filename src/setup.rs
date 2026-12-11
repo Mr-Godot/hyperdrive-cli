@@ -1,0 +1,2658 @@
+//! `hyp setup`: registers Hyperdrive (`hyperdrive-mcp`, plus native `hyp` tools for Pi and
+//! Oh-My-Pi) in the configuration of 27 AI coding agents on macOS, Linux and Windows.
+//!
+//! Port of `hyp-agent-setup.py`. Safe by default: only agents whose binary or config directory
+//! exists are touched (unless `--all` or `--agent SLUG`), existing settings and other MCP
+//! servers are preserved, and every write is atomic (temporary file plus rename).
+//!
+//! JSON configs are parsed and re-serialized with an order-preserving model that mirrors Python's
+//! `json.loads` / `json.dumps(indent=2)` (insertion order, `ensure_ascii`), so user files keep
+//! their key order.
+
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+/// The 27 supported agents, in the order they are configured and reported.
+pub const AGENT_SLUGS: [&str; 27] = [
+    "claude",
+    "claude-desktop",
+    "agy",
+    "gemini",
+    "grok",
+    "hermes",
+    "openclaw",
+    "omp",
+    "pi",
+    "opencode",
+    "codex",
+    "cursor",
+    "windsurf",
+    "zed",
+    "copilot",
+    "cline",
+    "roo-code",
+    "kilo",
+    "continue",
+    "goose",
+    "amp",
+    "kiro",
+    "qwen",
+    "droid",
+    "devin",
+    "qoder",
+    "kimi",
+];
+
+/// Extra accepted `--agent` spellings.
+const SLUG_ALIASES: [&str; 1] = ["oh-my-pi"];
+
+pub const STATUS_UPDATED: &str = "updated";
+pub const STATUS_ALREADY: &str = "already_configured";
+pub const STATUS_SKIPPED: &str = "skipped_not_installed";
+
+/// Environment variables the setup reads (snapshotted once into [`SetupEnv`]).
+const ENV_KEYS: [&str; 16] = [
+    "CLAUDE_CONFIG_DIR",
+    "XDG_CONFIG_HOME",
+    "ANTIGRAVITY_CLI_CONFIG_DIR",
+    "GROK_HOME",
+    "HERMES_HOME",
+    "PI_CONFIG_DIR",
+    "PI_CODING_AGENT_DIR",
+    "CODEX_HOME",
+    "CURSOR_CONFIG_DIR",
+    "COPILOT_HOME",
+    "QWEN_HOME",
+    "QODER_CONFIG_DIR",
+    "KIMI_CODE_HOME",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PATHEXT",
+];
+
+const MCP_PLACEHOLDER: &str = "hyperdrive-mcp";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SetupOpts {
+    pub all: bool,
+    pub agents: Vec<String>,
+    pub content_index: bool,
+    pub dry_run: bool,
+    pub json: bool,
+}
+
+/// Parses the arguments after the word `setup`. `Ok(None)` means print help.
+pub fn parse_setup_args(args: &[String]) -> Result<Option<SetupOpts>, String> {
+    let mut opts = SetupOpts::default();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-h" | "--help" => return Ok(None),
+            "--agents" => {}
+            "--all" => opts.all = true,
+            "--content-index" => opts.content_index = true,
+            "--dry-run" => opts.dry_run = true,
+            "--json" => opts.json = true,
+            "--agent" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Err("setup: --agent needs a SLUG".into());
+                };
+                opts.agents.push(validate_slug(v)?);
+            }
+            _ if a.starts_with("--agent=") => {
+                opts.agents.push(validate_slug(&a["--agent=".len()..])?);
+            }
+            _ => {
+                return Err(format!(
+                    "setup: unknown argument '{a}' (see 'setup --help')"
+                ));
+            }
+        }
+        i += 1;
+    }
+    Ok(Some(opts))
+}
+
+fn validate_slug(raw: &str) -> Result<String, String> {
+    let slug = raw.trim().to_ascii_lowercase();
+    if AGENT_SLUGS.contains(&slug.as_str()) || SLUG_ALIASES.contains(&slug.as_str()) {
+        Ok(slug)
+    } else {
+        Err(format!(
+            "setup: unknown agent '{raw}'; valid: {}, {}",
+            AGENT_SLUGS.join(", "),
+            SLUG_ALIASES.join(", ")
+        ))
+    }
+}
+
+pub fn print_setup_help(prog: &str) {
+    println!(
+        "\
+{prog} setup: register Hyperdrive with AI coding agents
+
+USAGE:
+  {prog} setup [--agents] [--all | --agent SLUG...] [--content-index] [--dry-run] [--json]
+
+Adds the hyperdrive MCP server (and native hyp tools for Pi and Oh-My-Pi) to every
+detected agent's config. Idempotent: other settings and MCP servers are preserved.
+
+FLAGS:
+  --agents           configure detected agents (the default action)
+  --all              also create configs for agents that are not installed
+  --agent SLUG       configure only this agent (repeatable, also --agent=SLUG)
+  --content-index    also ask the helper to turn on the Tier 2 content index
+  --dry-run          report planned changes without writing anything
+  --json             print a machine-readable JSON summary
+  -h, --help         show this help
+
+AGENTS:
+  {}
+
+ENVIRONMENT:
+  HYPERDRIVE_MCP     path to hyperdrive-mcp (default: next to {prog}, then
+                     ~/bin, ~/.local/bin, FastFinder.app, /usr/local/bin, PATH)",
+        AGENT_SLUGS.join(", ")
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Environment snapshot
+// ---------------------------------------------------------------------------------------------
+
+/// Python `platform.system()` branches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostOs {
+    MacOs,
+    Windows,
+    Other,
+}
+
+impl HostOs {
+    pub fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            HostOs::MacOs
+        } else if cfg!(windows) {
+            HostOs::Windows
+        } else {
+            HostOs::Other
+        }
+    }
+}
+
+/// Everything the setup reads from the process environment, so the core is testable.
+#[derive(Debug, Clone)]
+pub struct SetupEnv {
+    pub os: HostOs,
+    pub home: PathBuf,
+    pub xdg_config: PathBuf,
+    /// Relevant environment variables (see `ENV_KEYS`). Empty values count as unset.
+    pub vars: HashMap<String, String>,
+    /// `PATH` entries, used like `shutil.which`.
+    pub path_dirs: Vec<PathBuf>,
+    /// System bin dirs probed by `has_bin` (`/opt/homebrew/bin`, `/usr/local/bin`).
+    pub system_bin_dirs: Vec<PathBuf>,
+    pub hyp_bin: String,
+    pub mcp_bin: String,
+}
+
+impl SetupEnv {
+    /// Snapshot of the real process environment, with empty binary paths.
+    pub fn from_process() -> Result<Self, String> {
+        let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let home = env::var_os(home_var)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| format!("setup: {home_var} is not set"))?;
+        let mut vars = HashMap::new();
+        for key in ENV_KEYS {
+            if let Some(v) = env::var_os(key) {
+                vars.insert(key.to_owned(), v.to_string_lossy().into_owned());
+            }
+        }
+        let xdg_config = vars
+            .get("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        let path_dirs = match env::var_os("PATH") {
+            Some(p) => env::split_paths(&p)
+                .filter(|d| !d.as_os_str().is_empty())
+                .collect(),
+            None if cfg!(unix) => vec![PathBuf::from("/bin"), PathBuf::from("/usr/bin")],
+            None => Vec::new(),
+        };
+        Ok(SetupEnv {
+            os: HostOs::current(),
+            home,
+            xdg_config,
+            vars,
+            path_dirs,
+            system_bin_dirs: vec![
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+            ],
+            hyp_bin: String::new(),
+            mcp_bin: String::new(),
+        })
+    }
+
+    fn var(&self, key: &str) -> Option<&str> {
+        self.vars
+            .get(key)
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())
+    }
+
+    fn dir_var(&self, key: &str, default: PathBuf) -> PathBuf {
+        self.var(key).map(PathBuf::from).unwrap_or(default)
+    }
+
+    /// `has_bin` from the Python script: fixed extra dirs, then a PATH lookup.
+    fn has_bin(&self, name: &str) -> bool {
+        let home = &self.home;
+        let extra = [
+            home.join(".local").join("bin"),
+            home.join(".bun").join("bin"),
+            home.join("bin"),
+            home.join(".grok").join("bin"),
+        ];
+        extra
+            .iter()
+            .chain(self.system_bin_dirs.iter())
+            .any(|d| is_exec_file(&d.join(name)))
+            || self.which(name).is_some()
+    }
+
+    /// `shutil.which` over `path_dirs` (PATHEXT aware on Windows).
+    fn which(&self, name: &str) -> Option<PathBuf> {
+        let candidates: Vec<String> = if cfg!(windows) {
+            let pathext = self
+                .var("PATHEXT")
+                .unwrap_or(".COM;.EXE;.BAT;.CMD;.VBS;.JS;.WS;.MSC");
+            let exts: Vec<&str> = pathext.split(';').filter(|e| !e.is_empty()).collect();
+            let lower = name.to_ascii_lowercase();
+            if exts
+                .iter()
+                .any(|e| lower.ends_with(&e.to_ascii_lowercase()))
+            {
+                vec![name.to_owned()]
+            } else {
+                exts.iter().map(|e| format!("{name}{e}")).collect()
+            }
+        } else {
+            vec![name.to_owned()]
+        };
+        for dir in &self.path_dirs {
+            for cand in &candidates {
+                let p = dir.join(cand);
+                if is_exec_nondir(&p) {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(unix)]
+fn access_ok(path: &Path, mode: libc::c_int) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c` is a valid NUL-terminated path for the duration of the call.
+    unsafe { libc::access(c.as_ptr(), mode) == 0 }
+}
+
+/// `os.access(p, os.X_OK)` (always true on Windows, like Python).
+#[cfg(unix)]
+fn x_ok(path: &Path) -> bool {
+    access_ok(path, libc::X_OK)
+}
+
+#[cfg(not(unix))]
+fn x_ok(_path: &Path) -> bool {
+    true
+}
+
+/// `p.is_file() and os.access(p, os.X_OK)`.
+fn is_exec_file(path: &Path) -> bool {
+    path.is_file() && x_ok(path)
+}
+
+/// `shutil.which` access check: exists, executable, not a directory.
+fn is_exec_nondir(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| !m.is_dir()) && x_ok(path)
+}
+
+fn exe_name(stem: &str) -> String {
+    if cfg!(windows) {
+        format!("{stem}.exe")
+    } else {
+        stem.to_owned()
+    }
+}
+
+/// `detect_binaries` search dirs.
+fn bin_search_dirs(env: &SetupEnv) -> Vec<PathBuf> {
+    let mut dirs = vec![
+        env.home.join("bin"),
+        env.home.join(".local").join("bin"),
+        PathBuf::from("/Applications/FastFinder.app/Contents/MacOS"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if cfg!(windows)
+        && let Some(local) = env.var("LOCALAPPDATA")
+    {
+        dirs.insert(0, Path::new(local).join("Programs").join("FastFinder"));
+        dirs.insert(1, Path::new(local).join("FastFinder").join("bin"));
+    }
+    dirs
+}
+
+fn is_hd_or_hyp(exe: &Path) -> bool {
+    exe.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("hd") || s.eq_ignore_ascii_case("hyp"))
+}
+
+/// The running `hd`/`hyp`, else the Python search order, else PATH.
+fn detect_hyp_bin(env: &SetupEnv, exe: Option<&Path>) -> String {
+    if let Some(exe) = exe
+        && is_hd_or_hyp(exe)
+    {
+        return exe.to_string_lossy().into_owned();
+    }
+    let names = [exe_name("hyp"), exe_name("hd")];
+    for dir in bin_search_dirs(env) {
+        for n in &names {
+            let cand = dir.join(n);
+            if is_exec_file(&cand) {
+                return cand.to_string_lossy().into_owned();
+            }
+        }
+    }
+    env.which("hyp")
+        .or_else(|| env.which("hd"))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// `HYPERDRIVE_MCP`, then next to the running exe, then the Python search order, then PATH.
+fn detect_mcp_bin(
+    env: &SetupEnv,
+    exe: Option<&Path>,
+    override_var: Option<&str>,
+) -> Option<String> {
+    if let Some(v) = override_var.filter(|v| !v.is_empty()) {
+        return Some(v.to_owned());
+    }
+    let name = exe_name("hyperdrive-mcp");
+    if let Some(dir) = exe.and_then(Path::parent) {
+        let cand = dir.join(&name);
+        if is_exec_file(&cand) {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    for dir in bin_search_dirs(env) {
+        let cand = dir.join(&name);
+        if is_exec_file(&cand) {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    env.which("hyperdrive-mcp")
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Order-preserving JSON (Python json.loads / json.dumps(indent=2) semantics)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum J {
+    Null,
+    Bool(bool),
+    /// Raw number token, written back verbatim.
+    Num(String),
+    Str(String),
+    Arr(Vec<J>),
+    Obj(Vec<(String, J)>),
+}
+
+impl PartialEq for J {
+    /// Python equality: dicts compare without regard to key order, numbers by value.
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (J::Null, J::Null) => true,
+            (J::Bool(a), J::Bool(b)) => a == b,
+            (J::Num(a), J::Num(b)) => {
+                a == b || matches!((a.parse::<f64>(), b.parse::<f64>()), (Ok(x), Ok(y)) if x == y)
+            }
+            (J::Str(a), J::Str(b)) => a == b,
+            (J::Arr(a), J::Arr(b)) => a == b,
+            (J::Obj(a), J::Obj(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .all(|(k, v)| b.iter().any(|(k2, v2)| k == k2 && v == v2))
+            }
+            _ => false,
+        }
+    }
+}
+
+fn js(s: &str) -> J {
+    J::Str(s.to_owned())
+}
+
+fn jobj(pairs: Vec<(&str, J)>) -> J {
+    J::Obj(pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+}
+
+fn obj_get<'a>(obj: &'a [(String, J)], key: &str) -> Option<&'a J> {
+    obj.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+/// `d[key] = value`: replaces in place (keeping position) or appends.
+fn obj_set(obj: &mut Vec<(String, J)>, key: &str, value: J) {
+    if let Some(slot) = obj.iter_mut().find(|(k, _)| k == key) {
+        slot.1 = value;
+    } else {
+        obj.push((key.to_owned(), value));
+    }
+}
+
+const MAX_JSON_DEPTH: usize = 512;
+
+struct JsonParser<'a> {
+    b: &'a [u8],
+    s: &'a str,
+    i: usize,
+    depth: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn err<T>(&self, msg: &str) -> Result<T, String> {
+        let line = 1 + self.b[..self.i.min(self.b.len())]
+            .iter()
+            .filter(|&&c| c == b'\n')
+            .count();
+        Err(format!("{msg} at line {line} (byte {})", self.i))
+    }
+
+    fn ws(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\n' | b'\r') {
+            self.i += 1;
+        }
+    }
+
+    fn eat(&mut self, lit: &str) -> bool {
+        if self.s[self.i..].starts_with(lit) {
+            self.i += lit.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn value(&mut self) -> Result<J, String> {
+        self.ws();
+        let Some(&c) = self.b.get(self.i) else {
+            return self.err("expecting value");
+        };
+        match c {
+            b'"' => Ok(J::Str(self.string()?)),
+            b'{' => self.object(),
+            b'[' => self.array(),
+            b'n' if self.eat("null") => Ok(J::Null),
+            b't' if self.eat("true") => Ok(J::Bool(true)),
+            b'f' if self.eat("false") => Ok(J::Bool(false)),
+            b'N' if self.eat("NaN") => Ok(J::Num("NaN".into())),
+            b'I' if self.eat("Infinity") => Ok(J::Num("Infinity".into())),
+            b'-' if self.s[self.i..].starts_with("-Infinity") => {
+                self.i += "-Infinity".len();
+                Ok(J::Num("-Infinity".into()))
+            }
+            b'-' | b'0'..=b'9' => self.number(),
+            _ => self.err("expecting value"),
+        }
+    }
+
+    fn digits(&mut self) -> usize {
+        let start = self.i;
+        while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+            self.i += 1;
+        }
+        self.i - start
+    }
+
+    /// `-?(?:0|[1-9]\d*)(\.\d+)?([eE][-+]?\d+)?`
+    fn number(&mut self) -> Result<J, String> {
+        let start = self.i;
+        if self.b[self.i] == b'-' {
+            self.i += 1;
+        }
+        match self.b.get(self.i) {
+            Some(b'0') => self.i += 1,
+            Some(b'1'..=b'9') => {
+                self.digits();
+            }
+            _ => {
+                self.i = start;
+                return self.err("expecting value");
+            }
+        }
+        if self.b.get(self.i) == Some(&b'.') {
+            let save = self.i;
+            self.i += 1;
+            if self.digits() == 0 {
+                self.i = save;
+            }
+        }
+        if matches!(self.b.get(self.i), Some(b'e' | b'E')) {
+            let save = self.i;
+            self.i += 1;
+            if matches!(self.b.get(self.i), Some(b'+' | b'-')) {
+                self.i += 1;
+            }
+            if self.digits() == 0 {
+                self.i = save;
+            }
+        }
+        Ok(J::Num(py_number_text(&self.s[start..self.i])))
+    }
+
+    fn hex4(&mut self) -> Result<u32, String> {
+        let Some(h) = self.s.get(self.i..self.i + 4) else {
+            return self.err("invalid \\uXXXX escape");
+        };
+        let Ok(v) = u32::from_str_radix(h, 16) else {
+            return self.err("invalid \\uXXXX escape");
+        };
+        if !h.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return self.err("invalid \\uXXXX escape");
+        }
+        self.i += 4;
+        Ok(v)
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        self.i += 1; // opening quote
+        let mut out = String::new();
+        loop {
+            let run = self.i;
+            while self.i < self.b.len() && !matches!(self.b[self.i], b'"' | b'\\' | 0..=0x1f) {
+                self.i += 1;
+            }
+            out.push_str(&self.s[run..self.i]);
+            match self.b.get(self.i) {
+                None => return self.err("unterminated string"),
+                Some(b'"') => {
+                    self.i += 1;
+                    return Ok(out);
+                }
+                Some(b'\\') => {
+                    self.i += 1;
+                    let Some(&e) = self.b.get(self.i) else {
+                        return self.err("unterminated string");
+                    };
+                    self.i += 1;
+                    match e {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let mut cp = self.hex4()?;
+                            if (0xD800..0xDC00).contains(&cp) && self.s[self.i..].starts_with("\\u")
+                            {
+                                let save = self.i;
+                                self.i += 2;
+                                let lo = self.hex4()?;
+                                if (0xDC00..0xE000).contains(&lo) {
+                                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                } else {
+                                    self.i = save;
+                                }
+                            }
+                            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                        }
+                        _ => {
+                            self.i -= 1;
+                            return self.err("invalid escape");
+                        }
+                    }
+                }
+                Some(_) => return self.err("invalid control character in string"),
+            }
+        }
+    }
+
+    fn enter(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return self.err("nesting too deep");
+        }
+        Ok(())
+    }
+
+    fn object(&mut self) -> Result<J, String> {
+        self.enter()?;
+        self.i += 1;
+        let mut pairs: Vec<(String, J)> = Vec::new();
+        self.ws();
+        if self.b.get(self.i) == Some(&b'}') {
+            self.i += 1;
+            self.depth -= 1;
+            return Ok(J::Obj(pairs));
+        }
+        loop {
+            self.ws();
+            if self.b.get(self.i) != Some(&b'"') {
+                return self.err("expecting property name enclosed in double quotes");
+            }
+            let key = self.string()?;
+            self.ws();
+            if self.b.get(self.i) != Some(&b':') {
+                return self.err("expecting ':' delimiter");
+            }
+            self.i += 1;
+            let v = self.value()?;
+            obj_set(&mut pairs, &key, v);
+            self.ws();
+            match self.b.get(self.i) {
+                Some(b',') => self.i += 1,
+                Some(b'}') => {
+                    self.i += 1;
+                    self.depth -= 1;
+                    return Ok(J::Obj(pairs));
+                }
+                _ => return self.err("expecting ',' delimiter"),
+            }
+        }
+    }
+
+    fn array(&mut self) -> Result<J, String> {
+        self.enter()?;
+        self.i += 1;
+        let mut items = Vec::new();
+        self.ws();
+        if self.b.get(self.i) == Some(&b']') {
+            self.i += 1;
+            self.depth -= 1;
+            return Ok(J::Arr(items));
+        }
+        loop {
+            items.push(self.value()?);
+            self.ws();
+            match self.b.get(self.i) {
+                Some(b',') => self.i += 1,
+                Some(b']') => {
+                    self.i += 1;
+                    self.depth -= 1;
+                    return Ok(J::Arr(items));
+                }
+                _ => return self.err("expecting ',' delimiter"),
+            }
+        }
+    }
+}
+
+/// How Python re-renders a parsed JSON number token: ints verbatim (`-0` becomes `0`), floats
+/// with `float.__repr__` (`1.50` -> `1.5`, `1e5` -> `100000.0`, `1e16` -> `1e+16`).
+fn py_number_text(raw: &str) -> String {
+    if !raw.contains(['.', 'e', 'E']) {
+        return if raw == "-0" { "0".into() } else { raw.into() };
+    }
+    let Ok(f) = raw.parse::<f64>() else {
+        return raw.into();
+    };
+    py_float_repr(f)
+}
+
+fn py_float_repr(f: f64) -> String {
+    if f.is_nan() {
+        return "NaN".into();
+    }
+    if f.is_infinite() {
+        return if f > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
+    let sign = if f.is_sign_negative() { "-" } else { "" };
+    // Shortest round-trip digits: "d[.ddd]e<exp>".
+    let sci = format!("{:e}", f.abs());
+    let (mant, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let digits: String = mant.chars().filter(char::is_ascii_digit).collect();
+    if (-4..16).contains(&exp) {
+        let point = exp + 1; // digits before the decimal point
+        let (int_part, frac_part) = if point <= 0 {
+            (
+                "0".to_owned(),
+                format!("{}{digits}", "0".repeat((-point) as usize)),
+            )
+        } else if point as usize >= digits.len() {
+            (
+                format!("{digits}{}", "0".repeat(point as usize - digits.len())),
+                String::new(),
+            )
+        } else {
+            (
+                digits[..point as usize].to_owned(),
+                digits[point as usize..].to_owned(),
+            )
+        };
+        let frac = if frac_part.is_empty() {
+            "0".to_owned()
+        } else {
+            frac_part
+        };
+        format!("{sign}{int_part}.{frac}")
+    } else {
+        let mantissa = if digits.len() > 1 {
+            format!("{}.{}", &digits[..1], &digits[1..])
+        } else {
+            digits
+        };
+        let esign = if exp < 0 { '-' } else { '+' };
+        format!("{sign}{mantissa}e{esign}{:02}", exp.abs())
+    }
+}
+
+fn parse_json(s: &str) -> Result<J, String> {
+    let mut p = JsonParser {
+        b: s.as_bytes(),
+        s,
+        i: 0,
+        depth: 0,
+    };
+    let v = p.value()?;
+    p.ws();
+    if p.i != p.b.len() {
+        return p.err("extra data");
+    }
+    Ok(v)
+}
+
+/// `json.dumps(s)` with `ensure_ascii=True`.
+fn py_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    push_json_str(&mut out, s);
+    out
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            ' '..='~' => out.push(c),
+            _ => {
+                let mut buf = [0u16; 2];
+                for unit in c.encode_utf16(&mut buf) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+        }
+    }
+    out.push('"');
+}
+
+fn push_indent(out: &mut String, n: usize) {
+    out.extend(std::iter::repeat_n(' ', n));
+}
+
+fn dump_into(out: &mut String, v: &J, level: usize) {
+    match v {
+        J::Null => out.push_str("null"),
+        J::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        J::Num(raw) => out.push_str(raw),
+        J::Str(s) => push_json_str(out, s),
+        J::Arr(items) if items.is_empty() => out.push_str("[]"),
+        J::Obj(pairs) if pairs.is_empty() => out.push_str("{}"),
+        J::Arr(items) => {
+            out.push('[');
+            for (n, item) in items.iter().enumerate() {
+                out.push_str(if n == 0 { "\n" } else { ",\n" });
+                push_indent(out, (level + 1) * 2);
+                dump_into(out, item, level + 1);
+            }
+            out.push('\n');
+            push_indent(out, level * 2);
+            out.push(']');
+        }
+        J::Obj(pairs) => {
+            out.push('{');
+            for (n, (k, item)) in pairs.iter().enumerate() {
+                out.push_str(if n == 0 { "\n" } else { ",\n" });
+                push_indent(out, (level + 1) * 2);
+                push_json_str(out, k);
+                out.push_str(": ");
+                dump_into(out, item, level + 1);
+            }
+            out.push('\n');
+            push_indent(out, level * 2);
+            out.push('}');
+        }
+    }
+}
+
+/// `json.dumps(v, indent=2)`.
+fn py_dumps(v: &J) -> String {
+    let mut out = String::new();
+    dump_into(&mut out, v, 0);
+    out
+}
+
+/// Python `str.isspace()` (also the Unicode `\s` of `re`).
+fn py_isspace(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+fn py_strip(s: &str) -> &str {
+    s.trim_matches(py_isspace)
+}
+
+/// Strips `//` and `/* */` comments, then trailing commas before `}` or `]`, both only outside
+/// JSON string literals, so JSONC parses cleanly.
+fn strip_jsonc_comments(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut out: Vec<char> = Vec::with_capacity(n);
+    let mut i = 0;
+    let mut in_str = false;
+    while i < n {
+        let ch = chars[i];
+        if in_str {
+            out.push(ch);
+            if ch == '\\' && i + 1 < n {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '/' && i + 1 < n && chars[i + 1] == '/' {
+            i += 2;
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && i + 1 < n && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < n && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i += 2;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+
+    // Trailing commas: `,(\s*[}\]])` -> `\1`, outside strings only.
+    let mut cleaned = String::with_capacity(out.len());
+    let mut in_str = false;
+    let mut i = 0;
+    while i < out.len() {
+        let ch = out[i];
+        if in_str {
+            cleaned.push(ch);
+            if ch == '\\' && i + 1 < out.len() {
+                cleaned.push(out[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == '"' {
+                in_str = false;
+            }
+        } else if ch == '"' {
+            in_str = true;
+            cleaned.push(ch);
+        } else if ch == ',' {
+            let mut j = i + 1;
+            while j < out.len() && py_isspace(out[j]) {
+                j += 1;
+            }
+            if !matches!(out.get(j), Some('}' | ']')) {
+                cleaned.push(ch);
+            }
+        } else {
+            cleaned.push(ch);
+        }
+        i += 1;
+    }
+    cleaned
+}
+
+// ---------------------------------------------------------------------------------------------
+// File helpers
+// ---------------------------------------------------------------------------------------------
+
+/// `Path.read_text(encoding="utf-8", errors="replace")` with universal newlines.
+fn read_text(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let s = String::from_utf8_lossy(&bytes);
+    if s.contains('\r') {
+        Ok(s.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Ok(s.into_owned())
+    }
+}
+
+#[cfg(unix)]
+fn existing_mode(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    if !path.is_file() {
+        return None;
+    }
+    fs::metadata(path)
+        .ok()
+        .map(|m| m.permissions().mode() & 0o777)
+        .filter(|m| *m != 0)
+}
+
+#[cfg(not(unix))]
+fn existing_mode(_path: &Path) -> Option<u32> {
+    None
+}
+
+fn write_tmp(tmp: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    let mut f = opts.open(tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
+/// Writes `content` via `.<name>.<pid>.tmp` plus rename. Keeps an existing file's mode, else
+/// uses `mode`. On Windows newlines are written as CRLF, like Python's text mode.
+fn atomic_write_text(path: &Path, content: &str, mode: u32) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    let mode = existing_mode(path).unwrap_or(mode);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = parent.join(format!(".{name}.{}.tmp", std::process::id()));
+    let data = if cfg!(windows) {
+        content.replace('\n', "\r\n")
+    } else {
+        content.to_owned()
+    };
+    let res = write_tmp(&tmp, data.as_bytes(), mode).and_then(|()| fs::rename(&tmp, path));
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+fn load_json_or_jsonc(path: &Path) -> Result<Vec<(String, J)>, String> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let text = read_text(path)?;
+    let raw = py_strip(text.strip_prefix('\u{feff}').unwrap_or(&text));
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let data = match parse_json(raw) {
+        Ok(v) => v,
+        Err(_) => parse_json(&strip_jsonc_comments(raw)).map_err(|e| {
+            format!(
+                "{}: invalid JSON ({e}); fix or move the file and rerun",
+                path.display()
+            )
+        })?,
+    };
+    Ok(match data {
+        J::Obj(pairs) => pairs,
+        _ => Vec::new(),
+    })
+}
+
+fn upsert_json_mcp(
+    path: &Path,
+    root_key: &str,
+    entry: &J,
+    dry_run: bool,
+) -> Result<&'static str, String> {
+    let mut data = load_json_or_jsonc(path)?;
+    let mut servers = match obj_get(&data, root_key) {
+        Some(J::Obj(pairs)) => pairs.clone(),
+        _ => Vec::new(),
+    };
+    if obj_get(&servers, "hyperdrive") == Some(entry) {
+        return Ok(STATUS_ALREADY);
+    }
+    obj_set(&mut servers, "hyperdrive", entry.clone());
+    obj_set(&mut data, root_key, J::Obj(servers));
+    if !dry_run {
+        atomic_write_text(path, &(py_dumps(&J::Obj(data)) + "\n"), 0o600)?;
+    }
+    Ok(STATUS_UPDATED)
+}
+
+/// Emulates `re.search(r"(?m)^" + re.escape(literal) + r"\s*$", text)` and returns `m.end()`.
+fn find_line_pattern(text: &str, literal: &str) -> Option<usize> {
+    let mut start = 0usize;
+    loop {
+        if text[start..].starts_with(literal) {
+            let after = start + literal.len();
+            let mut last_nl = None;
+            let mut reached_eof = true;
+            for (off, c) in text[after..].char_indices() {
+                if !py_isspace(c) {
+                    reached_eof = false;
+                    break;
+                }
+                if c == '\n' {
+                    last_nl = Some(after + off);
+                }
+            }
+            // `\s*` is greedy, so the match ends at the last `$` position inside the run.
+            if reached_eof {
+                return Some(text.len());
+            }
+            if let Some(p) = last_nl {
+                return Some(p);
+            }
+        }
+        start += text[start..].find('\n')? + 1;
+    }
+}
+
+/// `str.splitlines(keepends=True)`.
+fn py_splitlines_keepends(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut it = s.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        let end = match c {
+            '\r' => {
+                if let Some(&(_, '\n')) = it.peek() {
+                    it.next();
+                    i + 2
+                } else {
+                    i + 1
+                }
+            }
+            '\n' | '\u{b}' | '\u{c}' | '\u{1c}' | '\u{1d}' | '\u{1e}' | '\u{85}' | '\u{2028}'
+            | '\u{2029}' => i + c.len_utf8(),
+            _ => continue,
+        };
+        out.push(&s[start..end]);
+        start = end;
+    }
+    if start < s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+fn upsert_toml_mcp(
+    path: &Path,
+    section_header: &str,
+    block_lines: &[String],
+    dry_run: bool,
+) -> Result<&'static str, String> {
+    let existing = if path.is_file() {
+        read_text(path)?
+    } else {
+        String::new()
+    };
+    let mut new_block = section_header.to_owned();
+    for line in block_lines {
+        new_block.push('\n');
+        new_block.push_str(line);
+    }
+    new_block.push('\n');
+
+    if find_line_pattern(&existing, section_header).is_some() {
+        // Replace the existing section up to the next `[...]` line.
+        let lines = py_splitlines_keepends(&existing);
+        let mut out = String::with_capacity(existing.len() + new_block.len());
+        let mut replaced = false;
+        let mut i = 0;
+        while i < lines.len() {
+            if py_strip(lines[i]) == section_header {
+                out.push_str(&new_block);
+                replaced = true;
+                i += 1;
+                while i < lines.len() && !lines[i].trim_start_matches(py_isspace).starts_with('[') {
+                    i += 1;
+                }
+                continue;
+            }
+            out.push_str(lines[i]);
+            i += 1;
+        }
+        if out == existing {
+            return Ok(STATUS_ALREADY);
+        }
+        if !dry_run {
+            atomic_write_text(path, &out, 0o600)?;
+        }
+        return Ok(if replaced {
+            STATUS_UPDATED
+        } else {
+            STATUS_ALREADY
+        });
+    }
+
+    let sep = if existing.is_empty() || existing.ends_with("\n\n") {
+        ""
+    } else if existing.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    if !dry_run {
+        atomic_write_text(path, &format!("{existing}{sep}{new_block}"), 0o600)?;
+    }
+    Ok(STATUS_UPDATED)
+}
+
+/// Inserts `block` on the line after a `(?m)^<key>:\s*$` match, else appends `<key>:` + block.
+fn yaml_insert_under(raw: &str, key_line: &str, block: &str, empty_sep: &str) -> String {
+    if let Some(pos) = find_line_pattern(raw, key_line) {
+        let insert_at = match raw[pos..].find('\n') {
+            Some(off) => pos + off + 1,
+            None => pos,
+        };
+        // The key sits on the last line without a newline: start the block on a new line.
+        let lead = if insert_at == raw.len() && !raw.ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+        format!("{}{lead}{block}{}", &raw[..insert_at], &raw[insert_at..])
+    } else {
+        let sep = if raw.is_empty() {
+            empty_sep
+        } else if raw.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        format!("{raw}{sep}{key_line}\n{block}")
+    }
+}
+
+fn upsert_yaml_mcp_hermes(
+    path: &Path,
+    mcp_bin: &str,
+    dry_run: bool,
+) -> Result<&'static str, String> {
+    let block = format!(
+        "  hyperdrive:\n    command: {mcp_bin}\n    args:\n      - --stdio\n    enabled: true\n"
+    );
+    if !path.is_file() {
+        if !dry_run {
+            atomic_write_text(path, &format!("mcp_servers:\n{block}"), 0o600)?;
+        }
+        return Ok(STATUS_UPDATED);
+    }
+    let raw = read_text(path)?;
+    if find_line_pattern(&raw, "  hyperdrive:").is_some() {
+        return Ok(STATUS_ALREADY);
+    }
+    let updated = yaml_insert_under(&raw, "mcp_servers:", &block, "\n\n");
+    if !dry_run {
+        atomic_write_text(path, &updated, 0o600)?;
+    }
+    Ok(STATUS_UPDATED)
+}
+
+fn upsert_yaml_goose(path: &Path, mcp_bin: &str, dry_run: bool) -> Result<&'static str, String> {
+    let raw = if path.is_file() {
+        read_text(path)?
+    } else {
+        String::new()
+    };
+    if find_line_pattern(&raw, "  hyperdrive:").is_some() {
+        return Ok(STATUS_ALREADY);
+    }
+    let block = format!(
+        "  hyperdrive:\n    name: hyperdrive\n    type: stdio\n    enabled: true\n    cmd: {mcp_bin}\n    args:\n      - --stdio\n"
+    );
+    let updated = yaml_insert_under(&raw, "extensions:", &block, "");
+    if !dry_run {
+        atomic_write_text(path, &updated, 0o600)?;
+    }
+    Ok(STATUS_UPDATED)
+}
+
+const TS_HEAD: &str = r#"// Managed by Hyperdrive (`hyp setup --agents`).
+// Exposes native `hyp_grep` and `hyp_find` tools in Pi / Oh-My-Pi (`omp`).
+// @ts-nocheck
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+const HYP_BIN = process.env.HYP_BIN || "#;
+
+const TS_TAIL: &str = r#";
+
+export default function hyperdriveExtension(pi) {
+  if (!pi || typeof pi.registerTool !== "function") return;
+  const z = pi.zod;
+  if (!z) return;
+
+  pi.registerTool({
+    name: "hyp_grep",
+    label: "Hyperdrive Grep",
+    description: "Sub-25ms indexed content search via Hyperdrive (Tier 2 .hdtri + secret redaction). Prefer over grep/rg.",
+    parameters: z.object({
+      pattern: z.string().describe("Literal or regex pattern to search"),
+      path: z.string().optional().describe("Directory or file path (defaults to workspace cwd)"),
+      regex: z.boolean().optional().describe("Treat pattern as regular expression (-E)"),
+      hidden: z.boolean().optional().describe("Include non-secret hidden files (-.)"),
+      ext: z.string().optional().describe("Filter by file extension (e.g. rs, ts, py)"),
+    }),
+    async execute(_id, params, _onUpdate, ctx) {
+      const args = ["g", "-a"];
+      if (params.regex) args.push("-E");
+      if (params.hidden) args.push("-.");
+      if (params.ext) args.push("--ext", params.ext);
+      args.push("--", params.pattern);
+      args.push(params.path || ctx?.cwd || process.cwd());
+      try {
+        const { stdout, stderr } = await execFileAsync(HYP_BIN, args, { maxBuffer: 4 * 1024 * 1024 });
+        return { content: [{ type: "text", text: stdout || stderr || "No matches." }] };
+      } catch (err) {
+        const out = err?.stdout || err?.stderr || String(err);
+        return { content: [{ type: "text", text: out }] };
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "hyp_find",
+    label: "Hyperdrive Find",
+    description: "Instant sub-millisecond indexed filename/path search via Hyperdrive. Prefer over find/glob.",
+    parameters: z.object({
+      query: z.string().describe("Filename substring or glob query"),
+      path: z.string().optional().describe("Optional scope directory"),
+      limit: z.number().optional().describe("Max results (default 40)"),
+    }),
+    async execute(_id, params, _onUpdate, ctx) {
+      const args = ["-N", String(params.limit || 40), params.query];
+      if (params.path) args.push(params.path);
+      else if (ctx?.cwd) args.push(ctx.cwd);
+      try {
+        const { stdout, stderr } = await execFileAsync(HYP_BIN, args, { maxBuffer: 4 * 1024 * 1024 });
+        return { content: [{ type: "text", text: stdout || stderr || "No files matched." }] };
+      } catch (err) {
+        const out = err?.stdout || err?.stderr || String(err);
+        return { content: [{ type: "text", text: out }] };
+      }
+    },
+  });
+}
+"#;
+
+/// The Pi / Oh-My-Pi extension exposing `hyp_grep` and `hyp_find`.
+fn build_pi_extension_ts(hyp_bin: &str) -> String {
+    format!("{TS_HEAD}{}{TS_TAIL}", py_json_str(hyp_bin))
+}
+
+/// Writes the extension when missing or different. Returns true when it was (or would be) written.
+fn upsert_ts_extension(path: &Path, hyp_bin: &str, dry_run: bool) -> Result<bool, String> {
+    let src = build_pi_extension_ts(hyp_bin);
+    if path.is_file() && read_text(path)? == src {
+        return Ok(false);
+    }
+    if !dry_run {
+        atomic_write_text(path, &src, 0o644)?;
+    }
+    Ok(true)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Agents
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentResult {
+    pub agent: String,
+    pub detected: bool,
+    pub status: &'static str,
+    pub targets: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SetupSummary {
+    pub hyp_bin: String,
+    pub mcp_bin: String,
+    pub dry_run: bool,
+    pub results: Vec<AgentResult>,
+}
+
+impl SetupSummary {
+    pub fn configured_count(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|r| r.status == STATUS_UPDATED || r.status == STATUS_ALREADY)
+            .count()
+    }
+
+    fn to_json(&self) -> J {
+        let results = self
+            .results
+            .iter()
+            .map(|r| {
+                jobj(vec![
+                    ("agent", js(&r.agent)),
+                    ("detected", J::Bool(r.detected)),
+                    ("status", js(r.status)),
+                    ("targets", J::Arr(r.targets.iter().map(|t| js(t)).collect())),
+                ])
+            })
+            .collect();
+        jobj(vec![
+            ("hyp_bin", js(&self.hyp_bin)),
+            ("hyperdrive_mcp_bin", js(&self.mcp_bin)),
+            ("dry_run", J::Bool(self.dry_run)),
+            (
+                "supported_agents_total",
+                J::Num(self.results.len().to_string()),
+            ),
+            (
+                "configured_agents_count",
+                J::Num(self.configured_count().to_string()),
+            ),
+            ("results", J::Arr(results)),
+        ])
+    }
+}
+
+fn pstr(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+struct Run<'a> {
+    env: &'a SetupEnv,
+    all: bool,
+    dry: bool,
+    selected: HashSet<String>,
+    results: Vec<AgentResult>,
+}
+
+impl Run<'_> {
+    fn should_run(&self, slug: &str, detected: bool) -> bool {
+        if !self.selected.is_empty() {
+            return self.selected.contains(slug);
+        }
+        self.all || detected
+    }
+
+    fn record(&mut self, agent: &str, detected: bool, status: &'static str, targets: &[&Path]) {
+        self.results.push(AgentResult {
+            agent: agent.to_owned(),
+            detected,
+            status,
+            targets: targets.iter().map(|p| pstr(p)).collect(),
+        });
+    }
+
+    /// A single JSON target under `mcpServers`-like `root_key`.
+    fn json_agent(
+        &mut self,
+        slug: &str,
+        detected: bool,
+        path: &Path,
+        root_key: &str,
+        entry: &J,
+    ) -> Result<(), String> {
+        if self.should_run(slug, detected) {
+            let st = upsert_json_mcp(path, root_key, entry, self.dry)?;
+            self.record(slug, detected, st, &[path]);
+        } else {
+            self.record(slug, false, STATUS_SKIPPED, &[path]);
+        }
+        Ok(())
+    }
+
+    fn toml_agent(
+        &mut self,
+        slug: &str,
+        detected: bool,
+        path: &Path,
+        lines: &[String],
+    ) -> Result<(), String> {
+        if self.should_run(slug, detected) {
+            let st = upsert_toml_mcp(path, "[mcp_servers.hyperdrive]", lines, self.dry)?;
+            self.record(slug, detected, st, &[path]);
+        } else {
+            self.record(slug, false, STATUS_SKIPPED, &[path]);
+        }
+        Ok(())
+    }
+
+    /// Pi and Oh-My-Pi: `mcp.json` plus the `.ts` extension when `hyp` is known.
+    fn pi_agent(
+        &mut self,
+        name: &str,
+        run: bool,
+        detected: bool,
+        mcp: &Path,
+        ext: &Path,
+    ) -> Result<(), String> {
+        if !run {
+            self.record(name, false, STATUS_SKIPPED, &[mcp]);
+            return Ok(());
+        }
+        let entry = jobj(vec![
+            ("type", js("stdio")),
+            ("command", js(&self.env.mcp_bin)),
+            ("args", J::Arr(vec![js("--stdio")])),
+            ("enabled", J::Bool(true)),
+        ]);
+        let mut st = upsert_json_mcp(mcp, "mcpServers", &entry, self.dry)?;
+        let mut targets = vec![mcp];
+        if !self.env.hyp_bin.is_empty() {
+            if upsert_ts_extension(ext, &self.env.hyp_bin, self.dry)? {
+                st = STATUS_UPDATED;
+            }
+            targets.push(ext);
+        }
+        self.record(name, detected, st, &targets);
+        Ok(())
+    }
+}
+
+fn vscode_global_storage_roots(env: &SetupEnv) -> Vec<PathBuf> {
+    let (base, apps): (PathBuf, &[&str]) = match env.os {
+        HostOs::MacOs => (
+            env.home.join("Library").join("Application Support"),
+            &["Code", "Code - Insiders", "Cursor", "VSCodium", "Windsurf"],
+        ),
+        HostOs::Windows => match env.var("APPDATA") {
+            Some(appdata) => (PathBuf::from(appdata), &["Code", "Cursor", "Windsurf"]),
+            None => return Vec::new(),
+        },
+        HostOs::Other => (
+            env.xdg_config.clone(),
+            &["Code", "Code - Insiders", "Cursor", "VSCodium", "Windsurf"],
+        ),
+    };
+    apps.iter()
+        .map(|app| base.join(app).join("User").join("globalStorage"))
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+fn claude_desktop_config_path(env: &SetupEnv) -> PathBuf {
+    let dir = match env.os {
+        HostOs::MacOs => env.home.join("Library").join("Application Support"),
+        HostOs::Windows => env.dir_var("APPDATA", env.home.join("AppData").join("Roaming")),
+        HostOs::Other => env.xdg_config.clone(),
+    };
+    dir.join("Claude").join("claude_desktop_config.json")
+}
+
+/// Configures every selected agent. Pure apart from the filesystem under the paths in `env`.
+pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, String> {
+    let home = env.home.as_path();
+    let xdg = env.xdg_config.as_path();
+    let mcp = env.mcp_bin.as_str();
+    let mut r = Run {
+        env,
+        all: opts.all,
+        dry: opts.dry_run,
+        selected: opts.agents.iter().map(|a| a.to_ascii_lowercase()).collect(),
+        results: Vec::new(),
+    };
+    let args_stdio = || J::Arr(vec![js("--stdio")]);
+    let stdio_std = jobj(vec![("command", js(mcp)), ("args", args_stdio())]);
+    let stdio_typed = jobj(vec![
+        ("type", js("stdio")),
+        ("command", js(mcp)),
+        ("args", args_stdio()),
+    ]);
+
+    // 1. Claude Code
+    let c_dir = env.dir_var("CLAUDE_CONFIG_DIR", home.join(".claude"));
+    let c_json = home.join(".claude.json");
+    let det = env.has_bin("claude") || c_dir.is_dir() || c_json.is_file();
+    r.json_agent("claude", det, &c_json, "mcpServers", &stdio_typed)?;
+
+    // 2. Claude Desktop
+    let cd_path = claude_desktop_config_path(env);
+    let det = cd_path.parent().is_some_and(Path::is_dir) || cd_path.is_file();
+    r.json_agent("claude-desktop", det, &cd_path, "mcpServers", &stdio_std)?;
+
+    // 3. Antigravity
+    let agy_dir = env.dir_var(
+        "ANTIGRAVITY_CLI_CONFIG_DIR",
+        home.join(".gemini").join("config"),
+    );
+    let agy_mcp = agy_dir.join("mcp_config.json");
+    let det = env.has_bin("agy")
+        || home.join(".gemini").join("antigravity-cli").is_dir()
+        || agy_dir.is_dir();
+    let agy_entry = jobj(vec![
+        ("command", js(mcp)),
+        ("args", args_stdio()),
+        ("disabled", J::Bool(false)),
+    ]);
+    r.json_agent("agy", det, &agy_mcp, "mcpServers", &agy_entry)?;
+
+    // 4. Gemini CLI
+    let gem_cfg = home.join(".gemini").join("settings.json");
+    let det = env.has_bin("gemini") || gem_cfg.is_file();
+    r.json_agent("gemini", det, &gem_cfg, "mcpServers", &stdio_std)?;
+
+    // 5. Grok Build CLI
+    let grok_dir = env.dir_var("GROK_HOME", home.join(".grok"));
+    let det = env.has_bin("grok") || grok_dir.is_dir();
+    r.toml_agent(
+        "grok",
+        det,
+        &grok_dir.join("config.toml"),
+        &[
+            format!("command = {}", py_json_str(mcp)),
+            "args = [\"--stdio\"]".to_owned(),
+            "transport = \"stdio\"".to_owned(),
+        ],
+    )?;
+
+    // 6. Hermes
+    let hermes_dir = env.dir_var("HERMES_HOME", home.join(".hermes"));
+    let hermes_yaml = hermes_dir.join("config.yaml");
+    let det = env.has_bin("hermes") || hermes_dir.is_dir();
+    if r.should_run("hermes", det) {
+        let st = upsert_yaml_mcp_hermes(&hermes_yaml, mcp, r.dry)?;
+        r.record("hermes", det, st, &[&hermes_yaml]);
+    } else {
+        r.record("hermes", false, STATUS_SKIPPED, &[&hermes_yaml]);
+    }
+
+    // 7. OpenClaw (config registration only)
+    let oclaw_dir = home.join(".openclaw");
+    let oclaw_xdg = xdg.join("openclaw");
+    let det = env.has_bin("openclaw") || oclaw_dir.is_dir() || oclaw_xdg.is_dir();
+    let oclaw_cfg = if oclaw_xdg.is_dir() {
+        oclaw_xdg.join("mcp.json")
+    } else {
+        oclaw_dir.join("mcp.json")
+    };
+    if r.should_run("openclaw", det) {
+        let st = upsert_json_mcp(&oclaw_cfg, "mcpServers", &stdio_std, r.dry)?;
+        let legacy = oclaw_dir.join("openclaw.json");
+        let mut targets = vec![oclaw_cfg.as_path()];
+        if legacy.is_file() {
+            upsert_json_mcp(&legacy, "mcpServers", &stdio_std, r.dry)?;
+            targets.push(&legacy);
+        }
+        r.record("openclaw", det, st, &targets);
+    } else {
+        r.record("openclaw", false, STATUS_SKIPPED, &[&oclaw_cfg]);
+    }
+
+    // 8. Oh-My-Pi (`omp` / `oh-my-pi`)
+    let omp_base = home
+        .join(env.var("PI_CONFIG_DIR").unwrap_or(".omp"))
+        .join("agent");
+    let det = env.has_bin("omp")
+        || env.has_bin("oh-my-pi")
+        || omp_base.is_dir()
+        || home.join(".omp").is_dir();
+    let run = r.should_run("omp", det) || r.should_run("oh-my-pi", det);
+    r.pi_agent(
+        "oh-my-pi (omp)",
+        run,
+        det,
+        &omp_base.join("mcp.json"),
+        &omp_base.join("extensions").join("hyperdrive-omp.ts"),
+    )?;
+
+    // 9. Pi Coding Agent
+    let pi_base = env.dir_var("PI_CODING_AGENT_DIR", home.join(".pi").join("agent"));
+    let det = env.has_bin("pi") || pi_base.is_dir() || home.join(".pi").is_dir();
+    let run = r.should_run("pi", det);
+    r.pi_agent(
+        "pi",
+        run,
+        det,
+        &pi_base.join("mcp.json"),
+        &pi_base.join("extensions").join("hyperdrive-pi.ts"),
+    )?;
+
+    // 10. OpenCode (https://opencode.ai/config.json McpLocalConfig schema)
+    let oc_dir = xdg.join("opencode");
+    let oc_cfg = if oc_dir.join("opencode.jsonc").is_file() {
+        oc_dir.join("opencode.jsonc")
+    } else {
+        oc_dir.join("opencode.json")
+    };
+    let det = env.has_bin("opencode") || oc_dir.is_dir();
+    if r.should_run("opencode", det) {
+        let oc_entry = jobj(vec![
+            ("type", js("local")),
+            ("command", J::Arr(vec![js(mcp), js("--stdio")])),
+            ("enabled", J::Bool(true)),
+        ]);
+        let mut data = load_json_or_jsonc(&oc_cfg)?;
+        if obj_get(&data, "$schema").is_none() {
+            data.push(("$schema".into(), js("https://opencode.ai/config.json")));
+        }
+        let mut mcp_map = match obj_get(&data, "mcp") {
+            Some(J::Obj(pairs)) => pairs.clone(),
+            _ => Vec::new(),
+        };
+        let st = if obj_get(&mcp_map, "hyperdrive") == Some(&oc_entry) {
+            STATUS_ALREADY
+        } else {
+            obj_set(&mut mcp_map, "hyperdrive", oc_entry);
+            obj_set(&mut data, "mcp", J::Obj(mcp_map));
+            if !r.dry {
+                atomic_write_text(&oc_cfg, &(py_dumps(&J::Obj(data)) + "\n"), 0o600)?;
+            }
+            STATUS_UPDATED
+        };
+        r.record("opencode", det, st, &[&oc_cfg]);
+    } else {
+        r.record("opencode", false, STATUS_SKIPPED, &[&oc_cfg]);
+    }
+
+    // 11. OpenAI Codex CLI
+    let codex_dir = env.dir_var("CODEX_HOME", home.join(".codex"));
+    let det = env.has_bin("codex") || codex_dir.is_dir();
+    r.toml_agent(
+        "codex",
+        det,
+        &codex_dir.join("config.toml"),
+        &[
+            format!("command = {}", py_json_str(mcp)),
+            "args = [\"--stdio\"]".to_owned(),
+        ],
+    )?;
+
+    // 12. Cursor
+    let cur_dir = env.dir_var("CURSOR_CONFIG_DIR", home.join(".cursor"));
+    let det = env.has_bin("cursor") || cur_dir.is_dir();
+    r.json_agent(
+        "cursor",
+        det,
+        &cur_dir.join("mcp.json"),
+        "mcpServers",
+        &stdio_std,
+    )?;
+
+    // 13. Windsurf
+    let ws_dir = home.join(".codeium").join("windsurf");
+    let det = env.has_bin("windsurf") || ws_dir.is_dir();
+    r.json_agent(
+        "windsurf",
+        det,
+        &ws_dir.join("mcp_config.json"),
+        "mcpServers",
+        &stdio_std,
+    )?;
+
+    // 14. Zed (`context_servers`)
+    let zed_dir = xdg.join("zed");
+    let det = env.has_bin("zed") || zed_dir.is_dir();
+    let zed_entry = jobj(vec![(
+        "command",
+        jobj(vec![("path", js(mcp)), ("args", args_stdio())]),
+    )]);
+    r.json_agent(
+        "zed",
+        det,
+        &zed_dir.join("settings.json"),
+        "context_servers",
+        &zed_entry,
+    )?;
+
+    // 15. GitHub Copilot CLI
+    let cop_dir = env.dir_var("COPILOT_HOME", home.join(".copilot"));
+    let det = env.has_bin("copilot") || cop_dir.is_dir();
+    let cop_entry = jobj(vec![
+        ("type", js("local")),
+        ("command", js(mcp)),
+        ("args", args_stdio()),
+        ("tools", J::Arr(vec![js("*")])),
+    ]);
+    r.json_agent(
+        "copilot",
+        det,
+        &cop_dir.join("mcp-config.json"),
+        "mcpServers",
+        &cop_entry,
+    )?;
+
+    // 16-18. VS Code globalStorage agents: Cline, Roo Code, Kilo Code
+    let gs_roots = vscode_global_storage_roots(env);
+    let kilo_standalone = xdg.join("kilo").join("mcp.json");
+    let gs_agents: [(&str, &str, &str, Option<&Path>); 3] = [
+        (
+            "cline",
+            "saoudrizwan.claude-dev",
+            "cline_mcp_settings.json",
+            None,
+        ),
+        (
+            "roo-code",
+            "rooveterinaryinc.roo-cline",
+            "mcp_settings.json",
+            None,
+        ),
+        (
+            "kilo",
+            "kilocode.kilo-code",
+            "mcp_settings.json",
+            Some(&kilo_standalone),
+        ),
+    ];
+    for (slug, ext_id, fname, standalone) in gs_agents {
+        let mut targets: Vec<PathBuf> = gs_roots
+            .iter()
+            .map(|gr| gr.join(ext_id))
+            .filter(|d| d.is_dir())
+            .map(|d| d.join("settings").join(fname))
+            .collect();
+        if let Some(sa) = standalone
+            && (sa.parent().is_some_and(Path::is_dir) || env.has_bin(slug))
+        {
+            targets.push(sa.to_path_buf());
+        }
+        let det = !targets.is_empty() || env.has_bin(slug);
+        if r.should_run(slug, det) {
+            if targets.is_empty() {
+                targets.push(match standalone {
+                    Some(sa) => sa.to_path_buf(),
+                    None => home.join(format!(".{slug}")).join(fname),
+                });
+            }
+            let mut st = STATUS_ALREADY;
+            for t in &targets {
+                if upsert_json_mcp(t, "mcpServers", &stdio_std, r.dry)? == STATUS_UPDATED {
+                    st = STATUS_UPDATED;
+                }
+            }
+            let refs: Vec<&Path> = targets.iter().map(PathBuf::as_path).collect();
+            r.record(slug, det, st, &refs);
+        } else {
+            r.record(slug, false, STATUS_SKIPPED, &[]);
+        }
+    }
+
+    // 19. Continue
+    let cont_dir = home.join(".continue");
+    let det = cont_dir.is_dir();
+    r.json_agent(
+        "continue",
+        det,
+        &cont_dir.join("mcpServers").join("hyperdrive.json"),
+        "mcpServers",
+        &stdio_std,
+    )?;
+
+    // 20. Goose
+    let goose_dir = xdg.join("goose");
+    let goose_yaml = goose_dir.join("config.yaml");
+    let det = env.has_bin("goose") || goose_dir.is_dir();
+    if r.should_run("goose", det) {
+        let st = upsert_yaml_goose(&goose_yaml, mcp, r.dry)?;
+        r.record("goose", det, st, &[&goose_yaml]);
+    } else {
+        r.record("goose", false, STATUS_SKIPPED, &[&goose_yaml]);
+    }
+
+    // 21-27. Standard JSON MCP agents: Amp, Kiro, Qwen, Droid, Devin, Qoder, Kimi
+    let qwen_dir = env.dir_var("QWEN_HOME", home.join(".qwen"));
+    let qoder_dir = env.dir_var("QODER_CONFIG_DIR", home.join(".qoder"));
+    let kimi_dir = env.dir_var("KIMI_CODE_HOME", home.join(".kimi-code"));
+    let std_agents: [(&str, &str, PathBuf, PathBuf, &str); 7] = [
+        (
+            "amp",
+            "amp",
+            xdg.join("amp"),
+            xdg.join("amp").join("settings.json"),
+            "amp.mcpServers",
+        ),
+        (
+            "kiro",
+            "kiro",
+            home.join(".kiro"),
+            home.join(".kiro").join("settings").join("mcp.json"),
+            "mcpServers",
+        ),
+        (
+            "qwen",
+            "qwen",
+            qwen_dir.clone(),
+            qwen_dir.join("settings.json"),
+            "mcpServers",
+        ),
+        (
+            "droid",
+            "droid",
+            home.join(".factory"),
+            home.join(".factory").join("mcp.json"),
+            "mcpServers",
+        ),
+        (
+            "devin",
+            "devin",
+            xdg.join("devin"),
+            xdg.join("devin").join("mcp.json"),
+            "mcpServers",
+        ),
+        (
+            "qoder",
+            "qodercli",
+            qoder_dir.clone(),
+            qoder_dir.join("mcp.json"),
+            "mcpServers",
+        ),
+        (
+            "kimi",
+            "kimi",
+            kimi_dir.clone(),
+            kimi_dir.join("mcp.json"),
+            "mcpServers",
+        ),
+    ];
+    for (slug, bin_name, cfg_dir, cfg_file, root_key) in &std_agents {
+        let det = env.has_bin(bin_name) || cfg_dir.is_dir();
+        r.json_agent(slug, det, cfg_file, root_key, &stdio_std)?;
+    }
+
+    Ok(SetupSummary {
+        hyp_bin: env.hyp_bin.clone(),
+        mcp_bin: env.mcp_bin.clone(),
+        dry_run: opts.dry_run,
+        results: r.results,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// hd <-> hyp sibling link and content index
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(unix)]
+fn dir_writable(dir: &Path) -> bool {
+    access_ok(dir, libc::W_OK)
+}
+
+#[cfg(not(unix))]
+fn dir_writable(dir: &Path) -> bool {
+    fs::metadata(dir).is_ok_and(|m| !m.permissions().readonly())
+}
+
+/// Ensures the `hd` <-> `hyp` sibling of `exe` exists (unix: relative symlink; Windows: hard
+/// link, else copy). Returns `created`, `exists`, `would_create` (dry run), `skipped_...` or
+/// `failed: ...`.
+pub fn ensure_sibling_link(exe: &Path, dry_run: bool) -> String {
+    let Some(name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return "skipped_no_file_name".into();
+    };
+    let file = Path::new(name);
+    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let sibling_stem = if stem.eq_ignore_ascii_case("hd") {
+        "hyp"
+    } else if stem.eq_ignore_ascii_case("hyp") {
+        "hd"
+    } else {
+        return "skipped_not_hd_or_hyp".into();
+    };
+    let sibling_name = match file.extension().and_then(|e| e.to_str()) {
+        Some(ext) => format!("{sibling_stem}.{ext}"),
+        None => sibling_stem.to_owned(),
+    };
+    let Some(dir) = exe.parent().filter(|d| !d.as_os_str().is_empty()) else {
+        return "skipped_no_parent_dir".into();
+    };
+    let sibling = dir.join(&sibling_name);
+    if fs::symlink_metadata(&sibling).is_ok() {
+        return "exists".into();
+    }
+    // Adding files inside a signed app bundle would break its code signature.
+    if exe
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().ends_with(".app"))
+    {
+        return "skipped_app_bundle".into();
+    }
+    if !dir_writable(dir) {
+        return "skipped_dir_not_writable".into();
+    }
+    if dry_run {
+        return "would_create".into();
+    }
+    match create_sibling(exe, name, &sibling) {
+        Ok(()) => "created".into(),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => "exists".into(),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => "skipped_dir_not_writable".into(),
+        Err(e) => format!("failed: {e}"),
+    }
+}
+
+#[cfg(unix)]
+fn create_sibling(_exe: &Path, name: &str, sibling: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(name, sibling)
+}
+
+#[cfg(not(unix))]
+fn create_sibling(exe: &Path, _name: &str, sibling: &Path) -> io::Result<()> {
+    match fs::hard_link(exe, sibling) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => fs::copy(exe, sibling).map(|_| ()),
+    }
+}
+
+/// Best effort: asks the helper to enable the Tier 2 content index. Never fails setup.
+fn request_content_index() -> J {
+    let reply = crate::client::HelperClient::connect_or_spawn()
+        .and_then(|mut c| c.request(json!({"op": "grep_index", "action": "on", "wait": false})));
+    match reply {
+        Ok(v) if v["ok"] == true => jobj(vec![
+            ("ok", J::Bool(true)),
+            ("status", js(v["status"].as_str().unwrap_or("requested"))),
+        ]),
+        Ok(v) => jobj(vec![
+            ("ok", J::Bool(false)),
+            (
+                "error",
+                js(v["message"]
+                    .as_str()
+                    .or_else(|| v["error"].as_str())
+                    .unwrap_or("grep_index failed")),
+            ),
+        ]),
+        Err(e) => jobj(vec![("ok", J::Bool(false)), ("error", js(&e))]),
+    }
+}
+
+/// `hd setup` / `hyp setup` entry point.
+pub fn run_setup(prog: &str, opts: &SetupOpts) -> Result<i32, String> {
+    let exe = env::current_exe()
+        .ok()
+        .map(crate::client::strip_verbatim_prefix);
+    let mut senv = SetupEnv::from_process()?;
+    senv.hyp_bin = detect_hyp_bin(&senv, exe.as_deref());
+    let override_var = env::var("HYPERDRIVE_MCP").ok();
+    let mcp = detect_mcp_bin(&senv, exe.as_deref(), override_var.as_deref());
+    let mcp_found = mcp.is_some();
+    senv.mcp_bin = match mcp {
+        Some(m) => m,
+        None if opts.dry_run => {
+            eprintln!(
+                "{prog} setup: warning: hyperdrive-mcp not found; dry run uses the placeholder '{MCP_PLACEHOLDER}'"
+            );
+            MCP_PLACEHOLDER.to_owned()
+        }
+        None => {
+            return Err(format!(
+                "setup: hyperdrive-mcp binary not found next to {prog}, on PATH or in standard install locations (set HYPERDRIVE_MCP=/path/to/hyperdrive-mcp)"
+            ));
+        }
+    };
+
+    let summary = setup_with_env(&senv, opts)?;
+    let sibling = match &exe {
+        Some(e) => ensure_sibling_link(e, opts.dry_run),
+        None => "skipped_no_current_exe".into(),
+    };
+    let content = if !opts.content_index {
+        None
+    } else if opts.dry_run {
+        Some(jobj(vec![
+            ("ok", J::Bool(false)),
+            ("status", js("skipped_dry_run")),
+        ]))
+    } else {
+        Some(request_content_index())
+    };
+
+    if opts.json {
+        let mut j = summary.to_json();
+        if let J::Obj(pairs) = &mut j {
+            pairs.push(("hyperdrive_mcp_found".into(), J::Bool(mcp_found)));
+            pairs.push(("sibling_link".into(), js(&sibling)));
+            if let Some(c) = &content {
+                pairs.push(("content_index".into(), c.clone()));
+            }
+        }
+        println!("{}", py_dumps(&j));
+        return Ok(0);
+    }
+
+    println!(
+        "Hyperdrive agent setup: {}/{} agents configured (mcp={}){}",
+        summary.configured_count(),
+        summary.results.len(),
+        summary.mcp_bin,
+        if opts.dry_run {
+            " [dry run, nothing written]"
+        } else {
+            ""
+        }
+    );
+    for r in &summary.results {
+        if r.status != STATUS_SKIPPED {
+            println!(
+                "  [OK] {:<18} -> {:<18} ({})",
+                r.agent,
+                r.status,
+                r.targets.join(", ")
+            );
+        }
+    }
+    println!("  hd/hyp sibling link: {sibling}");
+    if let Some(J::Obj(c)) = &content {
+        let field = |k: &str| match obj_get(c, k) {
+            Some(J::Str(s)) => s.clone(),
+            _ => String::new(),
+        };
+        if obj_get(c, "ok") == Some(&J::Bool(true)) {
+            println!("  content index: on (status={})", field("status"));
+        } else if !field("status").is_empty() {
+            println!("  content index: {}", field("status"));
+        } else {
+            println!("  content index: not enabled ({})", field("error"));
+        }
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const MCP: &str = "/opt/hd test/bin/hyperdrive-mcp";
+    const HYP: &str = "/opt/hd test/bin/hyp";
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let p = env::temp_dir().join(format!(
+                "hd-setup-{tag}-{}-{}-{nanos}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&p).unwrap();
+            TempDir(p)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_env(home: &Path) -> SetupEnv {
+        SetupEnv {
+            os: HostOs::current(),
+            home: home.to_path_buf(),
+            xdg_config: home.join(".config"),
+            vars: HashMap::new(),
+            path_dirs: Vec::new(),
+            system_bin_dirs: Vec::new(),
+            hyp_bin: HYP.into(),
+            mcp_bin: MCP.into(),
+        }
+    }
+
+    fn opts(all: bool, dry_run: bool, agents: &[&str]) -> SetupOpts {
+        SetupOpts {
+            all,
+            agents: agents.iter().map(|s| s.to_string()).collect(),
+            dry_run,
+            ..SetupOpts::default()
+        }
+    }
+
+    fn argv(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    out.insert(p.clone(), fs::read(&p).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    fn result<'a>(s: &'a SetupSummary, agent: &str) -> &'a AgentResult {
+        s.results.iter().find(|r| r.agent == agent).unwrap()
+    }
+
+    /// Reads with universal newlines (files are CRLF on Windows, like Python's text mode).
+    fn text(p: impl AsRef<Path>) -> Result<String, String> {
+        read_text(p.as_ref())
+    }
+
+    fn read_json(p: &Path) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(p).unwrap())
+            .unwrap_or_else(|e| panic!("{} is not JSON: {e}", p.display()))
+    }
+
+    #[cfg(unix)]
+    fn make_exec(p: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(not(unix))]
+    fn make_exec(_p: &Path) {}
+
+    #[test]
+    fn all_agents_on_empty_home_then_idempotent() {
+        let tmp = TempDir::new("all");
+        let env = test_env(&tmp.0);
+        let s1 = setup_with_env(&env, &opts(true, false, &[])).unwrap();
+        assert_eq!(s1.results.len(), 27);
+        assert_eq!(s1.configured_count(), 27);
+        for r in &s1.results {
+            assert_eq!(r.status, STATUS_UPDATED, "{}", r.agent);
+            assert!(!r.targets.is_empty(), "{}", r.agent);
+            for t in &r.targets {
+                let p = Path::new(t);
+                assert!(p.is_file(), "{} missing {t}", r.agent);
+                let text = text(p).unwrap();
+                match p.extension().and_then(|e| e.to_str()) {
+                    Some("json" | "jsonc") => {
+                        read_json(p);
+                    }
+                    Some("toml") => {
+                        assert_eq!(text.matches("[mcp_servers.hyperdrive]").count(), 1, "{t}");
+                        assert!(text.contains(&format!("command = \"{MCP}\"\n")), "{t}");
+                        assert!(text.contains("args = [\"--stdio\"]\n"), "{t}");
+                    }
+                    Some("yaml") => {
+                        assert_eq!(text.matches("\n  hyperdrive:\n").count(), 1, "{t}");
+                        assert!(text.contains(MCP), "{t}");
+                    }
+                    Some("ts") => {
+                        assert!(text.contains(&format!(
+                            "const HYP_BIN = process.env.HYP_BIN || \"{HYP}\";\n"
+                        )));
+                        assert!(text.contains("name: \"hyp_grep\""));
+                        assert!(text.contains("name: \"hyp_find\""));
+                    }
+                    other => panic!("unexpected target type {other:?} for {t}"),
+                }
+            }
+        }
+        // Spot-check entry shapes.
+        let claude = read_json(&tmp.0.join(".claude.json"));
+        assert_eq!(
+            claude["mcpServers"]["hyperdrive"],
+            serde_json::json!({"type": "stdio", "command": MCP, "args": ["--stdio"]})
+        );
+        let oc = read_json(&tmp.0.join(".config/opencode/opencode.json"));
+        assert_eq!(oc["$schema"], "https://opencode.ai/config.json");
+        assert_eq!(
+            oc["mcp"]["hyperdrive"]["command"],
+            serde_json::json!([MCP, "--stdio"])
+        );
+        let zed = read_json(&tmp.0.join(".config/zed/settings.json"));
+        assert_eq!(zed["context_servers"]["hyperdrive"]["command"]["path"], MCP);
+        let amp = read_json(&tmp.0.join(".config/amp/settings.json"));
+        assert_eq!(amp["amp.mcpServers"]["hyperdrive"]["command"], MCP);
+        let omp = result(&s1, "oh-my-pi (omp)");
+        assert!(omp.targets[1].ends_with("hyperdrive-omp.ts"));
+        assert_eq!(text(&omp.targets[1]).unwrap(), build_pi_extension_ts(HYP));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &str| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&omp.targets[1]), 0o644);
+            assert_eq!(mode(&omp.targets[0]), 0o600);
+        }
+
+        let before = snapshot(&tmp.0);
+        let s2 = setup_with_env(&env, &opts(true, false, &[])).unwrap();
+        assert_eq!(s2.results.len(), 27);
+        for r in &s2.results {
+            assert_eq!(r.status, STATUS_ALREADY, "{}", r.agent);
+        }
+        assert_eq!(s2.configured_count(), 27);
+        assert_eq!(
+            before,
+            snapshot(&tmp.0),
+            "second run must not change any byte"
+        );
+        let names: Vec<_> = s1.results.iter().map(|r| r.agent.as_str()).collect();
+        let mut expected: Vec<_> = AGENT_SLUGS.to_vec();
+        expected[7] = "oh-my-pi (omp)";
+        assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn existing_settings_are_preserved() {
+        let tmp = TempDir::new("preserve");
+        let home = &tmp.0;
+        let env = test_env(home);
+        fs::write(
+            home.join(".claude.json"),
+            r#"{"zeta": 1, "mcpServers": {"other": {"command": "x", "args": []}}, "alpha": {"n": 1.50}}"#,
+        )
+        .unwrap();
+        let oc_dir = home.join(".config/opencode");
+        fs::create_dir_all(&oc_dir).unwrap();
+        fs::write(
+            oc_dir.join("opencode.jsonc"),
+            "// top\n{\n  \"theme\": \"dark\", // c\n  /* b */ \"url\": \"http://a//b\",\n  \"mcp\": {\"keep\": {\"type\": \"local\", \"command\": [\"k\"],},},\n}\n",
+        )
+        .unwrap();
+        let codex = home.join(".codex");
+        fs::create_dir_all(&codex).unwrap();
+        fs::write(
+            codex.join("config.toml"),
+            "model = \"o3\"\n\n[mcp_servers.other]\ncommand = \"o\"\n\n[mcp_servers.hyperdrive]\ncommand = \"/old/mcp\"\nargs = []\n\n[profiles.x]\nmodel = \"y\"\n",
+        )
+        .unwrap();
+        let hermes = home.join(".hermes");
+        fs::create_dir_all(&hermes).unwrap();
+        fs::write(
+            hermes.join("config.yaml"),
+            "model: x\nmcp_servers:\n  github:\n    command: gh\nother: 1\n",
+        )
+        .unwrap();
+
+        let s = setup_with_env(&env, &opts(false, false, &[])).unwrap();
+        for a in ["claude", "opencode", "codex", "hermes"] {
+            assert_eq!(result(&s, a).status, STATUS_UPDATED, "{a}");
+            assert!(result(&s, a).detected, "{a}");
+        }
+        assert_eq!(s.configured_count(), 4);
+
+        let claude_text = text(home.join(".claude.json")).unwrap();
+        let keys: Vec<_> = [
+            "\"zeta\"",
+            "\"mcpServers\"",
+            "\"other\"",
+            "\"hyperdrive\"",
+            "\"alpha\"",
+        ]
+        .iter()
+        .map(|k| claude_text.find(k).unwrap())
+        .collect();
+        assert!(
+            keys.windows(2).all(|w| w[0] < w[1]),
+            "key order kept: {claude_text}"
+        );
+        assert!(claude_text.contains("\"n\": 1.5\n"));
+        let claude = read_json(&home.join(".claude.json"));
+        assert_eq!(claude["zeta"], 1);
+        assert_eq!(claude["mcpServers"]["other"]["command"], "x");
+        assert_eq!(claude["mcpServers"]["hyperdrive"]["command"], MCP);
+
+        let r_oc = result(&s, "opencode");
+        assert!(r_oc.targets[0].ends_with("opencode.jsonc"));
+        let oc = read_json(&oc_dir.join("opencode.jsonc"));
+        assert_eq!(oc["theme"], "dark");
+        assert_eq!(oc["url"], "http://a//b");
+        assert_eq!(oc["mcp"]["keep"]["command"], serde_json::json!(["k"]));
+        assert_eq!(oc["mcp"]["hyperdrive"]["enabled"], true);
+
+        let toml = text(codex.join("config.toml")).unwrap();
+        assert_eq!(
+            toml,
+            format!(
+                "model = \"o3\"\n\n[mcp_servers.other]\ncommand = \"o\"\n\n[mcp_servers.hyperdrive]\ncommand = \"{MCP}\"\nargs = [\"--stdio\"]\n[profiles.x]\nmodel = \"y\"\n"
+            )
+        );
+        let yaml = text(hermes.join("config.yaml")).unwrap();
+        assert_eq!(
+            yaml,
+            format!(
+                "model: x\nmcp_servers:\n  hyperdrive:\n    command: {MCP}\n    args:\n      - --stdio\n    enabled: true\n  github:\n    command: gh\nother: 1\n"
+            )
+        );
+
+        let before = snapshot(home);
+        let s2 = setup_with_env(&env, &opts(false, false, &[])).unwrap();
+        assert!(
+            s2.results
+                .iter()
+                .all(|r| r.status == STATUS_ALREADY || r.status == STATUS_SKIPPED)
+        );
+        assert_eq!(before, snapshot(home));
+    }
+
+    #[test]
+    fn dry_run_writes_nothing() {
+        let tmp = TempDir::new("dry");
+        let env = test_env(&tmp.0);
+        fs::create_dir_all(tmp.0.join(".codex")).unwrap();
+        let before = snapshot(&tmp.0);
+        let s = setup_with_env(&env, &opts(true, true, &[])).unwrap();
+        assert!(s.dry_run);
+        assert_eq!(s.results.len(), 27);
+        assert!(s.results.iter().all(|r| r.status == STATUS_UPDATED));
+        assert_eq!(before, snapshot(&tmp.0));
+        assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1, "only .codex");
+        assert_eq!(fs::read_dir(tmp.0.join(".codex")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn detection_and_agent_selection() {
+        let tmp = TempDir::new("detect");
+        let home = &tmp.0;
+        let mut env = test_env(home);
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::create_dir_all(home.join(".config/zed")).unwrap();
+
+        // A `gemini` executable on PATH counts as installed.
+        let bin = home.join("pathbin");
+        fs::create_dir_all(&bin).unwrap();
+        let gemini = bin.join(exe_name("gemini"));
+        fs::write(&gemini, "#!/bin/sh\n").unwrap();
+        make_exec(&gemini);
+        env.path_dirs = vec![bin];
+
+        let s = setup_with_env(&env, &opts(false, false, &[])).unwrap();
+        let configured: Vec<_> = s
+            .results
+            .iter()
+            .filter(|r| r.status != STATUS_SKIPPED)
+            .map(|r| r.agent.as_str())
+            .collect();
+        assert_eq!(configured, ["gemini", "codex", "zed"]);
+        assert!(
+            s.results
+                .iter()
+                .all(|r| r.detected == (r.status != STATUS_SKIPPED))
+        );
+        assert!(!home.join(".claude.json").exists());
+
+        // --agent selects only that agent, even when not detected.
+        let tmp2 = TempDir::new("select");
+        let env2 = test_env(&tmp2.0);
+        let s = setup_with_env(&env2, &opts(false, false, &["codex"])).unwrap();
+        let configured: Vec<_> = s
+            .results
+            .iter()
+            .filter(|r| r.status != STATUS_SKIPPED)
+            .map(|r| (r.agent.as_str(), r.detected))
+            .collect();
+        assert_eq!(configured, [("codex", false)]);
+        assert!(tmp2.0.join(".codex/config.toml").is_file());
+
+        // The `oh-my-pi` alias selects omp.
+        let s = setup_with_env(&env2, &opts(false, true, &["oh-my-pi"])).unwrap();
+        assert_eq!(result(&s, "oh-my-pi (omp)").status, STATUS_UPDATED);
+        assert_eq!(s.configured_count(), 1);
+
+        let err = parse_setup_args(&argv(&["--agent", "nope"])).unwrap_err();
+        assert!(
+            err.contains("unknown agent 'nope'") && err.contains("codex"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn env_overrides_redirect_targets() {
+        let tmp = TempDir::new("envvars");
+        let mut env = test_env(&tmp.0);
+        let codex_home = tmp.0.join("elsewhere/codex");
+        env.vars.insert(
+            "CODEX_HOME".into(),
+            codex_home.to_string_lossy().into_owned(),
+        );
+        env.vars.insert("PI_CONFIG_DIR".into(), ".omp-alt".into());
+        env.vars.insert("GROK_HOME".into(), String::new()); // empty counts as unset
+        let s = setup_with_env(&env, &opts(false, true, &["codex", "omp", "grok"])).unwrap();
+        assert_eq!(
+            result(&s, "codex").targets,
+            [pstr(&codex_home.join("config.toml"))]
+        );
+        assert_eq!(
+            result(&s, "oh-my-pi (omp)").targets[0],
+            pstr(&tmp.0.join(".omp-alt/agent/mcp.json"))
+        );
+        assert_eq!(
+            result(&s, "grok").targets,
+            [pstr(&tmp.0.join(".grok/config.toml"))]
+        );
+    }
+
+    #[test]
+    fn invalid_json_aborts_without_writing() {
+        let tmp = TempDir::new("badjson");
+        let env = test_env(&tmp.0);
+        fs::write(tmp.0.join(".claude.json"), "{\"a\": [1,, 2]}").unwrap();
+        let err = setup_with_env(&env, &opts(false, false, &["claude"])).unwrap_err();
+        assert!(err.contains(".claude.json"), "{err}");
+        assert_eq!(
+            text(tmp.0.join(".claude.json")).unwrap(),
+            "{\"a\": [1,, 2]}"
+        );
+    }
+
+    #[test]
+    fn jsonc_stripper_keeps_strings() {
+        let src = "{\n  // line\n  \"url\": \"http://x//y\", /* block */\n  \"s\": \"a /* not */ b, }\",\n  \"e\": \"q\\\"//x\",\n  \"arr\": [1, 2,\n  ],\n}";
+        let cleaned = strip_jsonc_comments(src);
+        let v: serde_json::Value = serde_json::from_str(&cleaned).unwrap();
+        assert_eq!(v["url"], "http://x//y");
+        assert_eq!(v["s"], "a /* not */ b, }");
+        assert_eq!(v["e"], "q\"//x");
+        assert_eq!(v["arr"], serde_json::json!([1, 2]));
+        let J::Obj(pairs) = parse_json(&cleaned).unwrap() else {
+            panic!("object expected");
+        };
+        let keys: Vec<_> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["url", "s", "e", "arr"]);
+    }
+
+    #[test]
+    fn json_round_trip_matches_python_dumps() {
+        let src = r#"{"b": [], "a": {}, "u": "caf\u00e9 \ud83d\ude00 \u007f", "n": [1.50, 1e5, 1E-7, 0.0001, 1e16, -0, -0.0, 12345678901234567890123, 2.5e-3, 1e999], "t": true, "z": null, "b": 2}"#;
+        let v = parse_json(src).unwrap();
+        assert_eq!(
+            py_dumps(&v),
+            "{\n  \"b\": 2,\n  \"a\": {},\n  \"u\": \"caf\\u00e9 \\ud83d\\ude00 \\u007f\",\n  \"n\": [\n    1.5,\n    100000.0,\n    1e-07,\n    0.0001,\n    1e+16,\n    0,\n    -0.0,\n    12345678901234567890123,\n    0.0025,\n    Infinity\n  ],\n  \"t\": true,\n  \"z\": null\n}"
+        );
+        assert!(parse_json("{\"a\": 1,}").is_err());
+        assert!(parse_json("[1] x").is_err());
+        assert!(parse_json("{\"a\": \"tab\there\"}").is_err());
+        assert_eq!(py_json_str("C:\\Users\\a\"b"), "\"C:\\\\Users\\\\a\\\"b\"");
+        let a = parse_json(r#"{"x": 1, "y": [true]}"#).unwrap();
+        let b = parse_json(r#"{"y": [true], "x": 1.0}"#).unwrap();
+        assert_eq!(a, b, "dict equality ignores key order, like Python");
+    }
+
+    #[test]
+    fn toml_and_yaml_upserts_follow_python() {
+        let tmp = TempDir::new("toml");
+        let p = tmp.0.join("c.toml");
+        let header = "[mcp_servers.hyperdrive]";
+        let lines = ["command = \"m\"".to_owned()];
+        fs::write(&p, "a = 1").unwrap();
+        assert_eq!(
+            upsert_toml_mcp(&p, header, &lines, false).unwrap(),
+            STATUS_UPDATED
+        );
+        assert_eq!(
+            text(&p).unwrap(),
+            "a = 1\n\n[mcp_servers.hyperdrive]\ncommand = \"m\"\n"
+        );
+        assert_eq!(
+            upsert_toml_mcp(&p, header, &lines, false).unwrap(),
+            STATUS_ALREADY
+        );
+        // CRLF files are read with universal newlines, like Python.
+        fs::write(&p, "[mcp_servers.hyperdrive]  \r\ncommand = \"m\"\r\n").unwrap();
+        assert_eq!(
+            upsert_toml_mcp(&p, header, &lines, true).unwrap(),
+            STATUS_UPDATED
+        );
+
+        assert_eq!(
+            find_line_pattern("x\nmcp_servers:  \n  a", "mcp_servers:"),
+            Some(16)
+        );
+        assert_eq!(
+            find_line_pattern("x\nmcp_servers:\n\n  a", "mcp_servers:"),
+            Some(15)
+        );
+        assert_eq!(
+            find_line_pattern("x\nmcp_servers:", "mcp_servers:"),
+            Some(14)
+        );
+        assert_eq!(
+            find_line_pattern("x\nmcp_servers: []\n", "mcp_servers:"),
+            None
+        );
+        assert_eq!(find_line_pattern(" mcp_servers:\n", "mcp_servers:"), None);
+
+        let g = tmp.0.join("goose.yaml");
+        fs::write(&g, "extensions:").unwrap();
+        assert_eq!(upsert_yaml_goose(&g, "m", false).unwrap(), STATUS_UPDATED);
+        let text = text(&g).unwrap();
+        assert!(text.starts_with("extensions:\n  hyperdrive:\n"), "{text}");
+        assert_eq!(upsert_yaml_goose(&g, "m", false).unwrap(), STATUS_ALREADY);
+    }
+
+    #[test]
+    fn parse_setup_args_flags() {
+        assert_eq!(parse_setup_args(&[]).unwrap(), Some(SetupOpts::default()));
+        assert_eq!(
+            parse_setup_args(&argv(&["--agents"])).unwrap(),
+            Some(SetupOpts::default())
+        );
+        assert_eq!(parse_setup_args(&argv(&["-h"])).unwrap(), None);
+        assert_eq!(parse_setup_args(&argv(&["--all", "--help"])).unwrap(), None);
+        let o = parse_setup_args(&argv(&[
+            "--agents",
+            "--all",
+            "--agent",
+            "Codex",
+            "--agent=oh-my-pi",
+            "--content-index",
+            "--dry-run",
+            "--json",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            o,
+            SetupOpts {
+                all: true,
+                agents: vec!["codex".into(), "oh-my-pi".into()],
+                content_index: true,
+                dry_run: true,
+                json: true,
+            }
+        );
+        assert!(parse_setup_args(&argv(&["--agent"])).is_err());
+        assert!(parse_setup_args(&argv(&["--agent=bogus"])).is_err());
+        assert!(parse_setup_args(&argv(&["--bogus"])).is_err());
+        assert!(parse_setup_args(&argv(&["claude"])).is_err());
+    }
+
+    #[test]
+    fn sibling_link_created_once() {
+        let tmp = TempDir::new("sibling");
+        let exe = tmp.0.join(exe_name("hd"));
+        fs::write(&exe, b"bin").unwrap();
+        let sib = tmp.0.join(exe_name("hyp"));
+        assert_eq!(ensure_sibling_link(&exe, true), "would_create");
+        assert!(fs::symlink_metadata(&sib).is_err());
+        assert_eq!(ensure_sibling_link(&exe, false), "created");
+        assert_eq!(fs::read(&sib).unwrap(), b"bin");
+        #[cfg(unix)]
+        assert_eq!(fs::read_link(&sib).unwrap(), Path::new("hd"));
+        assert_eq!(ensure_sibling_link(&exe, false), "exists");
+        assert_eq!(ensure_sibling_link(&sib, true), "exists");
+        assert_eq!(
+            ensure_sibling_link(&tmp.0.join("other"), false),
+            "skipped_not_hd_or_hyp"
+        );
+        let app = tmp.0.join("FastFinder.app/Contents/MacOS");
+        fs::create_dir_all(&app).unwrap();
+        assert_eq!(
+            ensure_sibling_link(&app.join("hyp"), false),
+            "skipped_app_bundle"
+        );
+    }
+
+    #[test]
+    fn binary_detection_order() {
+        let tmp = TempDir::new("mcpdetect");
+        let env = test_env(&tmp.0);
+        let dir = tmp.0.join("bin-dir");
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(exe_name("hyp"));
+        assert_eq!(
+            detect_mcp_bin(&env, Some(&exe), Some("/x/mcp")).as_deref(),
+            Some("/x/mcp")
+        );
+        assert_eq!(detect_mcp_bin(&env, Some(&exe), None), None);
+        let sib = dir.join(exe_name("hyperdrive-mcp"));
+        fs::write(&sib, "#!/bin/sh\n").unwrap();
+        make_exec(&sib);
+        assert_eq!(detect_mcp_bin(&env, Some(&exe), Some("")), Some(pstr(&sib)));
+        assert_eq!(detect_hyp_bin(&env, Some(&exe)), pstr(&exe));
+    }
+}

@@ -960,6 +960,7 @@ mod platform {
         {
             return Ok(t);
         }
+
         if let Ok(t) = Transport::connect(
             r"\\.\pipe\hyperdrive-helper",
             None,

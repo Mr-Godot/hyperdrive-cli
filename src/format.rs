@@ -284,6 +284,25 @@ pub fn write_sizes_output(
     out.flush()
 }
 
+/// `sizes -b`: `<bytes>\t<path>` per folder, exactly like `du -sb`. A folder the helper could
+/// not size goes to stderr; returns whether any did.
+pub fn write_sizes_bytes(out: &mut impl Write, replies: &[Value], prog: &str) -> io::Result<bool> {
+    let mut failed = false;
+    for r in replies {
+        for f in r["folders"].as_array().into_iter().flatten() {
+            let path = agent_clean(f["path"].as_str().unwrap_or(""));
+            if let Some(err) = f["error"].as_str() {
+                eprintln!("{prog}: sizes: {path}: {err}");
+                failed = true;
+            } else {
+                writeln!(out, "{}\t{path}", f["bytes"].as_u64().unwrap_or(0))?;
+            }
+        }
+    }
+    out.flush()?;
+    Ok(failed)
+}
+
 pub fn write_recent_output(out: &mut impl Write, reply: &Value, json_mode: bool) -> io::Result<()> {
     let now = now_unix();
     if json_mode {
@@ -633,7 +652,14 @@ pub fn write_agent_recent(
     out.flush()
 }
 
+#[cfg(test)]
 pub fn agent_sizes_payload(replies: &[Value]) -> Value {
+    agent_sizes_payload_with(replies, false)
+}
+
+/// The agent sizes reply; `exact_bytes` (`-b`) puts integer byte counts where the compact
+/// reply has `14.5M`.
+pub fn agent_sizes_payload_with(replies: &[Value], exact_bytes: bool) -> Value {
     let mut f = Vec::new();
     let mut us = 0u64;
     let mut cov = "complete";
@@ -649,9 +675,15 @@ pub fn agent_sizes_payload(replies: &[Value]) -> Value {
             if let Some(err) = e["error"].as_str() {
                 f.push(json!([path, "err", err]));
             } else {
+                let bytes = e["bytes"].as_u64().unwrap_or(0);
+                let size: Value = if exact_bytes {
+                    bytes.into()
+                } else {
+                    compact_size(bytes).into()
+                };
                 f.push(json!([
                     path,
-                    compact_size(e["bytes"].as_u64().unwrap_or(0)),
+                    size,
                     e["files"].as_u64().unwrap_or(0),
                     e["folders"].as_u64().unwrap_or(0)
                 ]));
@@ -681,8 +713,12 @@ pub fn agent_sizes_payload(replies: &[Value]) -> Value {
     p
 }
 
-pub fn write_agent_sizes(out: &mut impl Write, replies: &[Value]) -> io::Result<()> {
-    serde_json::to_writer(&mut *out, &agent_sizes_payload(replies))?;
+pub fn write_agent_sizes(
+    out: &mut impl Write,
+    replies: &[Value],
+    exact_bytes: bool,
+) -> io::Result<()> {
+    serde_json::to_writer(&mut *out, &agent_sizes_payload_with(replies, exact_bytes))?;
     out.write_all(b"\n")?;
     out.flush()
 }

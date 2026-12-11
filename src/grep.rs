@@ -32,6 +32,8 @@ const RESTART_HINT: &str = "  fix: restart hyperdrive-helper";
 pub const GREP_HELP: &str = "\
 {PROG} grep - search file contents (aliases: {PROG} g, {PROG} --grep)
 The index picks candidate files first; binary, cloud-only and huge files are skipped.
+Paths outside the index (for example /tmp), or with no helper running, are searched
+directly with the same rules.
 
 USAGE:
   {PROG} grep [FLAGS] <PATTERN> [PATH...]          PATH defaults to the current dir
@@ -40,28 +42,40 @@ USAGE:
 EXAMPLES:
   {PROG} g TODO                          literal text under the current dir
   {PROG} g -rn 'fn main' crates/         drop-in grep -rn style under crates/
-  {PROG} g -e rs 'fn main' ~/proj        only .rs files under ~/proj
+  {PROG} g -rn -e 'fn main' crates/      same: -e VALUE is a pattern when nothing else is
+  {PROG} g -e rs 'fn main' ~/proj        only .rs files under ~/proj (-e VALUE is an extension)
+  {PROG} g 'AUTH_DEBUG|TLS10_FALLBACK'   a|b, \\bword\\b, ^start, end$ switch to regex by themselves
   {PROG} g -E 'todo|fixme' -i            regex, ignore case
+  {PROG} g -v -c TODO                    count lines without TODO
+  {PROG} g -L LICENSE -e rs              .rs files without a LICENSE line
+  {PROG} g -o -E 'v[0-9]+' CHANGELOG.md  only the matched text
+  {PROG} g -h -A 2 -B 1 panic src/       no file names; 1 line before, 2 after
   {PROG} g -w HelperClient               whole identifier, not a substring
   {PROG} g -P alpha -P beta              lines with alpha or beta
   {PROG} g -C 2 -m 3 'panic!'            2 lines of context, 3 matches per file
   {PROG} g -l -0 TODO | xargs -0 nvim
-  {PROG} g --count -g '*.md' draft       match count per file
+  {PROG} g -c -g '*.md' draft            match count per file
   {PROG} g --since 1d -e py import       only files changed in the last day
   {PROG} g -a -e rs unwrap               compact JSON for LLM agents
   {PROG} g -- -v                         pattern that starts with '-'
+  {PROG} g foo /tmp/build.log            outside the index: searched directly
 
 MODE AND CASE:
-  -F, --fixed-strings      literal text (default)
-  -E, --regex              regular expression
+  -F, --fixed-strings      literal text (default; also turns off automatic regex)
+  -E, --regex              regular expression (automatic for unescaped |, \\b \\s \\d \\w,
+                           .* .+, a leading ^ or a trailing $; retried as text if invalid)
   -w, --word, --sym        whole word or identifier
+  -x, --line-regexp        the whole line must match
+  -v, --invert-match       select lines that do not match
+  -e, --regexp <PAT>       pattern, repeatable, any may match (an extension when a PATTERN
+                           is also given and every value reads as one, e.g. -e rs)
   -P, --pattern <PAT>      literal pattern, repeatable (max 16), any may match
   -S, --smart-case         ignore case unless PATTERN has uppercase (default)
   -i, --ignore-case        ignore case
   -s, --case-sensitive     match case exactly
 
 FILTERS (checked in the index before any file is opened):
-  -e, --ext <EXT>          extension (repeatable: -e rs -e toml)
+      --ext <EXT>          extension (repeatable: --ext rs --ext toml; see -e above)
   -t, --type <TYPE>        language type (rust, py, ts, js, go, c, cpp, md, json, toml, yaml, sh)
   -g, --glob, --include <G>  filename glob (repeatable)
       --not-glob, --exclude <G>  exclude filename glob or path word
@@ -79,25 +93,33 @@ SCOPE AND LIMITS:
   -N, -M, --limit <N>      max files (default 50, max 2000; agent 25)
   -m, --max-count <N>      max matches per file (default 10, max 500; agent 3)
       --offset <N>         skip N files (paging)
-  -A, -B, -C <N>           lines of context around each match (0 to 10)
+  -A, -B, -C <N>           lines after, before, or around each match (0 to 10)
       --max-columns <N>    clip each line to N chars (default 200; agent 160)
       --no-trigram         disable Tier 2 trigram prefiltering
 
 OUTPUT:
   (default)                grouped TTY view, or 'path:line:text' when piped
   -l, --files, --files-with-matches  matching file paths only
+  -L, --files-without-match  file paths with no matching line
   -c, --count              'path:count' per file
+  -o, --only-matching      print only the matched text, one match per line
+  -h, --no-filename        no 'path:' prefix ('{PROG} g -h' alone prints this help)
+      --stats              files searched, files matched, matching lines and time on stderr
   -0, --print0             NUL-separated paths (implies --files)
       --pipe               force 'path:line:text' output
       --vimgrep            force 'path:line:col:text' output
   -q, --quiet              suppress output; exit 0 on match, 1 on no match
-  -j, --json               full JSON reply
-  -a, --agent              compact JSON for LLMs (secret files redacted)
+  -j, --json               full JSON reply (with total_matching_files)
+  -a, --agent              compact JSON for LLMs (secret files redacted; total_matching_files)
       --token-budget <N>   agent reply cap in tokens (200 to 8000, default 1500)
       --no-wait            do not wait for the first index build
 
 COMPATIBILITY (accepted from grep/rg):
-  -r, -R, --recursive, -n, --line-number, -H, --with-filename, -I, --no-heading, --color";
+  -r, -R, --recursive, -n, --line-number, -H, --with-filename, -I, --no-heading, --color
+
+ENVIRONMENT:
+  HYPERDRIVE_TIER0=1       skip the helper and search files directly
+  HYPERDRIVE_NO_TIER0=1    fail instead of searching directly when no helper runs";
 
 pub fn print_grep_help(prog: &str) {
     println!("{}", GREP_HELP.replace("{PROG}", prog));
@@ -121,7 +143,7 @@ impl Output {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct GrepOpts {
     pub pattern: Option<String>,
     pub patterns: Vec<String>,
@@ -149,6 +171,27 @@ pub struct GrepOpts {
     pub no_wait: bool,
     pub token_budget: Option<u64>,
     pub context: Option<u64>,
+    /// `-B N`: lines before each selected line (overrides `context` on that side).
+    pub before_context: Option<u64>,
+    /// `-A N`: lines after each selected line (overrides `context` on that side).
+    pub after_context: Option<u64>,
+    /// `-F`, `-E`, `-w` or `-P` was given: never auto-promote the pattern to a regex.
+    pub explicit_mode: bool,
+    /// The pattern was promoted to a regex automatically: on `invalid_regex`, retry as literal
+    /// text (these are the literal patterns to retry with).
+    pub auto_regex_literals: Vec<String>,
+    /// `-h` / `--no-filename`: no leading `path:` on line output.
+    pub no_filename: bool,
+    /// `-v`: select non-matching lines.
+    pub invert: bool,
+    /// `-L`: files without a selected line.
+    pub files_without_match: bool,
+    /// `-o`: print only the matched text.
+    pub only_matching: bool,
+    /// `-x`: the whole line must match.
+    pub line_regexp: bool,
+    /// `--stats`: summary on stderr (text output) and exact totals.
+    pub stats: bool,
     pub limit: Option<u64>,
     pub per_file: Option<u64>,
     pub max_columns: Option<u64>,
@@ -229,16 +272,86 @@ fn push_exclude_dir(o: &mut GrepOpts, raw: &str) {
     if clean.is_empty() {
         return;
     }
-    if clean.contains(['*', '?', '[', '{']) && !clean.starts_with("**/") && !clean.starts_with('/') {
+    if clean.contains(['*', '?', '[', '{']) && !clean.starts_with("**/") && !clean.starts_with('/')
+    {
         o.not_globs.push(format!("**/{clean}/"));
     } else {
         o.not_globs.push(format!("{clean}/"));
     }
 }
 
+/// Whether `raw` reads as a file extension for `-e` (`rs`, `toml`, `.py`, `tsx`): 1 to 12 ASCII
+/// letters or digits with an optional leading dot.
+pub fn looks_like_ext(raw: &str) -> bool {
+    let clean = raw.strip_prefix('.').unwrap_or(raw);
+    (1..=12).contains(&clean.len()) && clean.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Whether a pattern given without `-F`/`-E`/`-w` is unambiguously a regular expression: an
+/// unescaped `|`, a `\b \B \s \S \d \D \w \W` class, `.*` or `.+`, a leading `^` or a trailing
+/// unescaped `$`. Plain punctuation (`foo.rs`, `Vec<u8>`, `fn(a, b)`, `a::b`, `arr[0]`) stays
+/// literal.
+pub fn looks_like_regex(pattern: &str) -> bool {
+    if pattern.starts_with('^') || pattern.contains(".*") || pattern.contains(".+") {
+        return true;
+    }
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if let Some(next) = bytes.get(i + 1)
+                    && matches!(next, b'b' | b'B' | b's' | b'S' | b'd' | b'D' | b'w' | b'W')
+                {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            b'|' => return true,
+            b'$' if i + 1 == bytes.len() => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Escapes regex metacharacters so `text` matches itself.
+pub fn regex_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if matches!(
+            c,
+            '\\' | '.'
+                | '+'
+                | '*'
+                | '?'
+                | '('
+                | ')'
+                | '|'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '^'
+                | '$'
+                | '#'
+                | '&'
+                | '-'
+                | '~'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Parses `hd grep` / `hyp grep` arguments (everything after `grep` / `g`). `Ok(None)` means print help.
 pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
-    if args.is_empty() {
+    // A lone `-h` asks for help; anywhere else it is POSIX `--no-filename`.
+    if args.is_empty() || (args.len() == 1 && args[0] == "-h") {
         return Ok(None);
     }
     let mut o = GrepOpts {
@@ -247,6 +360,8 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
         ..GrepOpts::default()
     };
     let mut positionals: Vec<String> = Vec::new();
+    // `-e VAL`: an extension or a POSIX pattern, decided once every argument is seen.
+    let mut e_vals: Vec<String> = Vec::new();
     let mut files = false;
     let mut count = false;
     let mut used_dir_flag = false;
@@ -258,6 +373,10 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
         args.get(*idx)
             .cloned()
             .ok_or_else(|| format!("missing value for {flag}"))
+    };
+    let set_mode = |o: &mut GrepOpts, mode: &'static str| {
+        o.mode = mode;
+        o.explicit_mode = true;
     };
 
     while i < args.len() {
@@ -274,14 +393,21 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
         }
         if let Some((flag, val)) = arg.strip_prefix("--").and_then(|s| s.split_once('=')) {
             match flag {
-                "pattern" => o.patterns.push(val.to_owned()),
+                "pattern" => {
+                    o.patterns.push(val.to_owned());
+                    o.explicit_mode = true;
+                }
+                "regexp" => e_vals.push(val.to_owned()),
                 "token-budget" => {
                     o.token_budget = Some(parse_range(val, "--token-budget", 200, 8_000)?);
                     o.agent = true;
                 }
-                "context" | "after-context" | "before-context" => {
-                    let n = parse_range(val, "--context", 0, 10)?;
-                    o.context = Some(o.context.unwrap_or(0).max(n));
+                "context" => o.context = Some(parse_range(val, "--context", 0, 10)?),
+                "after-context" => {
+                    o.after_context = Some(parse_range(val, "--after-context", 0, 10)?);
+                }
+                "before-context" => {
+                    o.before_context = Some(parse_range(val, "--before-context", 0, 10)?);
                 }
                 "limit" | "max-files" | "max-results" => {
                     o.limit = Some(parse_range(val, "--limit", 1, 2_000)?);
@@ -322,11 +448,15 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
             continue;
         }
         match arg.as_str() {
-            "-h" | "--help" => return Ok(None),
-            "--fixed-strings" | "--literal" => o.mode = "literal",
-            "--regex" | "--regexp" | "--extended-regexp" => o.mode = "regex",
-            "--word" | "--word-regexp" | "--sym" | "--symbol" => o.mode = "symbol",
-            "--pattern" => o.patterns.push(next_val(&mut i, arg)?),
+            "--help" => return Ok(None),
+            "--fixed-strings" | "--literal" => set_mode(&mut o, "literal"),
+            "--regex" | "--extended-regexp" => set_mode(&mut o, "regex"),
+            "--word" | "--word-regexp" | "--sym" | "--symbol" => set_mode(&mut o, "symbol"),
+            "--regexp" => e_vals.push(next_val(&mut i, arg)?),
+            "--pattern" => {
+                o.patterns.push(next_val(&mut i, arg)?);
+                o.explicit_mode = true;
+            }
             "--ignore-case" => o.case = "insensitive",
             "--case-sensitive" => o.case = "sensitive",
             "--smart-case" => o.case = "smart",
@@ -337,13 +467,20 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
             }
             "--json" => o.json = true,
             "--files" | "--files-with-matches" => files = true,
+            "--files-without-match" => o.files_without_match = true,
+            "--invert-match" => o.invert = true,
+            "--only-matching" => o.only_matching = true,
+            "--line-regexp" => o.line_regexp = true,
+            "--no-filename" => o.no_filename = true,
+            "--with-filename" => o.no_filename = false,
+            "--stats" => o.stats = true,
             "--count" => count = true,
             "--print0" => o.print0 = true,
             "--pipe" | "--line-buffered" => o.pipe = true,
             "--vimgrep" => o.vimgrep = true,
             "--quiet" | "--silent" => o.quiet = true,
             "--no-trigram" => o.no_trigram = true,
-            "--recursive" | "--line-number" | "--with-filename" | "--no-heading" => {}
+            "--recursive" | "--line-number" | "--no-heading" => {}
             "--color" | "--colour" => {
                 if let Some(next) = args.get(i + 1)
                     && matches!(next.as_str(), "auto" | "always" | "never")
@@ -351,9 +488,12 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
                     i += 1;
                 }
             }
-            "--context" | "--after-context" | "--before-context" => {
-                let n = parse_range(&next_val(&mut i, arg)?, arg, 0, 10)?;
-                o.context = Some(o.context.unwrap_or(0).max(n));
+            "--context" => o.context = Some(parse_range(&next_val(&mut i, arg)?, arg, 0, 10)?),
+            "--after-context" => {
+                o.after_context = Some(parse_range(&next_val(&mut i, arg)?, arg, 0, 10)?);
+            }
+            "--before-context" => {
+                o.before_context = Some(parse_range(&next_val(&mut i, arg)?, arg, 0, 10)?);
             }
             "--limit" | "--max-files" | "--max-results" => {
                 o.limit = Some(parse_range(&next_val(&mut i, arg)?, arg, 1, 2_000)?);
@@ -415,15 +555,20 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
                         }
                     };
                     match ch {
-                        'h' => return Ok(None),
-                        'r' | 'R' | 'n' | 'H' | 'I' => {}
+                        'h' => o.no_filename = true,
+                        'H' => o.no_filename = false,
+                        'r' | 'R' | 'n' | 'I' => {}
                         'c' => count = true,
                         'i' => o.case = "insensitive",
                         's' => o.case = "sensitive",
                         'S' => o.case = "smart",
-                        'F' => o.mode = "literal",
-                        'E' => o.mode = "regex",
-                        'w' => o.mode = "symbol",
+                        'F' => set_mode(&mut o, "literal"),
+                        'E' => set_mode(&mut o, "regex"),
+                        'w' => set_mode(&mut o, "symbol"),
+                        'v' => o.invert = true,
+                        'L' => o.files_without_match = true,
+                        'o' => o.only_matching = true,
+                        'x' => o.line_regexp = true,
                         'l' => files = true,
                         'q' => o.quiet = true,
                         '0' => o.print0 = true,
@@ -432,12 +577,17 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
                         'j' => o.json = true,
                         'P' => {
                             o.patterns.push(take_val(&mut i, ch)?);
+                            o.explicit_mode = true;
                             break;
                         }
                         'C' | 'A' | 'B' => {
                             let val = take_val(&mut i, ch)?;
                             let n = parse_range(&val, &format!("-{ch}"), 0, 10)?;
-                            o.context = Some(o.context.unwrap_or(0).max(n));
+                            match ch {
+                                'A' => o.after_context = Some(n),
+                                'B' => o.before_context = Some(n),
+                                _ => o.context = Some(n),
+                            }
                             break;
                         }
                         'N' | 'M' => {
@@ -451,8 +601,7 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
                             break;
                         }
                         'e' => {
-                            let val = take_val(&mut i, ch)?;
-                            o.exts.push(parse_ext(&val)?);
+                            e_vals.push(take_val(&mut i, ch)?);
                             break;
                         }
                         't' => {
@@ -486,11 +635,72 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
         i += 1;
     }
 
-    if o.patterns.is_empty() {
-        if positionals.is_empty() {
-            return Err("missing PATTERN (see 'grep --help')".into());
+    // `-e VAL`: extensions when a pattern comes from elsewhere and every value reads as one
+    // (`hyp g -e rs 'fn main' src/`); POSIX search patterns otherwise
+    // (`hyp g -rn -e 'fn main' src/`, `hyp g -e alpha -e beta src/`). A pattern comes from
+    // elsewhere when `-P` gave one, or a positional is left once the trailing paths are taken:
+    // two or more positionals, or one that is not an existing path.
+    let mut e_patterns: Vec<String> = Vec::new();
+    if !e_vals.is_empty() {
+        let pattern_elsewhere = !o.patterns.is_empty()
+            || positionals.len() >= 2
+            || (positionals.len() == 1 && !Path::new(&positionals[0]).exists());
+        if pattern_elsewhere && e_vals.iter().all(|v| looks_like_ext(v)) {
+            for val in &e_vals {
+                o.exts.push(parse_ext(val)?);
+            }
+        } else {
+            e_patterns = e_vals;
         }
-        o.pattern = Some(positionals.remove(0));
+    }
+    if e_patterns.is_empty() {
+        if o.patterns.is_empty() {
+            if positionals.is_empty() {
+                return Err("missing PATTERN (see 'grep --help')".into());
+            }
+            o.pattern = Some(positionals.remove(0));
+        }
+    } else if e_patterns.len() == 1 && o.patterns.is_empty() {
+        o.pattern = e_patterns.pop();
+    } else {
+        let needs_regex = o.mode == "regex"
+            || (!o.explicit_mode && e_patterns.iter().any(|p| looks_like_regex(p)));
+        if needs_regex {
+            if !o.patterns.is_empty() {
+                return Err(
+                    "-P patterns are literal only (use one -E 'a|b' regex or -e patterns)".into(),
+                );
+            }
+            // Explicit -E: every piece is a regex. Auto: only the pieces that read as one.
+            let explicit = o.mode == "regex";
+            let joined = e_patterns
+                .iter()
+                .map(|p| {
+                    if explicit || looks_like_regex(p) {
+                        format!("(?:{p})")
+                    } else {
+                        format!("(?:{})", regex_escape(p))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("|");
+            if !explicit {
+                o.auto_regex_literals = e_patterns.clone();
+            }
+            o.mode = "regex";
+            o.pattern = Some(joined);
+        } else {
+            o.patterns.extend(e_patterns);
+        }
+    }
+    if !o.explicit_mode
+        && o.patterns.is_empty()
+        && o.auto_regex_literals.is_empty()
+        && let Some(p) = o.pattern.as_deref()
+        && looks_like_regex(p)
+    {
+        o.mode = "regex";
+        o.auto_regex_literals = vec![p.to_owned()];
     }
     if !positionals.is_empty() {
         if used_dir_flag {
@@ -524,17 +734,51 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
     if files && count {
         return Err("use --files or --count, not both".into());
     }
+    if o.files_without_match && count {
+        return Err("use -L or --count, not both".into());
+    }
     if o.print0 && count {
         return Err("-0 works with --files, not --count".into());
     }
     o.output = if count {
         Output::Count
-    } else if files || o.print0 {
+    } else if files || o.print0 || o.files_without_match {
         Output::Files
     } else {
         Output::Matches
     };
     Ok(Some(o))
+}
+
+/// Context lines `(before, after)`: `-B`/`-A` win over `-C` on their side.
+pub fn context_pair(o: &GrepOpts) -> (u64, u64) {
+    let c = o.context.unwrap_or(0);
+    (o.before_context.unwrap_or(c), o.after_context.unwrap_or(c))
+}
+
+/// Whether the request uses a grep v2 field an older helper would ignore silently.
+pub fn uses_v2_fields(o: &GrepOpts) -> bool {
+    let (b, a) = context_pair(o);
+    o.invert || o.files_without_match || o.only_matching || o.line_regexp || b != a
+}
+
+/// The same options in literal mode: the retry after an auto-promoted pattern fails to
+/// compile as a regex.
+pub fn literal_retry(o: &GrepOpts) -> Option<GrepOpts> {
+    if o.auto_regex_literals.is_empty() {
+        return None;
+    }
+    let mut lit = o.clone();
+    lit.mode = "literal";
+    if o.auto_regex_literals.len() == 1 {
+        lit.pattern = Some(o.auto_regex_literals[0].clone());
+        lit.patterns.clear();
+    } else {
+        lit.pattern = None;
+        lit.patterns = o.auto_regex_literals.clone();
+    }
+    lit.auto_regex_literals.clear();
+    Some(lit)
 }
 
 /// Builds the `op: "grep"` request for `scope` (or the first configured scope).
@@ -617,8 +861,32 @@ pub fn build_grep_request_for_scope(o: &GrepOpts, scope: Option<&Path>) -> (Valu
             req["heatmap"] = HEATMAP_DIRS.into();
         }
     }
-    if let Some(c) = o.context {
-        req["context"] = c.into();
+    let (before, after) = context_pair(o);
+    if before == after {
+        if o.context.is_some() || before > 0 {
+            req["context"] = before.into();
+        }
+    } else {
+        // `context` keeps an older helper close (it ignores the asymmetric fields).
+        req["context"] = before.max(after).into();
+        req["before_context"] = before.into();
+        req["after_context"] = after.into();
+    }
+    if o.invert {
+        req["invert_match"] = true.into();
+    }
+    if o.files_without_match {
+        req["files_without_match"] = true.into();
+        req["output"] = "files".into();
+    }
+    if o.only_matching {
+        req["only_matching"] = true.into();
+    }
+    if o.line_regexp {
+        req["line_regexp"] = true.into();
+    }
+    if o.stats {
+        req["stats"] = true.into();
     }
     if let Some(off) = o.offset {
         req["offset"] = off.into();
@@ -635,7 +903,7 @@ pub fn build_grep_request(o: &GrepOpts) -> (Value, bool) {
 /// True when the helper reply contains at least one matching file or match.
 pub fn reply_has_matches(reply: &Value, agent: bool) -> bool {
     if agent {
-        reply["m"].as_u64().unwrap_or(0) > 0
+        reply["m"].as_u64().unwrap_or(0) > 0 || reply["f"].as_array().is_some_and(|f| !f.is_empty())
     } else {
         reply["total_matches"].as_u64().unwrap_or(0) > 0
             || reply["files"]
@@ -678,8 +946,7 @@ pub fn agent_payload(reply: &Value) -> Value {
 }
 
 fn raw_file_path(f: &Value) -> String {
-    let raw = format::hit_display_path(f);
-    client::strip_verbatim_prefix(PathBuf::from(raw))
+    client::strip_verbatim_prefix(PathBuf::from(format::hit_display_path(f)))
         .to_string_lossy()
         .into_owned()
 }
@@ -755,22 +1022,88 @@ fn write_matches(out: &mut impl Write, reply: &Value, cap: usize) -> io::Result<
     Ok(())
 }
 
-fn write_pipe_matches(out: &mut impl Write, reply: &Value, vimgrep: bool) -> io::Result<()> {
+/// POSIX line output: `path:line:text` (`line:text` with `-h`), `path:line:col:text` for
+/// `--vimgrep`. With `-A`/`-B`/`-C`, context lines print as `path-line-text` and a `--` line
+/// separates groups that are not adjacent, as in grep.
+fn write_pipe_matches(
+    out: &mut impl Write,
+    reply: &Value,
+    vimgrep: bool,
+    o: &GrepOpts,
+) -> io::Result<()> {
     let files = reply["files"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let (before, after) = context_pair(o);
+    let with_context = (before > 0 || after > 0) && !o.only_matching;
+    let mut printed_any = false;
     for f in files {
         let path = file_path(f);
-        for m in f["matches"].as_array().into_iter().flatten() {
-            let line = m["line"].as_u64().unwrap_or(0);
-            let text = clean_text(m["text"].as_str().unwrap_or_default());
-            if vimgrep {
-                let col = m["col"].as_u64().unwrap_or(1).max(1);
-                writeln!(out, "{path}:{line}:{col}:{text}")?;
+        let prefix = |sep: char| {
+            if o.no_filename {
+                String::new()
             } else {
-                writeln!(out, "{path}:{line}:{text}")?;
+                format!("{path}{sep}")
+            }
+        };
+        if !with_context {
+            for m in f["matches"].as_array().into_iter().flatten() {
+                let line = m["line"].as_u64().unwrap_or(0);
+                let text = clean_text(m["text"].as_str().unwrap_or_default());
+                let head = prefix(':');
+                if vimgrep {
+                    let col = m["col"].as_u64().unwrap_or(1).max(1);
+                    writeln!(out, "{head}{line}:{col}:{text}")?;
+                } else {
+                    writeln!(out, "{head}{line}:{text}")?;
+                }
+            }
+            continue;
+        }
+        let mut prev: Option<u64> = None;
+        for (n, (col, text)) in merged_lines(f) {
+            if prev.is_none_or(|p| n > p + 1) && printed_any {
+                writeln!(out, "--")?;
+            }
+            prev = Some(n);
+            printed_any = true;
+            let text = clean_text(&text);
+            match col {
+                Some(c) if vimgrep => writeln!(out, "{}{n}:{}:{text}", prefix(':'), c.max(1))?,
+                Some(_) => writeln!(out, "{}{n}:{text}", prefix(':'))?,
+                None => writeln!(out, "{}{n}-{text}", prefix('-'))?,
             }
         }
     }
     Ok(())
+}
+
+/// The lines of one file hit, match and context merged: line -> (col for a match, None for
+/// context; text). A match wins over context of the same line.
+fn merged_lines(f: &Value) -> BTreeMap<u64, (Option<u64>, String)> {
+    let mut lines: BTreeMap<u64, (Option<u64>, String)> = BTreeMap::new();
+    for m in f["matches"].as_array().into_iter().flatten() {
+        let line = m["line"].as_u64().unwrap_or(0);
+        let before = m["before"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let after = m["after"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let first = line.saturating_sub(before.len() as u64);
+        for (k, t) in before.iter().enumerate() {
+            lines
+                .entry(first + k as u64)
+                .or_insert_with(|| (None, t.as_str().unwrap_or_default().to_owned()));
+        }
+        lines.insert(
+            line,
+            (
+                Some(m["col"].as_u64().unwrap_or(0)),
+                m["text"].as_str().unwrap_or_default().to_owned(),
+            ),
+        );
+        for (k, t) in after.iter().enumerate() {
+            lines
+                .entry(line + 1 + k as u64)
+                .or_insert_with(|| (None, t.as_str().unwrap_or_default().to_owned()));
+        }
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -806,7 +1139,7 @@ pub fn write_grep_output_for_terminal(
         Output::Files => {
             let sep = if o.print0 { b'\0' } else { b'\n' };
             for f in files {
-                // Raw path for -0 (exact bytes for xargs); escaped path for terminals.
+                // Raw path for -0 (exact bytes for xargs, sans Windows verbatim prefix); escaped for terminals.
                 let path = if o.print0 {
                     raw_file_path(f)
                 } else {
@@ -818,17 +1151,18 @@ pub fn write_grep_output_for_terminal(
         }
         Output::Count => {
             for f in files {
-                writeln!(
-                    out,
-                    "{}:{}",
-                    file_path(f),
-                    f["match_count"].as_u64().unwrap_or(0)
-                )?;
+                let n = f["match_count"].as_u64().unwrap_or(0);
+                if o.no_filename {
+                    writeln!(out, "{n}")?;
+                } else {
+                    writeln!(out, "{}:{n}", file_path(f))?;
+                }
             }
         }
         Output::Matches => {
-            if o.vimgrep || o.pipe || !is_tty {
-                write_pipe_matches(out, reply, o.vimgrep)?;
+            // `-h` and `-o` read best as plain lines, like grep, even on a terminal.
+            if o.vimgrep || o.pipe || !is_tty || o.no_filename || o.only_matching {
+                write_pipe_matches(out, reply, o.vimgrep, o)?;
             } else {
                 let cap = TTY_LINE_CAP.max(o.max_columns.unwrap_or(0) as usize + 24);
                 write_matches(out, reply, cap)?;
@@ -838,12 +1172,201 @@ pub fn write_grep_output_for_terminal(
     out.flush()
 }
 
+/// Helper errors and scope verdicts that a direct Tier 0 scan answers instead: the path is
+/// outside every indexed root, or excluded or not indexed inside one.
+const TIER0_SCOPE_CODES: [&str; 4] = [
+    "invalid_scope",
+    "outside_root",
+    "scope_excluded",
+    "scope_not_indexed",
+];
+
+/// What one scope's search produced.
+enum ScopeOutcome {
+    Reply(Value),
+    /// Search this scope directly (Tier 0); the text says why.
+    Tier0(String),
+}
+
+/// Running `--stats` totals across scopes.
+#[derive(Default)]
+struct StatsTotals {
+    searched: u64,
+    matched: u64,
+    matches: u64,
+}
+
+impl StatsTotals {
+    fn add(&mut self, reply: &Value) {
+        let stats = &reply["stats"];
+        self.searched += stats["files_searched"]
+            .as_u64()
+            .or_else(|| reply["scanned"].as_u64())
+            .unwrap_or(0);
+        self.matched += reply["total_matching_files"]
+            .as_u64()
+            .or_else(|| reply["total_files"].as_u64())
+            .unwrap_or(0);
+        self.matches += reply["total_matches"]
+            .as_u64()
+            .or_else(|| reply["m"].as_u64())
+            .unwrap_or(0);
+    }
+}
+
+fn first_line(text: &str) -> &str {
+    text.lines().next().unwrap_or(text)
+}
+
+/// Asks the helper for one scope. `Ok(Tier0)` when a direct scan should answer instead.
+fn helper_scope(
+    client: &mut client::HelperClient,
+    o: &GrepOpts,
+    scope: &Path,
+) -> Result<ScopeOutcome, String> {
+    let (req, need_hidden) = build_grep_request_for_scope(o, Some(scope));
+    if need_hidden && let Err(e) = client.ensure_hidden_ready(None) {
+        return Ok(ScopeOutcome::Tier0(first_line(&e).to_owned()));
+    }
+    let reply = match client.request_waiting_for_base(req, !o.no_wait) {
+        Ok(reply) => reply,
+        Err(e) => return Ok(ScopeOutcome::Tier0(first_line(&e).to_owned())),
+    };
+    if reply["ok"] != true {
+        let code = reply["error"].as_str().unwrap_or("");
+        if TIER0_SCOPE_CODES.contains(&code) {
+            return Ok(ScopeOutcome::Tier0(code.to_owned()));
+        }
+        return Err(grep_error(&reply));
+    }
+    let reason = reply["scope_reason"]
+        .as_str()
+        .or_else(|| reply["sr"].as_str());
+    if let Some(reason) = reason
+        && TIER0_SCOPE_CODES.contains(&reason)
+        && !reply_has_matches(&reply, o.agent)
+    {
+        return Ok(ScopeOutcome::Tier0(reason.to_owned()));
+    }
+    if uses_v2_fields(o) && reply.get("total_matching_files").is_none() {
+        // A helper that predates grep v2 ignores -v/-L/-o/-x and -A/-B: never show its
+        // answer for a different question.
+        return Ok(ScopeOutcome::Tier0(
+            "helper predates grep v2 options".into(),
+        ));
+    }
+    Ok(ScopeOutcome::Reply(reply))
+}
+
+/// `hyp grep`: every scope through the helper, or through the in-process Tier 0 walk when the
+/// helper cannot answer for it (`invalid_scope`, `scope_excluded`, `outside_root`, no daemon).
+/// An auto-promoted regex that fails to compile is retried once as literal text.
+pub fn run_grep(
+    prog: &str,
+    opts: GrepOpts,
+    out: &mut impl Write,
+    is_tty: bool,
+) -> Result<i32, String> {
+    let started = std::time::Instant::now();
+    let human = !opts.agent && !opts.json;
+    let mut opts = opts;
+    let mut client = if std::env::var_os("HYPERDRIVE_TIER0").is_some_and(|v| v == "1") {
+        None
+    } else {
+        match client::HelperClient::connect_or_spawn() {
+            Ok(c) => Some(c),
+            Err(e) => {
+                if std::env::var_os("HYPERDRIVE_NO_TIER0").is_some_and(|v| v == "1") {
+                    return Err(e);
+                }
+                if human && !opts.quiet {
+                    eprintln!(
+                        "{prog}: note: helper unavailable ({}); searching files directly",
+                        first_line(&e)
+                    );
+                }
+                None
+            }
+        }
+    };
+    let mut any_match = false;
+    let mut totals = StatsTotals::default();
+    let scopes = opts.scopes.clone();
+    for scope in &scopes {
+        let mut outcome = match client.as_mut() {
+            Some(c) => match helper_scope(c, &opts, scope) {
+                Err(e) if e.starts_with("invalid regex") => match literal_retry(&opts) {
+                    Some(lit) => {
+                        opts = lit;
+                        helper_scope(c, &opts, scope)?
+                    }
+                    None => return Err(e),
+                },
+                other => other?,
+            },
+            None => ScopeOutcome::Tier0(String::new()),
+        };
+        if let ScopeOutcome::Tier0(reason) = &outcome {
+            if client.is_some() && human && !opts.quiet && !reason.is_empty() {
+                eprintln!(
+                    "{prog}: note: {} is not served by the index ({reason}); searched it directly",
+                    scope.display()
+                );
+            }
+            let reply = match crate::tier0::search(&opts, scope) {
+                Err(e) if e.starts_with("invalid regex") => match literal_retry(&opts) {
+                    Some(lit) => {
+                        opts = lit;
+                        crate::tier0::search(&opts, scope)?
+                    }
+                    None => return Err(e),
+                },
+                other => other?,
+            };
+            outcome = ScopeOutcome::Reply(reply);
+        }
+        let ScopeOutcome::Reply(reply) = outcome else {
+            unreachable!("Tier 0 always answers")
+        };
+        totals.add(&reply);
+        any_match |= reply_has_matches(&reply, opts.agent);
+        if !opts.quiet {
+            write_grep_output_for_terminal(out, &reply, &opts, is_tty)
+                .map_err(|e| e.to_string())?;
+            if human {
+                for note in grep_notes(&reply) {
+                    eprintln!("{prog}: {note}");
+                }
+            }
+        }
+        if opts.quiet && any_match {
+            break;
+        }
+    }
+    if opts.stats && human && !opts.quiet {
+        eprintln!(
+            "{prog}: stats: {} files searched, {} files matched, {} matching lines, {} ms",
+            totals.searched,
+            totals.matched,
+            totals.matches,
+            started.elapsed().as_millis()
+        );
+    }
+    if human && !any_match {
+        return Ok(1);
+    }
+    Ok(0)
+}
+
 /// Short stderr notes for human output: truncation, partial coverage, early stop.
 pub fn grep_notes(reply: &Value) -> Vec<String> {
     let mut notes = Vec::new();
     if reply["truncated"] == true {
         let shown = reply["files"].as_array().map_or(0, Vec::len);
-        let total = reply["total_files"].as_u64().unwrap_or(0);
+        let total = reply["total_matching_files"]
+            .as_u64()
+            .or_else(|| reply["total_files"].as_u64())
+            .unwrap_or(0);
         let next = reply["next_offset"]
             .as_u64()
             .map(|n| format!(", or page with --offset {n}"))
@@ -958,10 +1481,19 @@ mod tests {
     #[test]
     fn grep_and_rg_drop_in_flags_and_clusters() {
         let o = parse(&["-rn", "SearchFilter"]);
-        assert_eq!((o.mode, o.case, o.output), ("literal", "smart", Output::Matches));
+        assert_eq!(
+            (o.mode, o.case, o.output),
+            ("literal", "smart", Output::Matches)
+        );
         assert!(!o.hidden);
 
-        let o = parse(&["-rni", "-E", "--include=*.rs", "--exclude-dir=target", "fn\\s+open"]);
+        let o = parse(&[
+            "-rni",
+            "-E",
+            "--include=*.rs",
+            "--exclude-dir=target",
+            "fn\\s+open",
+        ]);
         assert_eq!((o.mode, o.case), ("regex", "insensitive"));
         assert_eq!(o.globs, ["*.rs"]);
         assert_eq!(o.not_globs, ["target/"]);
@@ -978,9 +1510,24 @@ mod tests {
         let o = parse(&["-iE", "a|b"]);
         assert_eq!((o.mode, o.case), ("regex", "insensitive"));
 
-        let o = parse(&["-t", "rust", "-A", "2", "-B", "1", "-N", "7", "--no-trigram", "unwrap"]);
+        let o = parse(&[
+            "-t",
+            "rust",
+            "-A",
+            "2",
+            "-B",
+            "1",
+            "-N",
+            "7",
+            "--no-trigram",
+            "unwrap",
+        ]);
         assert_eq!(o.exts, ["rs"]);
-        assert_eq!(o.context, Some(2));
+        assert_eq!(
+            (o.before_context, o.after_context, o.context),
+            (Some(1), Some(2), None)
+        );
+        assert_eq!(context_pair(&o), (1, 2));
         assert_eq!(o.limit, Some(7));
         assert!(o.no_trigram);
 
@@ -1041,10 +1588,11 @@ mod tests {
         assert!(o.print0 && o.output == Output::Files);
         assert_eq!(parse(&["--count", "x"]).output, Output::Count);
         assert_eq!(parse(&["-c", "x"]).output, Output::Count);
-        assert_eq!(parse(&["-rc", "x"]).output, Output::Count);
+        let rc = parse(&["-rc", "x"]);
+        assert_eq!(rc.output, Output::Count);
         let ci = parse(&["-ci", "x"]);
-        assert_eq!(ci.output, Output::Count);
-        assert_eq!(ci.case, "insensitive");
+        assert_eq!((ci.output, ci.case), (Output::Count, "insensitive"));
+        assert_eq!(parse(&["--cwd", "x"]).output, Output::Matches);
         let o = parse(&["--token-budget", "900", "x"]);
         assert!(o.agent && o.token_budget == Some(900));
         assert_eq!(parse(&["--", "-v"]).pattern.as_deref(), Some("-v"));
@@ -1052,8 +1600,7 @@ mod tests {
         assert!(parse_grep_args(&[]).unwrap().is_none());
         assert!(parse_grep_args(&argv(&["-h"])).unwrap().is_none());
         for bad in [
-            &["-e", "rs"][..],
-            &["-v"],
+            &["-v"][..],
             &["-Zq", "x"],
             &["-l5", "x"],
             &["--files", "--count", "x"],
@@ -1162,7 +1709,10 @@ mod tests {
         let q = render_tty(&full_reply(), &parse(&["-q", "foo"]), false);
         assert_eq!(q, "");
         assert!(reply_has_matches(&full_reply(), false));
-        assert!(!reply_has_matches(&json!({"ok": true, "total_matches": 0, "files": []}), false));
+        assert!(!reply_has_matches(
+            &json!({"ok": true, "total_matches": 0, "files": []}),
+            false
+        ));
         assert!(reply_has_matches(&json!({"ok": true, "m": 2}), true));
         assert!(!reply_has_matches(&json!({"ok": true, "m": 0}), true));
     }
@@ -1190,13 +1740,16 @@ mod tests {
             render(&reply, &parse(&["-0", "x"])),
             "/r/src/a.rs\0/r/b\u{1b}[31m.rs\0"
         );
-        let win_reply = json!({
+        let win_verbatim = json!({
             "ok": true,
-            "files": [{"path": r"\\?\C:\repo\src\a.rs", "match_count": 2}]
+            "files": [
+                {"path": r"\\?\C:\Users\demo\src\a.rs", "match_count": 1},
+                {"path": r"\\?\UNC\server\share\b.rs", "match_count": 1}
+            ]
         });
         assert_eq!(
-            render(&win_reply, &parse(&["-l", "-0", "x"])),
-            "C:\\repo\\src\\a.rs\0"
+            render(&win_verbatim, &parse(&["-0", "x"])),
+            "C:\\Users\\demo\\src\\a.rs\0\\\\server\\share\\b.rs\0"
         );
         assert_eq!(
             render(&reply, &parse(&["--count", "x"])),
@@ -1246,5 +1799,211 @@ mod tests {
         assert!(notes[0].contains("showing 1 of 40+") && notes[0].contains("--offset 1"));
         assert!(notes[2].contains("stale (replay)"));
         assert!(notes[3].contains("outside_root"));
+    }
+
+    #[test]
+    fn auto_regex_promotes_only_unambiguous_patterns() {
+        for re in [
+            "AUTH_BYPASS_DEBUG_FLAG|LEGACY_TLS10_FALLBACK",
+            r"\bword\b",
+            "^pub fn",
+            "end$",
+            r"\d+ items",
+            r"a\s+b",
+            "foo.*bar",
+            "x.+y",
+            r"\W",
+        ] {
+            let o = parse(&[re]);
+            assert_eq!(o.mode, "regex", "{re}");
+            assert_eq!(o.auto_regex_literals, [re.to_owned()], "{re}");
+        }
+        for lit in [
+            "foo.rs", "Vec<u8>", "fn(a, b)", "a::b", "arr[0]", r"a\|b", "$HOME", "cost: $5", "x?",
+            "a+b",
+        ] {
+            let o = parse(&[lit]);
+            assert_eq!(o.mode, "literal", "{lit}");
+            assert!(o.auto_regex_literals.is_empty(), "{lit}");
+        }
+        // Any explicit mode flag wins.
+        for flag in ["-F", "--fixed-strings", "-w", "-E"] {
+            let o = parse(&[flag, "a|b"]);
+            assert!(
+                o.explicit_mode && o.auto_regex_literals.is_empty(),
+                "{flag}"
+            );
+        }
+        assert_eq!(parse(&["-F", "a|b"]).mode, "literal");
+        assert_eq!(parse(&["-w", "a|b"]).mode, "symbol");
+        // -P lists stay literal.
+        let o = parse(&["-P", "a|b", "-P", "c"]);
+        assert_eq!((o.mode, o.patterns.len()), ("literal", 2));
+
+        // The retry after `invalid_regex` searches the literal text.
+        let o = parse(&["foo(|bar"]);
+        assert_eq!(o.mode, "regex");
+        let lit = literal_retry(&o).expect("auto regex has a literal retry");
+        assert_eq!(
+            (lit.mode, lit.pattern.as_deref()),
+            ("literal", Some("foo(|bar"))
+        );
+        assert!(literal_retry(&parse(&["-E", "foo(|bar"])).is_none());
+    }
+
+    #[test]
+    fn dash_h_is_help_alone_and_no_filename_otherwise() {
+        assert!(parse_grep_args(&argv(&["-h"])).unwrap().is_none());
+        assert!(parse_grep_args(&argv(&["--help"])).unwrap().is_none());
+        assert!(parse_grep_args(&argv(&["x", "--help"])).unwrap().is_none());
+        let tmp = env::temp_dir().to_string_lossy().into_owned();
+        let o = parse(&["-h", "PAT", &tmp]);
+        assert!(o.no_filename);
+        assert_eq!(o.pattern.as_deref(), Some("PAT"));
+        assert!(parse(&["-rhn", "PAT"]).no_filename);
+        assert!(parse(&["--no-filename", "PAT"]).no_filename);
+        assert!(!parse(&["-h", "-H", "PAT"]).no_filename);
+
+        let piped = render_tty(&full_reply(), &parse(&["-h", "foo"]), false);
+        assert_eq!(piped, "3:    let x = foo();\n4:bar(foo);\n9:foo\n");
+        let tty = render_tty(&full_reply(), &parse(&["-h", "foo"]), true);
+        assert_eq!(tty, piped, "-h prints plain lines on a terminal too");
+        let counts = render(&full_reply(), &parse(&["-h", "-c", "foo"]));
+        assert_eq!(counts, "2\n1\n");
+    }
+
+    #[test]
+    fn dash_e_is_an_extension_or_a_pattern() {
+        let tmp = env::temp_dir().to_string_lossy().into_owned();
+        // A pattern comes from elsewhere and the value reads as an extension.
+        let o = parse(&["-e", "rs", "fn main", &tmp]);
+        assert_eq!(parse(&["-e", "rs", "no_such_path_pattern"]).exts, ["rs"]);
+        let o2 = parse(&["-e", "rs", &tmp]);
+        assert_eq!(
+            (o2.pattern.as_deref(), o2.exts.len()),
+            (Some("rs"), 0),
+            "-e PAT DIR is grep"
+        );
+        assert_eq!(
+            (o.pattern.as_deref(), o.exts.as_slice()),
+            (Some("fn main"), &["rs".to_owned()][..])
+        );
+        let o = parse(&["-e", ".py", "-e", "tsx", "import"]);
+        assert_eq!(o.exts, ["py", "tsx"]);
+        assert_eq!(parse(&["-ers", "x"]).exts, ["rs"]);
+        // The only text is the -e value: POSIX pattern, every positional is a path.
+        let o = parse(&["-rn", "-e", "fn main", &tmp]);
+        assert_eq!(o.pattern.as_deref(), Some("fn main"));
+        assert!(o.exts.is_empty());
+        assert_eq!(o.scopes.len(), 1);
+        assert!(o.scopes[0].is_absolute());
+        let o = parse(&["-e", "rs"]);
+        assert_eq!(o.pattern.as_deref(), Some("rs"));
+        // Not an extension: a pattern even with a path after it.
+        let o = parse(&["-e", "foo|bar", &tmp]);
+        assert_eq!((o.mode, o.pattern.as_deref()), ("regex", Some("foo|bar")));
+        // Several literal -e values: any may match.
+        let o = parse(&["-e", "alpha", "-e", "beta"]);
+        assert_eq!(
+            (o.mode, o.patterns.as_slice()),
+            ("literal", &["alpha".to_owned(), "beta".to_owned()][..])
+        );
+        assert!(o.pattern.is_none());
+        let o = parse(&["-e", "alpha", "-e", "beta", &tmp]);
+        assert!(o.exts.is_empty() && o.patterns.len() == 2, "{o:?}");
+        // One needs a regex: join, escaping the literal pieces.
+        let o = parse(&["-e", "foo.rs", "-e", r"\bbar\b"]);
+        assert_eq!(o.mode, "regex");
+        assert_eq!(o.pattern.as_deref(), Some(r"(?:foo\.rs)|(?:\bbar\b)"));
+        assert_eq!(o.auto_regex_literals, ["foo.rs", r"\bbar\b"]);
+        let o = parse(&["-E", "-e", "a.c", "-e", "x+"]);
+        assert_eq!(o.pattern.as_deref(), Some("(?:a.c)|(?:x+)"));
+        assert!(o.auto_regex_literals.is_empty());
+        // --ext is always an extension; --regexp always a pattern.
+        let o = parse(&["--ext", "md", "--regexp", "rs"]);
+        assert_eq!(
+            (o.exts.as_slice(), o.pattern.as_deref()),
+            (&["md".to_owned()][..], Some("rs"))
+        );
+        assert!(parse_grep_args(&argv(&["--ext", "a b", "x"])).is_err());
+    }
+
+    #[test]
+    fn v2_flags_reach_the_request() {
+        let o = parse(&["-v", "-x", "--stats", "-A", "2", "-B", "1", "foo"]);
+        assert!(o.invert && o.line_regexp && o.stats);
+        let (req, _) = build_grep_request(&o);
+        assert_eq!(req["invert_match"], true);
+        assert_eq!(req["line_regexp"], true);
+        assert_eq!(req["stats"], true);
+        assert_eq!(
+            (req["before_context"].clone(), req["after_context"].clone()),
+            (json!(1), json!(2))
+        );
+        assert_eq!(req["context"], 2, "older helpers still get some context");
+        assert!(uses_v2_fields(&o));
+
+        let (req, _) = build_grep_request(&parse(&["-C", "3", "-A", "3", "foo"]));
+        assert_eq!(req["context"], 3);
+        assert!(
+            req.get("before_context").is_none(),
+            "symmetric context stays legacy"
+        );
+
+        let o = parse(&["-L", "foo"]);
+        assert_eq!(o.output, Output::Files);
+        let (req, _) = build_grep_request(&o);
+        assert_eq!(
+            (req["files_without_match"].clone(), req["output"].clone()),
+            (json!(true), json!("files"))
+        );
+        let (req, _) = build_grep_request(&parse(&["-o", "-E", "v\\d+"]));
+        assert_eq!(req["only_matching"], true);
+        let (req, _) = build_grep_request(&parse(&[
+            "--invert-match",
+            "--files-without-match",
+            "--only-matching",
+            "--line-regexp",
+            "foo",
+        ]));
+        for key in [
+            "invert_match",
+            "files_without_match",
+            "only_matching",
+            "line_regexp",
+        ] {
+            assert_eq!(req[key], true, "{key}");
+        }
+        assert!(!uses_v2_fields(&parse(&["-C", "2", "foo"])));
+        assert!(parse_grep_args(&argv(&["-L", "-c", "foo"])).is_err());
+    }
+
+    #[test]
+    fn pipe_output_prints_grep_style_context_and_only_matching() {
+        let reply = json!({"ok": true, "files": [
+            {"path": "/r/a.rs", "match_count": 2, "matches": [
+                {"line": 3, "col": 1, "text": "hit one", "before": ["two"], "after": ["four", "five"]},
+                {"line": 9, "col": 1, "text": "hit two", "before": ["eight"]}
+            ]},
+            {"path": "/r/b.rs", "match_count": 1, "matches": [{"line": 1, "col": 1, "text": "hit"}]}
+        ]});
+        let s = render_tty(&reply, &parse(&["-B", "1", "-A", "2", "hit"]), false);
+        assert_eq!(
+            s,
+            "/r/a.rs-2-two\n/r/a.rs:3:hit one\n/r/a.rs-4-four\n/r/a.rs-5-five\n--\n/r/a.rs-8-eight\n/r/a.rs:9:hit two\n--\n/r/b.rs:1:hit\n"
+        );
+        let h = render_tty(&reply, &parse(&["-h", "-C", "1", "hit"]), false);
+        assert!(h.starts_with("2-two\n3:hit one\n"), "{h}");
+        let only = json!({"ok": true, "files": [{"path": "/r/a.rs", "match_count": 1, "matches": [
+            {"line": 1, "col": 3, "text": "v1"}, {"line": 1, "col": 8, "text": "v22"}]}]});
+        assert_eq!(
+            render_tty(&only, &parse(&["-o", "-E", "v\\d+"]), true),
+            "/r/a.rs:1:v1\n/r/a.rs:1:v22\n"
+        );
+        // -L lists files.
+        let l = json!({"ok": true, "files": [{"path": "/r/none.rs", "match_count": 0}]});
+        assert_eq!(render(&l, &parse(&["-L", "x"])), "/r/none.rs\n");
+        assert!(reply_has_matches(&l, false));
+        assert!(reply_has_matches(&json!({"m": 0, "f": ["none.rs"]}), true));
     }
 }

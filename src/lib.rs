@@ -1,6 +1,8 @@
 mod client;
 mod format;
 mod grep;
+mod setup;
+mod tier0;
 
 use serde_json::{Value, json};
 use std::env;
@@ -74,12 +76,16 @@ enum CommandMode {
     Version,
     Doctor,
     GrepHelp,
+    SetupHelp,
+    Setup(setup::SetupOpts),
     Grep(grep::GrepOpts),
     Find(SearchOpts),
     Sizes {
         paths: Vec<PathBuf>,
         json: bool,
         agent: bool,
+        /// `-b` / `--bytes`: exact integer byte counts (`du -sb`).
+        bytes: bool,
         no_wait: bool,
     },
     Recent(SearchOpts),
@@ -113,9 +119,10 @@ USAGE:
   {PROG} [FLAGS] <WORDS...> [DIR]    search names (all words must match)
   {PROG} g [FLAGS] <PATTERN> [PATH]  search file contents (= {PROG} grep; '{PROG} g -h')
   {PROG} recent [--since 5m] [DIR]   files changed or deleted recently
-  {PROG} sizes [DIR...]              folder size, file and folder counts
+  {PROG} sizes [-b|-h] [DIR...]      folder size, file and folder counts (-b: exact bytes)
   {PROG} status                      index root, coverage, entries
   {PROG} doctor                      diagnose socket/pipe and helper setup
+  {PROG} setup [--all|--agent SLUG]   register hyp + hyperdrive-mcp with 27 AI coding agents
   {PROG} root [list|add DIR|rm DIR|content]  manage indexed roots and Tier 2 trigram index
 
 EXAMPLES:
@@ -225,6 +232,12 @@ fn parse_args(args: &[String]) -> Result<CommandMode, String> {
         "-h" | "--help" | "help" => return Ok(CommandMode::Help),
         "-V" | "--version" | "version" => return Ok(CommandMode::Version),
         "doctor" => return Ok(CommandMode::Doctor),
+        "setup" => {
+            return Ok(match setup::parse_setup_args(&args[1..])? {
+                None => CommandMode::SetupHelp,
+                Some(opts) => CommandMode::Setup(opts),
+            });
+        }
         "grep" | "g" => {
             return Ok(match grep::parse_grep_args(&args[1..])? {
                 None => CommandMode::GrepHelp,
@@ -252,6 +265,7 @@ fn parse_args(args: &[String]) -> Result<CommandMode, String> {
         }
         "root" => return parse_root_subcommand(&args[1..]),
         "sizes" => return parse_sizes_subcommand(&args[1..]),
+        "du" => return parse_sizes_subcommand(&args[1..]),
         "recent" => {
             return Ok(match parse_search_opts(&args[1..], true)? {
                 None => CommandMode::Help,
@@ -259,6 +273,16 @@ fn parse_args(args: &[String]) -> Result<CommandMode, String> {
             });
         }
         _ => {}
+    }
+
+    // `hyp -b sizes DIR`, `hyp -a sizes`: sizes flags may come before the subcommand.
+    if let Some(k) = args.iter().position(|a| a == "sizes")
+        && k > 0
+        && args[..k].iter().all(|a| is_sizes_flag(a))
+    {
+        let mut rest: Vec<String> = args[..k].to_vec();
+        rest.extend_from_slice(&args[k + 1..]);
+        return parse_sizes_subcommand(&rest);
     }
 
     let ddash = args.iter().position(|a| a == "--").unwrap_or(args.len());
@@ -371,9 +395,38 @@ fn root_remove_line(reply: &Value) -> String {
     )
 }
 
+/// Long `sizes` flags, `du` and agent spellings. `-s`, `-L` and `--apparent-size` are
+/// accepted for `du` compatibility: sizes are always per-folder totals of apparent file sizes
+/// and the index never follows symlinks.
+const SIZES_LONG_FLAGS: [&str; 10] = [
+    "--bytes",
+    "--human-readable",
+    "--summarize",
+    "--dereference",
+    "--apparent-size",
+    "--json",
+    "--agent",
+    "--no-wait",
+    "--total",
+    "--si",
+];
+
+/// Short `sizes` flags; they may be clustered (`-sb`, `-shL`).
+const SIZES_SHORT_FLAGS: &str = "bhsLja";
+
+fn is_sizes_flag(arg: &str) -> bool {
+    SIZES_LONG_FLAGS.contains(&arg)
+        || arg.strip_prefix('-').is_some_and(|c| {
+            !c.is_empty()
+                && !c.starts_with('-')
+                && c.chars().all(|ch| SIZES_SHORT_FLAGS.contains(ch))
+        })
+}
+
 fn parse_sizes_subcommand(args: &[String]) -> Result<CommandMode, String> {
     let mut json = false;
     let mut agent = false;
+    let mut bytes = false;
     let mut no_wait = false;
     let mut raw_paths = Vec::new();
     let mut after_ddash = false;
@@ -384,11 +437,30 @@ fn parse_sizes_subcommand(args: &[String]) -> Result<CommandMode, String> {
         }
         match a.as_str() {
             "--" => after_ddash = true,
+            "--help" => return Ok(CommandMode::Help),
             "-j" | "--json" => json = true,
             "-a" | "--agent" => agent = true,
+            "-b" | "--bytes" => bytes = true,
+            "-h" | "--human-readable" | "--si" => bytes = false,
+            "-s" | "--summarize" | "-L" | "--dereference" | "--apparent-size" | "-c"
+            | "--total" => {}
             "--no-wait" => no_wait = true,
-            "-h" | "--help" => return Ok(CommandMode::Help),
-            s if s.starts_with('-') => return Err(format!("unknown sizes flag: {s}")),
+            s if s.starts_with('-') && s.len() > 1 && is_sizes_flag(s) => {
+                for ch in s[1..].chars() {
+                    match ch {
+                        'b' => bytes = true,
+                        'h' => bytes = false,
+                        'j' => json = true,
+                        'a' => agent = true,
+                        _ => {}
+                    }
+                }
+            }
+            s if s.starts_with('-') && s.len() > 1 => {
+                return Err(format!(
+                    "unknown sizes flag: {s} (sizes takes -b/--bytes, -h, -s, -L, -j, -a, --no-wait)"
+                ));
+            }
             s => raw_paths.push(s),
         }
     }
@@ -404,6 +476,7 @@ fn parse_sizes_subcommand(args: &[String]) -> Result<CommandMode, String> {
         paths,
         json,
         agent,
+        bytes,
         no_wait,
     })
 }
@@ -679,15 +752,27 @@ fn is_grep_invocation(args: &[String]) -> bool {
     args[..ddash].iter().any(|a| a == "--grep")
 }
 
-fn run(prog: &str) -> Result<i32, (i32, String)> {
-    let raw_args: Vec<String> = env::args().skip(1).collect();
-    let err_code = if is_grep_invocation(&raw_args) { 2 } else { 1 };
-    run_args(prog, &raw_args).map_err(|e| (err_code, e))
+/// Exit code of a command line that does not parse: 2 for usage and flag errors, as in grep
+/// and du; 1 when a named path does not exist or is not a folder.
+fn parse_error_code(raw_args: &[String], err: &str) -> i32 {
+    if is_grep_invocation(raw_args) {
+        return 2;
+    }
+    if err.starts_with("cannot resolve path") || err.contains("is not a directory") {
+        1
+    } else {
+        2
+    }
 }
 
-fn run_args(prog: &str, raw_args: &[String]) -> Result<i32, String> {
-    let mode = parse_args(raw_args)?;
+fn run(prog: &str) -> Result<i32, (i32, String)> {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let mode = parse_args(&raw_args).map_err(|e| (parse_error_code(&raw_args, &e), e))?;
+    let err_code = if is_grep_invocation(&raw_args) { 2 } else { 1 };
+    run_mode(prog, mode).map_err(|e| (err_code, e))
+}
 
+fn run_mode(prog: &str, mode: CommandMode) -> Result<i32, String> {
     match mode {
         CommandMode::Help => {
             print_help(prog);
@@ -706,16 +791,32 @@ fn run_args(prog: &str, raw_args: &[String]) -> Result<i32, String> {
             grep::print_grep_help(prog);
             return Ok(0);
         }
+        CommandMode::SetupHelp => {
+            setup::print_setup_help(prog);
+            return Ok(0);
+        }
+        CommandMode::Setup(opts) => return setup::run_setup(prog, &opts),
+        CommandMode::Grep(opts) => {
+            let stdout = io::stdout();
+            let is_tty = stdout.is_terminal();
+            let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
+            return grep::run_grep(prog, opts, &mut out, is_tty);
+        }
         _ => {}
     }
 
     let mut client = client::HelperClient::connect_or_spawn()?;
     let stdout = io::stdout();
-    let is_tty = stdout.is_terminal();
     let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
 
     match mode {
-        CommandMode::Help | CommandMode::Version | CommandMode::Doctor | CommandMode::GrepHelp => {
+        CommandMode::Help
+        | CommandMode::Version
+        | CommandMode::Doctor
+        | CommandMode::GrepHelp
+        | CommandMode::SetupHelp
+        | CommandMode::Setup(_)
+        | CommandMode::Grep(_) => {
             unreachable!()
         }
         CommandMode::Info { json, agent } => {
@@ -895,6 +996,7 @@ fn run_args(prog: &str, raw_args: &[String]) -> Result<i32, String> {
             paths,
             json,
             agent,
+            bytes,
             no_wait,
         } => {
             let str_paths: Vec<String> = paths
@@ -925,7 +1027,13 @@ fn run_args(prog: &str, raw_args: &[String]) -> Result<i32, String> {
                 return Err(first["error"].as_str().unwrap_or("sizes failed").to_owned());
             };
             if agent {
-                format::write_agent_sizes(&mut out, &replies).map_err(|e| e.to_string())?;
+                format::write_agent_sizes(&mut out, &replies, bytes).map_err(|e| e.to_string())?;
+            } else if bytes && !json {
+                let failed = format::write_sizes_bytes(&mut out, &replies, prog)
+                    .map_err(|e| e.to_string())?;
+                if failed {
+                    return Ok(1);
+                }
             } else {
                 format::write_sizes_output(&mut out, &replies, json).map_err(|e| e.to_string())?;
             }
@@ -949,36 +1057,6 @@ fn run_args(prog: &str, raw_args: &[String]) -> Result<i32, String> {
                 format::write_recent_output(&mut out, &reply, opts.json)
                     .map_err(|e| e.to_string())?;
             }
-        }
-        CommandMode::Grep(opts) => {
-            let mut any_match = false;
-            for scope in &opts.scopes {
-                let (req, need_hidden) = grep::build_grep_request_for_scope(&opts, Some(scope));
-                if need_hidden {
-                    client.ensure_hidden_ready(None)?;
-                }
-                let reply = client.request_waiting_for_base(req, !opts.no_wait)?;
-                if reply["ok"] != true {
-                    return Err(grep::grep_error(&reply));
-                }
-                any_match |= grep::reply_has_matches(&reply, opts.agent);
-                if !opts.quiet {
-                    grep::write_grep_output_for_terminal(&mut out, &reply, &opts, is_tty)
-                        .map_err(|e| e.to_string())?;
-                    if !opts.agent && !opts.json {
-                        for note in grep::grep_notes(&reply) {
-                            eprintln!("{prog}: {note}");
-                        }
-                    }
-                }
-                if opts.quiet && any_match {
-                    break;
-                }
-            }
-            if !opts.agent && !opts.json && !any_match {
-                return Ok(1);
-            }
-            return Ok(0);
         }
         CommandMode::Find(opts) => {
             let (req, need_hidden) = build_find_or_recent_request(&opts, false)?;
@@ -1074,8 +1152,9 @@ mod tests {
         assert!(parse_args(&argv(&["root", "add", "/hyperdrive-no-such-dir"])).is_err());
         assert!(parse_args(&argv(&["root", "bogus"])).is_err());
         // An absent drive cannot be canonicalized; `rm` still sends an absolute path.
-        let expected_absent =
-            client::strip_verbatim_prefix(std::path::absolute("/hyperdrive-no-such-drive").unwrap());
+        let expected_absent = client::strip_verbatim_prefix(
+            std::path::absolute("/hyperdrive-no-such-drive").unwrap(),
+        );
         for verb in ["rm", "remove"] {
             let CommandMode::RootRemove { path, .. } =
                 parse_args(&argv(&["root", verb, "/hyperdrive-no-such-drive"])).unwrap()
@@ -1244,5 +1323,72 @@ mod tests {
                 "us": 3
             })
         );
+    }
+
+    #[test]
+    fn sizes_accepts_du_and_agent_flags_before_or_after_the_subcommand() {
+        let dir = env::temp_dir();
+        let dir_s = dir.to_string_lossy().into_owned();
+        let sizes = |list: &[&str]| match parse_args(&argv(list)).unwrap() {
+            CommandMode::Sizes {
+                json, agent, bytes, ..
+            } => (json, agent, bytes),
+            _ => panic!("expected Sizes for {list:?}"),
+        };
+        assert_eq!(sizes(&["sizes", "-b", &dir_s]), (false, false, true));
+        assert_eq!(sizes(&["sizes", "--bytes", &dir_s]), (false, false, true));
+        assert_eq!(sizes(&["sizes", "-sb", &dir_s]), (false, false, true));
+        assert_eq!(sizes(&["sizes", "-L", &dir_s]), (false, false, false));
+        assert_eq!(
+            sizes(&["sizes", "--dereference", "-s", "--summarize", &dir_s]),
+            (false, false, false)
+        );
+        assert_eq!(sizes(&["sizes", "-b", "-h", &dir_s]), (false, false, false));
+        assert_eq!(sizes(&["sizes", "-a", &dir_s]), (false, true, false));
+        assert_eq!(sizes(&["sizes", "-j", &dir_s]), (true, false, false));
+        assert_eq!(sizes(&["-b", "sizes", &dir_s]), (false, false, true));
+        assert_eq!(sizes(&["-a", "-b", "sizes", &dir_s]), (false, true, true));
+        assert_eq!(sizes(&["-j", "sizes"]), (true, false, false));
+        assert_eq!(sizes(&["du", "-sh", &dir_s]), (false, false, false));
+        assert!(matches!(
+            parse_args(&argv(&["sizes", "--help"])).unwrap(),
+            CommandMode::Help
+        ));
+
+        let err = parse_args(&argv(&["sizes", "--bogus"])).err().unwrap();
+        assert!(err.contains("unknown sizes flag"), "{err}");
+        assert_eq!(parse_error_code(&argv(&["sizes", "--bogus"]), &err), 2);
+        let missing = parse_args(&argv(&["sizes", "/hyperdrive-no-such-dir"]))
+            .err()
+            .unwrap();
+        assert_eq!(
+            parse_error_code(&argv(&["sizes", "/hyperdrive-no-such-dir"]), &missing),
+            1
+        );
+        assert_eq!(
+            parse_error_code(&argv(&["g", "--bogus"]), "unknown flag: --bogus"),
+            2
+        );
+        // A find word that is not a sizes flag keeps its meaning.
+        assert!(matches!(
+            parse_args(&argv(&["-e", "rs", "sizes"])).unwrap(),
+            CommandMode::Find(_)
+        ));
+    }
+
+    #[test]
+    fn sizes_bytes_output_matches_du_sb() {
+        let replies = [json!({"ok": true, "folders": [
+            {"path": "/data/a", "bytes": 15_204_352u64, "files": 3, "folders": 1},
+            {"path": "/data/b", "error": "outside_root"}
+        ]})];
+        let mut buf = Vec::new();
+        let failed = format::write_sizes_bytes(&mut buf, &replies, "hyp").unwrap();
+        assert!(failed);
+        assert_eq!(String::from_utf8(buf).unwrap(), "15204352\t/data/a\n");
+        let exact = format::agent_sizes_payload_with(&replies[..1], true);
+        assert_eq!(exact["f"][0][1], 15_204_352u64);
+        let compact = format::agent_sizes_payload_with(&replies[..1], false);
+        assert!(compact["f"][0][1].is_string(), "{compact}");
     }
 }

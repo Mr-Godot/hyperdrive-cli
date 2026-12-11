@@ -21,6 +21,8 @@ path = "src/bin/hyp.rs"
 
 [dependencies]
 serde_json = "1"
+# Tier 0 direct-scan fallback regex (small, fast to build; ASCII case folding only).
+regex-lite = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -34,6 +36,11 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }
+
+# Test-only parsers that prove `hyp setup` writes valid TOML and YAML (not linked into hyp).
+[dev-dependencies]
+toml = "0.8"
+serde_yaml = "0.9"
 
 [profile.release]
 lto = "thin"
