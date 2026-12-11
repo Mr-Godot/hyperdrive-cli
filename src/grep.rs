@@ -86,7 +86,7 @@ SCOPE AND LIMITS:
 OUTPUT:
   (default)                grouped TTY view, or 'path:line:text' when piped
   -l, --files, --files-with-matches  matching file paths only
-      --count              'path:count' per file
+  -c, --count              'path:count' per file
   -0, --print0             NUL-separated paths (implies --files)
       --pipe               force 'path:line:text' output
       --vimgrep            force 'path:line:col:text' output
@@ -417,7 +417,7 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
                     match ch {
                         'h' => return Ok(None),
                         'r' | 'R' | 'n' | 'H' | 'I' => {}
-                        'c' if cluster == "c" => {}
+                        'c' => count = true,
                         'i' => o.case = "insensitive",
                         's' => o.case = "sensitive",
                         'S' => o.case = "smart",
@@ -677,10 +677,15 @@ pub fn agent_payload(reply: &Value) -> Value {
     v
 }
 
-fn file_path(f: &Value) -> String {
+fn raw_file_path(f: &Value) -> String {
     let raw = format::hit_display_path(f);
-    let clean = client::strip_verbatim_prefix(PathBuf::from(raw));
-    format::agent_clean(&clean.to_string_lossy())
+    client::strip_verbatim_prefix(PathBuf::from(raw))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn file_path(f: &Value) -> String {
+    format::agent_clean(&raw_file_path(f))
 }
 
 fn clean_text(raw: &str) -> String {
@@ -803,7 +808,7 @@ pub fn write_grep_output_for_terminal(
             for f in files {
                 // Raw path for -0 (exact bytes for xargs); escaped path for terminals.
                 let path = if o.print0 {
-                    format::hit_display_path(f)
+                    raw_file_path(f)
                 } else {
                     file_path(f)
                 };
@@ -1035,6 +1040,11 @@ mod tests {
         let o = parse(&["-0", "x"]);
         assert!(o.print0 && o.output == Output::Files);
         assert_eq!(parse(&["--count", "x"]).output, Output::Count);
+        assert_eq!(parse(&["-c", "x"]).output, Output::Count);
+        assert_eq!(parse(&["-rc", "x"]).output, Output::Count);
+        let ci = parse(&["-ci", "x"]);
+        assert_eq!(ci.output, Output::Count);
+        assert_eq!(ci.case, "insensitive");
         let o = parse(&["--token-budget", "900", "x"]);
         assert!(o.agent && o.token_budget == Some(900));
         assert_eq!(parse(&["--", "-v"]).pattern.as_deref(), Some("-v"));
@@ -1179,6 +1189,14 @@ mod tests {
         assert_eq!(
             render(&reply, &parse(&["-0", "x"])),
             "/r/src/a.rs\0/r/b\u{1b}[31m.rs\0"
+        );
+        let win_reply = json!({
+            "ok": true,
+            "files": [{"path": r"\\?\C:\repo\src\a.rs", "match_count": 2}]
+        });
+        assert_eq!(
+            render(&win_reply, &parse(&["-l", "-0", "x"])),
+            "C:\\repo\\src\\a.rs\0"
         );
         assert_eq!(
             render(&reply, &parse(&["--count", "x"])),
