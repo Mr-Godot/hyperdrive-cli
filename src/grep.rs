@@ -75,7 +75,7 @@ FILTERS (checked in the index before any file is opened):
 
 SCOPE AND LIMITS:
   -d, --dir <PATH>         search under PATH (or pass 1..16 trailing PATHs)
-  -c, --cwd                search under the current dir (the default)
+      --cwd                search under the current dir (the default)
   -N, -M, --limit <N>      max files (default 50, max 2000; agent 25)
   -m, --max-count <N>      max matches per file (default 10, max 500; agent 3)
       --offset <N>         skip N files (paging)
@@ -656,7 +656,7 @@ pub fn grep_error(reply: &Value) -> String {
         "unknown_op" => format!(
             "this hyperdrive-helper is too old for 'grep' (it has no grep op)\n{RESTART_HINT}\n  run 'doctor' for details"
         ),
-        "grep_disabled" => "content search is turned off in hyperdrive-helper (--no-grep or HYPERDRIVE_DISABLE_GREP=1)\n  fix: restart the helper without --no-grep and HYPERDRIVE_DISABLE_GREP".into(),
+        "grep_disabled" => "content search is turned off in hyperdrive-helper (--no-grep)\n  fix: restart the helper without --no-grep".into(),
         "invalid_regex" => format!("invalid regex{detail}\n  hint: drop -E to search for the literal text"),
         "invalid_pattern" => format!("invalid pattern{detail} (patterns must be non-empty and at most 4096 bytes)"),
         other => format!("grep failed: {}{detail}", format::agent_clean(other)),
@@ -1225,7 +1225,7 @@ mod tests {
         assert!(old.contains("too old") && old.contains("hyperdrive-helper"));
         assert!(old.contains("fix:"));
         let off = grep_error(&json!({"ok": false, "error": "grep_disabled"}));
-        assert!(off.contains("HYPERDRIVE_DISABLE_GREP"));
+        assert!(off.contains("--no-grep") && !off.contains("HYPERDRIVE_DISABLE_GREP"));
         let re = grep_error(
             &json!({"ok": false, "error": "invalid_regex", "message": "unclosed group"}),
         );

@@ -130,7 +130,9 @@ pub fn parse_size_bytes(raw: &str) -> Result<u64, String> {
 
 pub fn hit_display_path(hit: &Value) -> String {
     if let Some(p) = hit["path"].as_str() {
-        p.to_owned()
+        crate::client::strip_verbatim_prefix(std::path::PathBuf::from(p))
+            .to_string_lossy()
+            .into_owned()
     } else if let Some(h) = hit["path_hex"].as_str() {
         format!("hex:{h}")
     } else {
