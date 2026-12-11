@@ -1,43 +1,42 @@
-#[cfg(unix)]
 mod client;
 mod format;
-#[cfg(unix)]
 mod grep;
 
-#[cfg(not(unix))]
-fn main() {
-    let _ = format::format_bytes(0);
-    eprintln!("hd: unix socket transport is supported on Linux and macOS");
-    std::process::exit(1);
-}
+use serde_json::{Value, json};
+use std::env;
+use std::fs;
+use std::io::{self, BufWriter, IsTerminal, Write};
+use std::path::{Component, Path, PathBuf};
 
-#[cfg(unix)]
-fn main() {
-    if let Err(err) = unix_main() {
-        eprintln!("hd: {err}");
-        std::process::exit(1);
+const DEFAULT_LIMIT: u64 = 50;
+const MAX_LIMIT: u64 = 2_000;
+const DEFAULT_AGENT_ARTIFACTS: [&str; 4] = ["target", "dist", ".venv", "__pycache__"];
+
+fn invoked_prog_name() -> &'static str {
+    let raw = env::args().next().unwrap_or_default();
+    let stem = Path::new(&raw)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("hd");
+    if stem.eq_ignore_ascii_case("hyp") {
+        "hyp"
+    } else {
+        "hd"
     }
 }
 
-#[cfg(unix)]
-use serde_json::{Value, json};
-#[cfg(unix)]
-use std::env;
-#[cfg(unix)]
-use std::fs;
-#[cfg(unix)]
-use std::io::{self, BufWriter, Write};
-#[cfg(unix)]
-use std::path::{Component, Path, PathBuf};
+pub fn main_entry() {
+    let prog = invoked_prog_name();
+    match run(prog) {
+        Ok(0) => {}
+        Ok(code) => std::process::exit(code),
+        Err((code, err)) => {
+            eprintln!("{prog}: {err}");
+            std::process::exit(code);
+        }
+    }
+}
 
-#[cfg(unix)]
-const DEFAULT_LIMIT: u64 = 50;
-#[cfg(unix)]
-const MAX_LIMIT: u64 = 2_000;
-#[cfg(unix)]
-const DEFAULT_AGENT_ARTIFACTS: [&str; 4] = ["target", "dist", ".venv", "__pycache__"];
-
-#[cfg(unix)]
 #[derive(Debug, Default)]
 struct SearchOpts {
     positionals: Vec<String>,
@@ -70,7 +69,6 @@ struct SearchOpts {
     no_wait: bool,
 }
 
-#[cfg(unix)]
 enum CommandMode {
     Help,
     Version,
@@ -100,33 +98,38 @@ enum CommandMode {
         path: PathBuf,
         json: bool,
     },
+    RootContent {
+        action: &'static str,
+        root: Option<PathBuf>,
+        json: bool,
+        no_wait: bool,
+    },
 }
 
-#[cfg(unix)]
 const HELP: &str = "\
-hd {VERSION} - instant file search (talks to hyperdrive-helper)
+{PROG} {VERSION} - instant file search (talks to hyperdrive-helper)
 
 USAGE:
-  hd [FLAGS] <WORDS...> [DIR]    search names (all words must match)
-  hd g [FLAGS] <PATTERN> [DIR]   search file contents (= hd grep; 'hd g -h')
-  hd recent [--since 5m] [DIR]   files changed or deleted recently
-  hd sizes [DIR...]              folder size, file and folder counts
-  hd status                      index root, coverage, entries
-  hd doctor                      diagnose socket and helper setup
-  hd root [list|add DIR|rm DIR]  manage indexed roots
+  {PROG} [FLAGS] <WORDS...> [DIR]    search names (all words must match)
+  {PROG} g [FLAGS] <PATTERN> [PATH]  search file contents (= {PROG} grep; '{PROG} g -h')
+  {PROG} recent [--since 5m] [DIR]   files changed or deleted recently
+  {PROG} sizes [DIR...]              folder size, file and folder counts
+  {PROG} status                      index root, coverage, entries
+  {PROG} doctor                      diagnose socket/pipe and helper setup
+  {PROG} root [list|add DIR|rm DIR|content]  manage indexed roots and Tier 2 trigram index
 
 EXAMPLES:
-  hd invoice 2024                  names containing 'invoice' and '2024'
-  hd -e pdf report ~/Documents     PDFs named *report* under ~/Documents
-  hd -c -e rs -e toml config       .rs and .toml files under the current dir
-  hd src/main                      words may match parent folders too
-  hd -t d node_modules -l 5        first 5 folders named node_modules
-  hd -H zshrc                      include dotfiles
-  hd --size-min 1g -t f -L         big files, with size and age
-  hd recent --since 10m -c         what changed here in the last 10 minutes
-  hd g -e rs 'fn main'             .rs files under the current dir containing 'fn main'
-  hd -a -c parser                  compact JSON for LLM agents
-  nvim \"$(hd --dmenu -e md | fzf)\" pipe into a picker
+  {PROG} invoice 2024                  names containing 'invoice' and '2024'
+  {PROG} -e pdf report ~/Documents     PDFs named *report* under ~/Documents
+  {PROG} -c -e rs -e toml config       .rs and .toml files under the current dir
+  {PROG} src/main                      words may match parent folders too
+  {PROG} -t d node_modules -l 5        first 5 folders named node_modules
+  {PROG} -H zshrc                      include dotfiles
+  {PROG} --size-min 1g -t f -L         big files, with size and age
+  {PROG} recent --since 10m -c         what changed here in the last 10 minutes
+  {PROG} g -e rs 'fn main'             .rs files under the current dir containing 'fn main'
+  {PROG} -a -c parser                  compact JSON for LLM agents
+  nvim \"$({PROG} --dmenu -e md | fzf)\" pipe into a picker
 
 FILTERS:
   -e, --ext <EXT>          extension (repeatable: -e rs -e toml)
@@ -149,7 +152,7 @@ SCOPE AND PAGING:
   -d, --dir <DIR>          search only DIR (a trailing DIR argument works too)
   -l, -n, --limit <N>      max results (default 50, max 2000)
       --offset <N>         skip N results (paging)
-      --recent             same as 'hd recent'
+      --recent             same as '{PROG} recent'
 
 OUTPUT:
   (default)                one absolute path per line
@@ -164,15 +167,17 @@ OUTPUT:
   -V, --version            version
 
 ENVIRONMENT:
-  HYPERDRIVE_SOCK          helper socket (default $XDG_RUNTIME_DIR/hyperdrive/hyperdrive.sock)
+  HYPERDRIVE_SOCK          helper socket (Unix) or \\\\.\\pipe\\... (Windows)
   HYPERDRIVE_HELPER        helper binary used for auto-start";
 
-#[cfg(unix)]
-fn print_help() {
-    println!("{}", HELP.replace("{VERSION}", env!("CARGO_PKG_VERSION")));
+fn print_help(prog: &str) {
+    println!(
+        "{}",
+        HELP.replace("{PROG}", prog)
+            .replace("{VERSION}", env!("CARGO_PKG_VERSION"))
+    );
 }
 
-#[cfg(unix)]
 fn parse_kind(raw: &str) -> Result<&'static str, String> {
     match raw {
         "f" | "file" => Ok("file"),
@@ -182,7 +187,6 @@ fn parse_kind(raw: &str) -> Result<&'static str, String> {
     }
 }
 
-#[cfg(unix)]
 fn parse_ext(raw: &str) -> Result<String, String> {
     let clean = raw.trim_start_matches('.');
     if clean.is_empty() || !clean.chars().all(|c| c.is_ascii_alphanumeric()) {
@@ -191,7 +195,6 @@ fn parse_ext(raw: &str) -> Result<String, String> {
     Ok(clean.to_owned())
 }
 
-#[cfg(unix)]
 fn parse_limit(raw: &str) -> Result<u64, String> {
     let n: u64 = raw
         .parse()
@@ -202,18 +205,18 @@ fn parse_limit(raw: &str) -> Result<u64, String> {
     Ok(n.min(MAX_LIMIT))
 }
 
-#[cfg(unix)]
 fn canonical_dir(raw: &str) -> Result<PathBuf, String> {
     let path = Path::new(raw);
-    let resolved = fs::canonicalize(path)
-        .map_err(|e| format!("cannot resolve path '{}': {e}", path.display()))?;
+    let resolved = client::strip_verbatim_prefix(
+        fs::canonicalize(path)
+            .map_err(|e| format!("cannot resolve path '{}': {e}", path.display()))?,
+    );
     if !resolved.is_dir() {
         return Err(format!("'{}' is not a directory", resolved.display()));
     }
     Ok(resolved)
 }
 
-#[cfg(unix)]
 fn parse_args(args: &[String]) -> Result<CommandMode, String> {
     if args.is_empty() {
         return Ok(CommandMode::Help);
@@ -259,6 +262,14 @@ fn parse_args(args: &[String]) -> Result<CommandMode, String> {
     }
 
     let ddash = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    if let Some(pos) = args[..ddash].iter().position(|a| a == "--grep") {
+        let mut rest = args.to_vec();
+        rest.remove(pos);
+        return Ok(match grep::parse_grep_args(&rest)? {
+            None => CommandMode::GrepHelp,
+            Some(opts) => CommandMode::Grep(opts),
+        });
+    }
     if let Some(pos) = args[..ddash].iter().position(|a| a == "--recent") {
         let mut rest = args.to_vec();
         rest.remove(pos);
@@ -274,13 +285,14 @@ fn parse_args(args: &[String]) -> Result<CommandMode, String> {
     }
 }
 
-#[cfg(unix)]
 fn parse_root_subcommand(args: &[String]) -> Result<CommandMode, String> {
     let mut json = false;
+    let mut no_wait = false;
     let mut pos = Vec::new();
     for a in args {
         match a.as_str() {
             "-j" | "--json" | "-a" | "--agent" => json = true,
+            "--no-wait" => no_wait = true,
             "-h" | "--help" => return Ok(CommandMode::Help),
             _ => pos.push(a.as_str()),
         }
@@ -289,25 +301,76 @@ fn parse_root_subcommand(args: &[String]) -> Result<CommandMode, String> {
         "list" | "ls" => Ok(CommandMode::RootList { json }),
         "add" => {
             let Some(&raw) = pos.get(1) else {
-                return Err("expected 'hd root add <PATH>'".into());
+                return Err("expected 'root add <PATH>'".into());
             };
             let path = canonical_dir(raw)?;
             Ok(CommandMode::RootAdd { path, json })
         }
         "remove" | "rm" => {
             let Some(&raw) = pos.get(1) else {
-                return Err("expected 'hd root remove <PATH>'".into());
+                return Err("expected 'root remove <PATH>'".into());
             };
-            let path = fs::canonicalize(raw).unwrap_or_else(|_| PathBuf::from(raw));
+            // A root whose drive is gone cannot be canonicalized: the helper still has it in
+            // its list, so send the absolute path as typed and let the helper match it.
+            let path = fs::canonicalize(raw)
+                .map(client::strip_verbatim_prefix)
+                .or_else(|_| std::path::absolute(raw))
+                .map_err(|e| format!("cannot resolve path '{raw}': {e}"))?;
             Ok(CommandMode::RootRemove { path, json })
         }
+        "content" => {
+            let action = match pos.get(1).copied() {
+                None | Some("status") => "status",
+                Some("on") => "on",
+                Some("off") => "off",
+                Some("rebuild") => "rebuild",
+                Some(other) => {
+                    return Err(format!(
+                        "unknown root content action '{other}' (expected status, on, off, rebuild)"
+                    ));
+                }
+            };
+            let root = pos.get(2).map(|raw| canonical_dir(raw)).transpose()?;
+            Ok(CommandMode::RootContent {
+                action,
+                root,
+                json,
+                no_wait,
+            })
+        }
         other => Err(format!(
-            "unknown root subcommand '{other}' (expected list, add, remove)"
+            "unknown root subcommand '{other}' (expected list, add, remove, content)"
         )),
     }
 }
 
-#[cfg(unix)]
+/// The `root add` line: the status, and whether the helper will serve the root again after it
+/// restarts (it keeps added roots in its cache folder, hyperdrive#58).
+fn root_add_line(reply: &Value) -> String {
+    let mut line = format!(
+        "root {}: {}",
+        reply["root"].as_str().unwrap_or("-"),
+        reply["status"].as_str().unwrap_or("ok")
+    );
+    match reply["remembered"].as_bool() {
+        Some(true) => line.push_str(" (kept across helper restarts)"),
+        Some(false) => line.push_str(" (this helper run only: the root list was not saved)"),
+        None => {}
+    }
+    line
+}
+
+fn root_remove_line(reply: &Value) -> String {
+    let root = reply["root"].as_str().unwrap_or("-");
+    if reply["forgotten"] == true {
+        return format!("forgot root {root} (it was not mounted)");
+    }
+    format!(
+        "removed root {root} (closed={})",
+        reply["closed"].as_bool().unwrap_or(false)
+    )
+}
+
 fn parse_sizes_subcommand(args: &[String]) -> Result<CommandMode, String> {
     let mut json = false;
     let mut agent = false;
@@ -345,7 +408,6 @@ fn parse_sizes_subcommand(args: &[String]) -> Result<CommandMode, String> {
     })
 }
 
-#[cfg(unix)]
 fn parse_search_opts(args: &[String], is_recent: bool) -> Result<Option<SearchOpts>, String> {
     let mut opts = SearchOpts::default();
     let mut i = 0;
@@ -444,7 +506,7 @@ fn parse_search_opts(args: &[String], is_recent: bool) -> Result<Option<SearchOp
                 } else if let Some(rest) = s.strip_prefix("-n").or_else(|| s.strip_prefix("-l")) {
                     opts.limit = Some(parse_limit(rest)?);
                 } else {
-                    return Err(format!("unknown flag: {s} (see 'hd --help')"));
+                    return Err(format!("unknown flag: {s} (see '--help')"));
                 }
             }
             _ => opts.positionals.push(arg.clone()),
@@ -481,14 +543,12 @@ fn parse_search_opts(args: &[String], is_recent: bool) -> Result<Option<SearchOp
     Ok(Some(opts))
 }
 
-#[cfg(unix)]
 fn path_contains_dot_component(path: &Path) -> bool {
     path.components().any(
         |c| matches!(c, Component::Normal(name) if name.as_encoded_bytes().first() == Some(&b'.')),
     )
 }
 
-#[cfg(unix)]
 fn build_find_or_recent_request(
     opts: &SearchOpts,
     is_recent: bool,
@@ -497,9 +557,9 @@ fn build_find_or_recent_request(
     let mut auto_words_in_path = opts.words_in_path;
 
     for token in &opts.positionals {
-        if token.contains('/') {
+        if token.contains('/') || (cfg!(windows) && token.contains('\\')) {
             auto_words_in_path = true;
-            for part in token.split('/').filter(|p| !p.trim().is_empty()) {
+            for part in token.split(['/', '\\']).filter(|p| !p.trim().is_empty()) {
                 words.push(part.to_owned());
             }
         } else {
@@ -611,37 +671,47 @@ fn build_find_or_recent_request(
     Ok((req, show_hidden))
 }
 
-#[cfg(unix)]
-fn unix_main() -> Result<(), String> {
+fn is_grep_invocation(args: &[String]) -> bool {
+    if matches!(args.first().map(String::as_str), Some("grep" | "g")) {
+        return true;
+    }
+    let ddash = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    args[..ddash].iter().any(|a| a == "--grep")
+}
+
+fn run(prog: &str) -> Result<i32, (i32, String)> {
     let raw_args: Vec<String> = env::args().skip(1).collect();
-    let mode = parse_args(&raw_args)?;
+    let err_code = if is_grep_invocation(&raw_args) { 2 } else { 1 };
+    run_args(prog, &raw_args).map_err(|e| (err_code, e))
+}
+
+fn run_args(prog: &str, raw_args: &[String]) -> Result<i32, String> {
+    let mode = parse_args(raw_args)?;
 
     match mode {
         CommandMode::Help => {
-            print_help();
-            return Ok(());
+            print_help(prog);
+            return Ok(0);
         }
         CommandMode::Version => {
-            println!("hd {}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
+            println!("{prog} {}", env!("CARGO_PKG_VERSION"));
+            return Ok(0);
         }
         CommandMode::Doctor => {
-            let (report, healthy) = client::doctor_report();
+            let (report, healthy) = client::doctor_report(prog);
             println!("{report}");
-            if !healthy {
-                std::process::exit(1);
-            }
-            return Ok(());
+            return Ok(if healthy { 0 } else { 1 });
         }
         CommandMode::GrepHelp => {
-            println!("{}", grep::GREP_HELP);
-            return Ok(());
+            grep::print_grep_help(prog);
+            return Ok(0);
         }
         _ => {}
     }
 
     let mut client = client::HelperClient::connect_or_spawn()?;
     let stdout = io::stdout();
+    let is_tty = stdout.is_terminal();
     let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
 
     match mode {
@@ -753,13 +823,7 @@ fn unix_main() -> Result<(), String> {
                 serde_json::to_writer(&mut out, &reply).map_err(|e| e.to_string())?;
                 out.write_all(b"\n").map_err(|e| e.to_string())?;
             } else {
-                writeln!(
-                    out,
-                    "root {}: {}",
-                    reply["root"].as_str().unwrap_or("-"),
-                    reply["status"].as_str().unwrap_or("ok")
-                )
-                .map_err(|e| e.to_string())?;
+                writeln!(out, "{}", root_add_line(&reply)).map_err(|e| e.to_string())?;
             }
             out.flush().map_err(|e| e.to_string())?;
         }
@@ -778,11 +842,50 @@ fn unix_main() -> Result<(), String> {
                 serde_json::to_writer(&mut out, &reply).map_err(|e| e.to_string())?;
                 out.write_all(b"\n").map_err(|e| e.to_string())?;
             } else {
+                writeln!(out, "{}", root_remove_line(&reply)).map_err(|e| e.to_string())?;
+            }
+            out.flush().map_err(|e| e.to_string())?;
+        }
+        CommandMode::RootContent {
+            action,
+            root,
+            json,
+            no_wait,
+        } => {
+            let mut req = json!({
+                "op": "grep_index",
+                "action": action,
+                "wait": !no_wait && matches!(action, "on" | "rebuild"),
+            });
+            if let Some(root) = root {
+                req["root"] = root.to_string_lossy().into_owned().into();
+            }
+            let reply = client.request_waiting_for_base(req, !no_wait)?;
+            if reply["ok"] != true {
+                return Err(reply["message"]
+                    .as_str()
+                    .or_else(|| reply["error"].as_str())
+                    .unwrap_or("grep_index failed")
+                    .to_owned());
+            }
+            if json {
+                serde_json::to_writer(&mut out, &reply).map_err(|e| e.to_string())?;
+                out.write_all(b"\n").map_err(|e| e.to_string())?;
+            } else {
                 writeln!(
                     out,
-                    "removed root {} (closed={})",
+                    "content index {}: status={} enabled={} docs={} (indexed={}, skipped={}, cred={}) trigrams={} size={} dirty={}+{}",
                     reply["root"].as_str().unwrap_or("-"),
-                    reply["closed"].as_bool().unwrap_or(false)
+                    reply["status"].as_str().unwrap_or("-"),
+                    reply["enabled"].as_bool().unwrap_or(false),
+                    reply["doc_count"].as_u64().unwrap_or(0),
+                    reply["indexed_docs"].as_u64().unwrap_or(0),
+                    reply["skipped_docs"].as_u64().unwrap_or(0),
+                    reply["credential_docs"].as_u64().unwrap_or(0),
+                    reply["trigram_count"].as_u64().unwrap_or(0),
+                    format::format_bytes(reply["file_bytes"].as_u64().unwrap_or(0)),
+                    reply["dirty_docs"].as_u64().unwrap_or(0),
+                    reply["dirty_paths"].as_u64().unwrap_or(0),
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -848,20 +951,34 @@ fn unix_main() -> Result<(), String> {
             }
         }
         CommandMode::Grep(opts) => {
-            let (req, need_hidden) = grep::build_grep_request(&opts);
-            if need_hidden {
-                client.ensure_hidden_ready(None)?;
-            }
-            let reply = client.request_waiting_for_base(req, !opts.no_wait)?;
-            if reply["ok"] != true {
-                return Err(grep::grep_error(&reply));
-            }
-            grep::write_grep_output(&mut out, &reply, &opts).map_err(|e| e.to_string())?;
-            if !opts.agent && !opts.json {
-                for note in grep::grep_notes(&reply) {
-                    eprintln!("hd: {note}");
+            let mut any_match = false;
+            for scope in &opts.scopes {
+                let (req, need_hidden) = grep::build_grep_request_for_scope(&opts, Some(scope));
+                if need_hidden {
+                    client.ensure_hidden_ready(None)?;
+                }
+                let reply = client.request_waiting_for_base(req, !opts.no_wait)?;
+                if reply["ok"] != true {
+                    return Err(grep::grep_error(&reply));
+                }
+                any_match |= grep::reply_has_matches(&reply, opts.agent);
+                if !opts.quiet {
+                    grep::write_grep_output_for_terminal(&mut out, &reply, &opts, is_tty)
+                        .map_err(|e| e.to_string())?;
+                    if !opts.agent && !opts.json {
+                        for note in grep::grep_notes(&reply) {
+                            eprintln!("{prog}: {note}");
+                        }
+                    }
+                }
+                if opts.quiet && any_match {
+                    break;
                 }
             }
+            if !opts.agent && !opts.json && !any_match {
+                return Ok(1);
+            }
+            return Ok(0);
         }
         CommandMode::Find(opts) => {
             let (req, need_hidden) = build_find_or_recent_request(&opts, false)?;
@@ -889,10 +1006,10 @@ fn unix_main() -> Result<(), String> {
         }
     }
 
-    Ok(())
+    Ok(0)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -932,6 +1049,99 @@ mod tests {
         assert!(req.get("not_path_words").is_none());
     }
 
+    #[test]
+    fn root_subcommands_parse_and_name_what_the_helper_did() {
+        let dir = env::temp_dir();
+        let dir_s = dir.to_string_lossy().into_owned();
+        assert!(matches!(
+            parse_args(&argv(&["root"])).unwrap(),
+            CommandMode::RootList { json: false }
+        ));
+        assert!(matches!(
+            parse_args(&argv(&["root", "ls", "-j"])).unwrap(),
+            CommandMode::RootList { json: true }
+        ));
+        let CommandMode::RootAdd { path, .. } =
+            parse_args(&argv(&["root", "add", &dir_s])).unwrap()
+        else {
+            panic!("expected RootAdd");
+        };
+        assert_eq!(
+            path,
+            client::strip_verbatim_prefix(fs::canonicalize(&dir).unwrap())
+        );
+        assert!(parse_args(&argv(&["root", "add"])).is_err());
+        assert!(parse_args(&argv(&["root", "add", "/hyperdrive-no-such-dir"])).is_err());
+        assert!(parse_args(&argv(&["root", "bogus"])).is_err());
+        // An absent drive cannot be canonicalized; `rm` still sends an absolute path.
+        let expected_absent =
+            client::strip_verbatim_prefix(std::path::absolute("/hyperdrive-no-such-drive").unwrap());
+        for verb in ["rm", "remove"] {
+            let CommandMode::RootRemove { path, .. } =
+                parse_args(&argv(&["root", verb, "/hyperdrive-no-such-drive"])).unwrap()
+            else {
+                panic!("expected RootRemove");
+            };
+            assert_eq!(path, expected_absent);
+        }
+        let CommandMode::RootRemove { path, .. } =
+            parse_args(&argv(&["root", "rm", "relative-gone-drive"])).unwrap()
+        else {
+            panic!("expected RootRemove");
+        };
+        assert!(path.is_absolute(), "{}", path.display());
+
+        let kept = json!({"root":"/mnt/ssd","status":"building","remembered":true});
+        assert_eq!(
+            root_add_line(&kept),
+            "root /mnt/ssd: building (kept across helper restarts)"
+        );
+        let unsaved = json!({"root":"/mnt/ssd","status":"building","remembered":false});
+        assert!(root_add_line(&unsaved).contains("this helper run only"));
+        // A helper that predates the field says nothing about it.
+        assert_eq!(
+            root_add_line(&json!({"root":"/mnt/ssd","status":"exists"})),
+            "root /mnt/ssd: exists"
+        );
+        assert_eq!(
+            root_remove_line(&json!({"root":"/mnt/ssd","closed":true})),
+            "removed root /mnt/ssd (closed=true)"
+        );
+        assert_eq!(
+            root_remove_line(&json!({"root":"/mnt/ssd","closed":true,"forgotten":true})),
+            "forgot root /mnt/ssd (it was not mounted)"
+        );
+
+        assert!(matches!(
+            parse_args(&argv(&["root", "content"])).unwrap(),
+            CommandMode::RootContent {
+                action: "status",
+                root: None,
+                json: false,
+                no_wait: false,
+            }
+        ));
+        assert!(matches!(
+            parse_args(&argv(&["root", "content", "on", &dir_s, "--json"])).unwrap(),
+            CommandMode::RootContent {
+                action: "on",
+                root: Some(_),
+                json: true,
+                no_wait: false,
+            }
+        ));
+        assert!(matches!(
+            parse_args(&argv(&["root", "content", "rebuild", "--no-wait"])).unwrap(),
+            CommandMode::RootContent {
+                action: "rebuild",
+                root: None,
+                json: false,
+                no_wait: true,
+            }
+        ));
+        assert!(parse_args(&argv(&["root", "content", "bogus"])).is_err());
+    }
+
     fn argv(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
     }
@@ -945,7 +1155,12 @@ mod tests {
             panic!("expected Find mode");
         };
         assert_eq!(opts.limit, Some(7));
-        assert_eq!(opts.scope, Some(fs::canonicalize(&dir).unwrap()));
+        assert_eq!(
+            opts.scope,
+            Some(client::strip_verbatim_prefix(
+                fs::canonicalize(&dir).unwrap()
+            ))
+        );
         assert!(opts.agent && opts.json && opts.long);
         let CommandMode::Find(opts) = parse_args(&argv(&["x", "-l5", "-e.RS"])).unwrap() else {
             panic!("expected Find mode");
@@ -959,6 +1174,33 @@ mod tests {
             parse_args(&argv(&["doctor"])).unwrap(),
             CommandMode::Doctor
         ));
+    }
+
+    #[test]
+    fn grep_flag_and_subcommands_dispatch_correctly() {
+        assert!(matches!(
+            parse_args(&argv(&["--grep"])).unwrap(),
+            CommandMode::GrepHelp
+        ));
+        assert!(matches!(
+            parse_args(&argv(&["grep"])).unwrap(),
+            CommandMode::GrepHelp
+        ));
+        assert!(matches!(
+            parse_args(&argv(&["g"])).unwrap(),
+            CommandMode::GrepHelp
+        ));
+        let CommandMode::Grep(opts) =
+            parse_args(&argv(&["-e", "rs", "--grep", "fn main", "src"])).unwrap()
+        else {
+            panic!("expected Grep mode");
+        };
+        assert_eq!(opts.pattern.as_deref(), Some("fn main"));
+        assert_eq!(opts.exts, vec!["rs".to_owned()]);
+        assert!(is_grep_invocation(&argv(&["grep", "x"])));
+        assert!(is_grep_invocation(&argv(&["g", "x"])));
+        assert!(is_grep_invocation(&argv(&["-e", "rs", "--grep", "x"])));
+        assert!(!is_grep_invocation(&argv(&["--", "--grep"])));
     }
 
     #[test]
@@ -981,5 +1223,26 @@ mod tests {
         assert_eq!(format::parse_duration_secs("2h").unwrap(), 7200);
         assert_eq!(format::parse_size_bytes("10k").unwrap(), 10 * 1024);
         assert_eq!(format::parse_size_bytes("5m").unwrap(), 5 * 1024 * 1024);
+    }
+
+    #[test]
+    fn agent_format_factors_windows_paths() {
+        let r = json!({
+            "took_us": 3,
+            "coverage": "complete",
+            "folders": [
+                {"path": r"C:\Users\godot\_CODE", "bytes": 4096, "files": 10, "folders": 2},
+                {"path": r"C:\Users\godot\_WORK", "bytes": 8192, "files": 5, "folders": 1}
+            ]
+        });
+        let s = format::agent_sizes_payload(&[r]);
+        assert_eq!(
+            s,
+            json!({
+                "b": r"C:\Users\godot",
+                "f": [["_CODE", "4K", 10, 2], ["_WORK", "8K", 5, 1]],
+                "us": 3
+            })
+        );
     }
 }

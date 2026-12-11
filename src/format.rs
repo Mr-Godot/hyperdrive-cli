@@ -1,5 +1,3 @@
-#![cfg_attr(not(unix), allow(dead_code))]
-
 use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -393,18 +391,27 @@ pub fn compact_size(bytes: u64) -> String {
     }
 }
 
-fn under(path: &str, base: &str) -> bool {
-    path == base || path.strip_prefix(base).is_some_and(|r| r.starts_with('/'))
+fn path_sep(paths: &[&str]) -> char {
+    if paths.iter().any(|p| p.contains('\\') && !p.contains('/')) {
+        '\\'
+    } else {
+        '/'
+    }
+}
+
+fn under(path: &str, base: &str, sep: char) -> bool {
+    path == base || path.strip_prefix(base).is_some_and(|r| r.starts_with(sep))
 }
 
 fn common_dir_prefix(paths: &[&str]) -> String {
     let Some(first) = paths.first() else {
         return String::new();
     };
-    let mut parts: Vec<&str> = first.split('/').collect();
+    let sep = path_sep(paths);
+    let mut parts: Vec<&str> = first.split(sep).collect();
     parts.pop(); // directory part of the first path
     for p in &paths[1..] {
-        let other: Vec<&str> = p.split('/').collect();
+        let other: Vec<&str> = p.split(sep).collect();
         let n = parts
             .iter()
             .zip(other.iter().take(other.len().saturating_sub(1)))
@@ -412,7 +419,8 @@ fn common_dir_prefix(paths: &[&str]) -> String {
             .count();
         parts.truncate(n);
     }
-    parts.join("/")
+    let sep_str = if sep == '\\' { "\\" } else { "/" };
+    parts.join(sep_str)
 }
 
 /// Picks the deepest shared base: the longest common directory of all paths
@@ -422,16 +430,25 @@ fn common_dir_prefix(paths: &[&str]) -> String {
 pub fn pick_base(paths: &[&str], dirs: &[&str], scope: Option<&str>, root: Option<&str>) -> String {
     if paths.is_empty() && dirs.is_empty() {
         for cand in [scope, root].into_iter().flatten() {
-            let cand = cand.trim_end_matches('/');
+            let cand = cand.trim_end_matches(['/', '\\']);
             if !cand.is_empty() {
                 return cand.to_owned();
             }
         }
         return String::new();
     }
+    let sep = if paths
+        .iter()
+        .chain(dirs.iter())
+        .any(|p| p.contains('\\') && !p.contains('/'))
+    {
+        '\\'
+    } else {
+        '/'
+    };
     let dir_children: Vec<String> = dirs
         .iter()
-        .map(|d| format!("{}/_", d.trim_end_matches('/')))
+        .map(|d| format!("{}{sep}_", d.trim_end_matches(['/', '\\'])))
         .collect();
     let all: Vec<&str> = paths
         .iter()
@@ -439,7 +456,7 @@ pub fn pick_base(paths: &[&str], dirs: &[&str], scope: Option<&str>, root: Optio
         .chain(dir_children.iter().map(String::as_str))
         .collect();
     let base = common_dir_prefix(&all);
-    debug_assert!(all.iter().all(|p| base.is_empty() || under(p, &base)));
+    debug_assert!(all.iter().all(|p| base.is_empty() || under(p, &base, sep)));
     base
 }
 
@@ -451,7 +468,7 @@ fn rel_to<'a>(path: &'a str, base: &str) -> &'a str {
         return "";
     }
     match path.strip_prefix(base) {
-        Some(r) if r.starts_with('/') => &r[1..],
+        Some(r) if r.starts_with('/') || r.starts_with('\\') => &r[1..],
         _ => path,
     }
 }
