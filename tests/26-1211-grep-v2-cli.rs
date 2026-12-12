@@ -62,6 +62,7 @@ fn hyp(sock: &Path, args: &[&str]) -> Output {
         .env("HYPERDRIVE_SOCK", sock)
         .env_remove("HYPERDRIVE_TIER0")
         .env_remove("HYPERDRIVE_NO_TIER0")
+        .env("HYP_FORCE_HUMAN", "1")
         .stdin(Stdio::null())
         .output()
         .expect("run hyp")
@@ -215,6 +216,22 @@ fn check_grep(sock: &Path, f: &Fixture, label: &str) {
         ],
         "{label}"
     );
+    // `-A 25` and `-C 500` succeed (clamped at 250) instead of failing exit 2.
+    let out = hyp(sock, &["g", "-A", "25", "LEGACY", r]);
+    assert_eq!(out.status.code(), Some(0), "{label}: {}", stderr(&out));
+    assert_eq!(
+        lines(&out, root),
+        [
+            "src/lib.rs:2:// LEGACY_TLS10_FALLBACK kept",
+            "src/lib.rs-3-version v1 and v22",
+            "src/lib.rs-4-alpha",
+            "src/lib.rs-5-beta"
+        ],
+        "{label}"
+    );
+    let out = hyp(sock, &["g", "-C", "500", "LEGACY", r]);
+    assert_eq!(out.status.code(), Some(0), "{label}: {}", stderr(&out));
+    assert_eq!(lines(&out, root).len(), 5, "{label}");
     let out = hyp(sock, &["g", "--stats", "run", r]);
     let err = stderr(&out);
     assert!(
@@ -272,6 +289,7 @@ fn tier0_answers_every_grep_v2_flag_without_a_helper() {
         .args(["g", "x", &f.path("")])
         .env("HYPERDRIVE_SOCK", &sock)
         .env("HYPERDRIVE_NO_TIER0", "1")
+        .env("HYP_FORCE_HUMAN", "1")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
@@ -372,9 +390,26 @@ fn helper_and_fallback_agree_and_sizes_bytes_is_exact() {
     let out = hyp(&sock, &["sizes", "-a", "-b", r]);
     let v: Value = serde_json::from_str(stdout(&out).trim()).unwrap();
     assert_eq!(v["f"][0][1], expected, "{v}");
+    // Agent mode (`-a` or auto-agent) defaults to exact integer bytes unless `-h` is given.
     let out = hyp(&sock, &["-a", "sizes", r]);
     let v: Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(v["f"][0][1], expected, "{v}");
+    let out = hyp(&sock, &["-a", "-h", "sizes", r]);
+    let v: Value = serde_json::from_str(stdout(&out).trim()).unwrap();
     assert!(v["f"][0][1].is_string(), "{v}");
+    // Auto-agent env (`CLAUDECODE=1`) without `-b` also emits exact integer bytes.
+    let out = Command::new(env!("CARGO_BIN_EXE_hyp"))
+        .args(["sizes", r])
+        .env("HYPERDRIVE_SOCK", &sock)
+        .env("CLAUDECODE", "1")
+        .env("HYP_AGENT_FORMAT", "json")
+        .env_remove("HYP_FORCE_HUMAN")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v: Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(v["f"][0][1], expected, "{v}");
     let out = hyp(&sock, &["sizes", "-j", r]);
     let v: Value = serde_json::from_str(stdout(&out).trim()).unwrap();
     assert_eq!(v["folders"][0]["bytes"], expected, "{v}");

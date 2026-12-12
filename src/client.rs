@@ -53,6 +53,29 @@ pub struct HelperClient {
     next_id: u64,
 }
 
+fn encode_request_with_id(id: u64, payload: &Value) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::with_capacity(256);
+    if let Some(map) = payload.as_object() {
+        write!(&mut buf, "{{\"id\":{id}").map_err(|e| format!("encode error: {e}"))?;
+        for (k, v) in map {
+            if k == "id" {
+                continue;
+            }
+            buf.push(b',');
+            serde_json::to_writer(&mut buf, k).map_err(|e| format!("encode error: {e}"))?;
+            buf.push(b':');
+            serde_json::to_writer(&mut buf, v).map_err(|e| format!("encode error: {e}"))?;
+        }
+        buf.extend_from_slice(b"}\n");
+    } else {
+        let mut owned = payload.clone();
+        owned["id"] = id.into();
+        serde_json::to_writer(&mut buf, &owned).map_err(|e| format!("encode error: {e}"))?;
+        buf.push(b'\n');
+    }
+    Ok(buf)
+}
+
 impl HelperClient {
     pub fn connect_or_spawn() -> Result<Self, String> {
         let transport = platform::connect_or_spawn()?;
@@ -62,14 +85,36 @@ impl HelperClient {
         })
     }
 
-    pub fn request(&mut self, mut payload: Value) -> Result<Value, String> {
+    #[cfg(unix)]
+    pub fn connect_unix(sock: &Path) -> Result<Self, String> {
+        let transport = platform::Transport::connect(sock)
+            .map_err(|e| format!("cannot connect to {}: {e}", sock.display()))?;
+        Ok(Self {
+            transport,
+            next_id: 1,
+        })
+    }
+
+    pub fn request(&mut self, payload: Value) -> Result<Value, String> {
+        self.request_ref(&payload)
+    }
+
+    pub fn request_ref(&mut self, payload: &Value) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
-        payload["id"] = id.into();
 
-        let mut buf = serde_json::to_vec(&payload).map_err(|e| format!("encode error: {e}"))?;
-        buf.push(b'\n');
-        let line = self.transport.exchange(&buf)?;
+        let buf = encode_request_with_id(id, payload)?;
+        let line = match self.transport.exchange(&buf) {
+            Ok(line) => line,
+            Err(first_err) if id > 1 => {
+                // Reconnect once if a long-lived client socket (e.g. hyperdrive-mcp) dropped
+                // between calls due to daemon restart or idle timeout.
+                let fresh = platform::connect_or_spawn().map_err(|_| first_err)?;
+                self.transport = fresh;
+                self.transport.exchange(&buf)?
+            }
+            Err(err) => return Err(err),
+        };
         serde_json::from_slice(&line).map_err(|e| format!("malformed helper reply: {e}"))
     }
 
@@ -107,30 +152,42 @@ impl HelperClient {
         Ok(())
     }
 
-    /// Sends a request and, if the helper just started (`coverage == "building"` and `"no base"`),
-    /// polls briefly until the initial base is published.
+    /// Sends a request and, if the helper is still publishing its initial base (in either full
+    /// `"coverage": "building"` or agent `"cov": "building"` + `"sr": "coverage_unverified"` form),
+    /// polls briefly until the initial base is ready.
     pub fn request_waiting_for_base(
         &mut self,
         payload: Value,
         wait_for_base: bool,
     ) -> Result<Value, String> {
-        let mut reply = self.request(payload.clone())?;
+        let mut reply = self.request_ref(&payload)?;
         if !wait_for_base {
             return Ok(reply);
         }
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut delay = Duration::from_millis(10);
-        while reply["ok"] == true
-            && reply["coverage"] == "building"
-            && reply["coverage_reason"] == "no base"
-            && Instant::now() < deadline
-        {
+        while reply_needs_base_wait(&reply) && Instant::now() < deadline {
             thread::sleep(delay);
             delay = (delay * 2).min(Duration::from_millis(50));
-            reply = self.request(payload.clone())?;
+            reply = self.request_ref(&payload)?;
         }
         Ok(reply)
     }
+}
+
+fn reply_needs_base_wait(reply: &Value) -> bool {
+    if reply["ok"] != true {
+        return false;
+    }
+    let cov = reply["coverage"].as_str().or_else(|| reply["cov"].as_str());
+    if cov != Some("building") {
+        return false;
+    }
+    let cov_reason = reply["coverage_reason"].as_str();
+    let sr = reply["scope_reason"]
+        .as_str()
+        .or_else(|| reply["sr"].as_str());
+    cov_reason == Some("no base") || sr == Some("coverage_unverified")
 }
 
 /// Read-only health report: never spawns the helper. Returns (report, healthy).
@@ -153,7 +210,7 @@ mod platform {
     }
 
     impl Transport {
-        fn connect(sock: &Path) -> io::Result<Self> {
+        pub fn connect(sock: &Path) -> io::Result<Self> {
             let stream = UnixStream::connect(sock)?;
             if !same_user_peer(&stream) {
                 return Err(io::Error::new(
@@ -165,7 +222,7 @@ mod platform {
             stream.set_write_timeout(Some(IO_TIMEOUT))?;
             let writer = stream.try_clone()?;
             Ok(Self {
-                reader: BufReader::with_capacity(64 * 1024, stream),
+                reader: BufReader::with_capacity(16 * 1024, stream),
                 writer,
             })
         }
@@ -202,6 +259,12 @@ mod platform {
         if let Ok(t) = Transport::connect(&runtime_sock) {
             return Ok(t);
         }
+        if let Some(canon_sock) = canonical_runtime_socket()
+            && canon_sock != runtime_sock
+            && let Ok(t) = Transport::connect(&canon_sock)
+        {
+            return Ok(t);
+        }
 
         let cache_dir = default_cache_dir()?;
         if let Some(ep_sock) = read_published_socket(&cache_dir)
@@ -213,21 +276,52 @@ mod platform {
         spawn_daemon_and_connect(&runtime_sock, &cache_dir)
     }
 
-    pub fn default_runtime_socket() -> PathBuf {
-        if let Some(xdg) = env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) {
-            let base = fs::canonicalize(&xdg).unwrap_or_else(|_| PathBuf::from(xdg));
-            return base.join("hyperdrive/hyperdrive.sock");
+    pub fn runtime_socket_from(xdg: Option<&std::ffi::OsStr>, uid: u32) -> PathBuf {
+        if let Some(xdg) = xdg.filter(|s| !s.is_empty()) {
+            return PathBuf::from(xdg).join("hyperdrive/hyperdrive.sock");
         }
-        let uid = unsafe { libc::geteuid() };
         #[cfg(target_os = "macos")]
         {
             PathBuf::from(format!("/private/tmp/hyperdrive-{uid}/hyperdrive.sock"))
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let tmp = fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
-            tmp.join(format!("hyperdrive-{uid}/hyperdrive.sock"))
+            PathBuf::from(format!("/tmp/hyperdrive-{uid}/hyperdrive.sock"))
         }
+    }
+
+    pub fn canonical_runtime_socket_from(
+        xdg: Option<&std::ffi::OsStr>,
+        uid: u32,
+    ) -> Option<PathBuf> {
+        if let Some(xdg) = xdg.filter(|s| !s.is_empty()) {
+            return fs::canonicalize(xdg)
+                .ok()
+                .map(|base| base.join("hyperdrive/hyperdrive.sock"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = uid;
+            None
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            fs::canonicalize("/tmp")
+                .ok()
+                .map(|tmp| tmp.join(format!("hyperdrive-{uid}/hyperdrive.sock")))
+        }
+    }
+
+    pub fn default_runtime_socket() -> PathBuf {
+        let xdg = env::var_os("XDG_RUNTIME_DIR");
+        let uid = unsafe { libc::geteuid() };
+        runtime_socket_from(xdg.as_deref(), uid)
+    }
+
+    fn canonical_runtime_socket() -> Option<PathBuf> {
+        let xdg = env::var_os("XDG_RUNTIME_DIR");
+        let uid = unsafe { libc::geteuid() };
+        canonical_runtime_socket_from(xdg.as_deref(), uid)
     }
 
     #[cfg(target_os = "macos")]
@@ -649,6 +743,11 @@ mod platform {
             let sock = default_runtime_socket();
             if let Some(c) = probe("runtime socket", &sock, &mut lines) {
                 connected = Some((sock, c));
+            } else if let Some(canon) = canonical_runtime_socket()
+                && canon != sock
+                && let Some(c) = probe("runtime socket", &canon, &mut lines)
+            {
+                connected = Some((canon, c));
             }
         }
         match default_cache_dir() {
@@ -1396,6 +1495,192 @@ mod tests {
             strip_verbatim_prefix(PathBuf::from("/Users/godot")),
             PathBuf::from("/Users/godot")
         );
+    }
+
+    #[test]
+    fn encode_request_with_id_borrows_and_replaces_existing_id() {
+        let payload = json!({
+            "id": 999,
+            "op": "grep",
+            "pattern": "foo\"bar",
+            "exts": ["rs", "py"]
+        });
+        let raw = encode_request_with_id(7, &payload).unwrap();
+        assert!(raw.ends_with(b"\n"));
+        let decoded: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(decoded["id"], 7);
+        assert_eq!(decoded["op"], "grep");
+        assert_eq!(decoded["pattern"], "foo\"bar");
+        assert_eq!(decoded["exts"], json!(["rs", "py"]));
+        // Caller payload is untouched and key "id" appears exactly once on the wire.
+        assert_eq!(payload["id"], 999);
+        assert_eq!(
+            std::str::from_utf8(&raw)
+                .unwrap()
+                .matches("\"id\":")
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn request_ref_and_wait_for_base_retry_over_unix_socket() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("hd-client-ref-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("h.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let big_payload = "x".repeat(24 * 1024);
+        let big_for_srv = big_payload.clone();
+        let srv = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut seen_ids = Vec::new();
+            for step in 0..3 {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                seen_ids.push(id);
+                let reply = match step {
+                    0 => json!({"id": id, "ok": true, "blob": big_for_srv}),
+                    1 => {
+                        json!({"id": id, "ok": true, "coverage": "building", "coverage_reason": "no base"})
+                    }
+                    _ => json!({"id": id, "ok": true, "coverage": "complete", "op": req["op"]}),
+                };
+                writeln!(writer, "{reply}").unwrap();
+                writer.flush().unwrap();
+            }
+            seen_ids
+        });
+
+        let mut client = HelperClient::connect_unix(&sock).unwrap();
+        let ask = json!({"op": "grep", "pattern": "alpha"});
+        let r1 = client.request_ref(&ask).unwrap();
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r1["blob"].as_str(), Some(big_payload.as_str()));
+
+        let r2 = client
+            .request_waiting_for_base(json!({"op": "find", "q": "beta"}), true)
+            .unwrap();
+        assert_eq!(r2["ok"], true);
+        assert_eq!(r2["coverage"], "complete");
+        assert_eq!(r2["op"], "find");
+
+        assert_eq!(srv.join().unwrap(), vec![1, 2, 3]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn request_waiting_for_base_polls_agent_compact_building_and_respects_no_wait() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("hd-client-agwait-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("h.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            for step in 0..3 {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let reply = match step {
+                    0 | 2 => json!({
+                        "id": id,
+                        "ok": true,
+                        "b": "/r",
+                        "m": 0,
+                        "us": 0,
+                        "f": [],
+                        "cov": "building",
+                        "sr": "coverage_unverified"
+                    }),
+                    _ => json!({
+                        "id": id,
+                        "ok": true,
+                        "b": "/r",
+                        "m": 1,
+                        "us": 42,
+                        "f": [["src/lib.rs", 1, ["1:pub fn ok() {}"]]]
+                    }),
+                };
+                writeln!(writer, "{reply}").unwrap();
+                writer.flush().unwrap();
+            }
+        });
+
+        let mut client = HelperClient::connect_unix(&sock).unwrap();
+        let wait_rep = client
+            .request_waiting_for_base(
+                json!({"op": "grep", "format": "agent", "pattern": "ok"}),
+                true,
+            )
+            .unwrap();
+        assert_eq!(wait_rep["m"], 1, "{wait_rep}");
+
+        let nowait_rep = client
+            .request_waiting_for_base(
+                json!({"op": "grep", "format": "agent", "pattern": "ok"}),
+                false,
+            )
+            .unwrap();
+        assert_eq!(nowait_rep["m"], 0, "{nowait_rep}");
+        assert_eq!(nowait_rep["cov"], "building", "{nowait_rep}");
+
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_socket_fast_path_skips_canonicalize_and_fallback_resolves_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("hd-rt-sock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let real_dir = base.join("real");
+        let link_dir = base.join("link");
+        fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, &link_dir).unwrap();
+
+        let fast = platform::runtime_socket_from(Some(link_dir.as_os_str()), 1000);
+        assert_eq!(fast, link_dir.join("hyperdrive/hyperdrive.sock"));
+
+        let canon = platform::canonical_runtime_socket_from(Some(link_dir.as_os_str()), 1000)
+            .expect("canonical fallback");
+        assert_eq!(
+            canon,
+            fs::canonicalize(&real_dir)
+                .unwrap()
+                .join("hyperdrive/hyperdrive.sock")
+        );
+        assert_ne!(fast, canon);
+
+        #[cfg(target_os = "linux")]
+        {
+            let linux_default = platform::runtime_socket_from(None, 4242);
+            assert_eq!(
+                linux_default,
+                PathBuf::from("/tmp/hyperdrive-4242/hyperdrive.sock")
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(target_os = "macos")]

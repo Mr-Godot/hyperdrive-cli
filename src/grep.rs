@@ -11,12 +11,28 @@ use std::path::{Path, PathBuf};
 
 const MAX_PATTERNS: usize = 16;
 const MAX_SCOPES: usize = 16;
+/// Most context lines on either side of a match (`-A`, `-B`, `-C`); higher values are clamped.
+pub const MAX_CONTEXT: u64 = 250;
 const AGENT_MAX_FILES: u64 = 25;
-const AGENT_PER_FILE: u64 = 3;
-const AGENT_LINE_CHARS: u64 = 160;
-const AGENT_TOKEN_BUDGET: u64 = 1_500;
+pub(crate) const AGENT_PER_FILE: u64 = 3;
+pub(crate) const DEFAULT_PER_FILE: u64 = 10;
+pub(crate) const AGENT_LINE_CHARS: u64 = 160;
+pub(crate) const AGENT_TOKEN_BUDGET: u64 = 1_500;
 const HEATMAP_DIRS: u64 = 8;
 const TTY_LINE_CAP: usize = 240;
+/// Agent micro-context: a search with 1 to 5 matches gets the lines around each hit, so the
+/// agent does not need a second `Read` call.
+const MICRO_MAX_MATCHES: u64 = 5;
+/// `(before, after)` context tried in order until the reply fits `MICRO_MAX_BYTES`.
+const MICRO_STEPS: [(u64, u64); 4] = [(1, 8), (1, 5), (1, 3), (0, 1)];
+/// 360 tokens at 4 bytes per token.
+const MICRO_MAX_BYTES: usize = 360 * 4;
+pub(crate) const MICRO_MAX_FILE: u64 = 4 * 1024 * 1024;
+/// Default max lines emitted when `hyp g "" FILE` slices a regular file.
+pub(crate) const EMPTY_PATTERN_SLICE_LINES: usize = 200;
+/// The agent hint when nothing matched and dotfiles were skipped.
+pub const HIDDEN_HINT: &str =
+    "0 matches (hidden dotfiles skipped; add -. to search config dotfiles)";
 
 #[cfg(target_os = "linux")]
 const RESTART_HINT: &str = "  fix: systemctl --user restart hyperdrive-helper.service\n   or: pkill -x hyperdrive-helper (the next command starts the new one)";
@@ -93,7 +109,7 @@ SCOPE AND LIMITS:
   -N, -M, --limit <N>      max files (default 50, max 2000; agent 25)
   -m, --max-count <N>      max matches per file (default 10, max 500; agent 3)
       --offset <N>         skip N files (paging)
-  -A, -B, -C <N>           lines after, before, or around each match (0 to 10)
+  -A, -B, -C <N>           lines after, before, or around each match (0 to 250; higher clamped)
       --max-columns <N>    clip each line to N chars (default 200; agent 160)
       --no-trigram         disable Tier 2 trigram prefiltering
 
@@ -102,6 +118,7 @@ OUTPUT:
   -l, --files, --files-with-matches  matching file paths only
   -L, --files-without-match  file paths with no matching line
   -c, --count              'path:count' per file
+      --sizes              attach exact directory byte totals ('bytes') on -c output
   -o, --only-matching      print only the matched text, one match per line
   -h, --no-filename        no 'path:' prefix ('{PROG} g -h' alone prints this help)
       --stats              files searched, files matched, matching lines and time on stderr
@@ -111,18 +128,31 @@ OUTPUT:
   -q, --quiet              suppress output; exit 0 on match, 1 on no match
   -j, --json               full JSON reply (with total_matching_files)
   -a, --agent              compact JSON for LLMs (secret files redacted; total_matching_files)
+      --toon               column-0 plain factored text for LLMs (default in auto-agent mode)
       --token-budget <N>   agent reply cap in tokens (200 to 8000, default 1500)
+      --no-fold            disable repetitive call-site template folding in agent mode
+      --no-xref            disable import folding and callee fusion in agent mode
       --no-wait            do not wait for the first index build
+      --human              plain text even when an AI agent runs {PROG} (no auto -a)
+
+AGENT MODE (-a, or automatic when an AI agent runs {PROG} with stdout not a terminal):
+  1 to 5 matches       each hit comes with 1 line before and up to 8 after (360 tokens max)
+  several PATHs        one reply per PATH with \"s\" (the PATH), then {\"sum\":{\"m\":N,\"files\":M}}
+  m, total_matching_files  exact totals even when the file list is cut
+  0 matches            auto-rescues case, camel/snake_case, and probes hidden dotfiles
+  not automatic with   -j, -l, -L, -o, -h, -q, -0, --pipe, --vimgrep, --human
 
 COMPATIBILITY (accepted from grep/rg):
   -r, -R, --recursive, -n, --line-number, -H, --with-filename, -I, --no-heading, --color
 
 ENVIRONMENT:
   HYPERDRIVE_TIER0=1       skip the helper and search files directly
-  HYPERDRIVE_NO_TIER0=1    fail instead of searching directly when no helper runs";
+  HYPERDRIVE_NO_TIER0=1    fail instead of searching directly when no helper runs
+  HYP_AGENT_FORMAT         auto-agent format: toon (default) or json
+  HYP_FORCE_HUMAN=1        never switch to agent mode automatically";
 
-pub fn print_grep_help(prog: &str) {
-    println!("{}", GREP_HELP.replace("{PROG}", prog));
+pub fn grep_help_text(prog: &str) -> String {
+    GREP_HELP.replace("{PROG}", prog)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -162,12 +192,24 @@ pub struct GrepOpts {
     pub include_artifacts: bool,
     pub binary: bool,
     pub agent: bool,
+    /// Agent mode was turned on by the environment (an AI agent runs `hyp`), not by `-a`:
+    /// exit codes stay as in grep (1 on no match).
+    pub auto_agent: bool,
+    pub toon: bool,
     pub json: bool,
     pub print0: bool,
     pub pipe: bool,
     pub vimgrep: bool,
     pub quiet: bool,
     pub no_trigram: bool,
+    pub no_fold: bool,
+    /// `--full-counts`: keep the per-file `f` array in agent `-c` mode instead of collapsing.
+    pub full_counts: bool,
+    /// `--sizes` / `--with-sizes`: attach recursive directory byte totals on `-c` count output.
+    pub with_sizes: bool,
+    /// True when the user passed explicit path/`-d` scopes rather than defaulting to `.`.
+    pub explicit_scopes: bool,
+    pub no_xref: bool,
     pub no_wait: bool,
     pub token_budget: Option<u64>,
     pub context: Option<u64>,
@@ -180,6 +222,8 @@ pub struct GrepOpts {
     /// The pattern was promoted to a regex automatically: on `invalid_regex`, retry as literal
     /// text (these are the literal patterns to retry with).
     pub auto_regex_literals: Vec<String>,
+    /// Raw `-e` patterns when joined into a regex, so branch quota keeps the original branches.
+    pub branch_sources: Vec<String>,
     /// `-h` / `--no-filename`: no leading `path:` on line output.
     pub no_filename: bool,
     /// `-v`: select non-matching lines.
@@ -196,23 +240,27 @@ pub struct GrepOpts {
     pub per_file: Option<u64>,
     pub max_columns: Option<u64>,
     pub offset: Option<u64>,
+    pub pending_scopes: Vec<crate::idiom_absorb::PendingScope>,
+    pub file_ranges: BTreeMap<PathBuf, crate::idiom_absorb::LineRange>,
+    pub resolved_scopes: BTreeMap<PathBuf, String>,
 }
 
 fn parse_range(raw: &str, flag: &str, lo: u64, hi: u64) -> Result<u64, String> {
+    crate::idiom_absorb::parse_numeric_bound(raw, flag, lo, hi)
+}
+
+fn parse_context(raw: &str, flag: &str) -> Result<u64, String> {
     let n: u64 = raw
         .trim()
         .parse()
-        .map_err(|_| format!("invalid {flag}: '{raw}' (use a number from {lo} to {hi})"))?;
-    if !(lo..=hi).contains(&n) {
-        return Err(format!("{flag} must be from {lo} to {hi} (got {n})"));
-    }
-    Ok(n)
+        .map_err(|_| format!("invalid {flag}: '{raw}' (use a non-negative number)"))?;
+    Ok(n.min(MAX_CONTEXT))
 }
 
-fn canonical_scope(raw: &str) -> Result<PathBuf, String> {
-    let path = Path::new(raw);
+fn canonical_scope_at(cwd: &Path, raw: &str) -> Result<PathBuf, String> {
+    let path = crate::resolve_at(cwd, raw);
     let resolved = client::strip_verbatim_prefix(
-        fs::canonicalize(path)
+        fs::canonicalize(&path)
             .map_err(|e| format!("cannot resolve path '{}': {e}", path.display()))?,
     );
     if !resolved.is_dir() && !resolved.is_file() {
@@ -232,6 +280,136 @@ fn push_scope(scopes: &mut Vec<PathBuf>, path: PathBuf) -> Result<(), String> {
         scopes.push(path);
     }
     Ok(())
+}
+
+fn is_coalesce_ident_token(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty()
+        || s.contains(['/', '\\', '*', '?', '['])
+        || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+    {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')
+}
+
+fn is_decl_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "fn" | "pub"
+            | "struct"
+            | "trait"
+            | "enum"
+            | "impl"
+            | "const"
+            | "static"
+            | "type"
+            | "let"
+            | "def"
+            | "class"
+            | "func"
+            | "function"
+            | "interface"
+            | "export"
+            | "async"
+            | "unsafe"
+            | "mod"
+            | "use"
+            | "import"
+    )
+}
+
+fn try_coalesce_unquoted_pattern(o: &mut GrepOpts, cwd: &Path, positionals: &[String]) -> bool {
+    if o.explicit_mode || !o.patterns.is_empty() || positionals.is_empty() {
+        return false;
+    }
+    let Some(base_pat) = o.pattern.as_deref() else {
+        return false;
+    };
+    let mut split = 0usize;
+    while split < positionals.len()
+        && is_coalesce_ident_token(&positionals[split])
+        && !crate::resolve_at(cwd, &positionals[split]).exists()
+    {
+        split += 1;
+    }
+    if split == 0 {
+        return false;
+    }
+    let mut probe = GrepOpts::default();
+    if split < positionals.len() {
+        for raw in &positionals[split..] {
+            if push_scope_arg_at(&mut probe, cwd, raw).is_err() {
+                return false;
+            }
+        }
+        if probe.scopes.is_empty() && probe.pending_scopes.is_empty() {
+            return false;
+        }
+    } else if split < 2 {
+        // Single missing non-path arg with no trailing scope stays a genuine ENOENT error.
+        return false;
+    }
+    if is_decl_keyword(base_pat) {
+        let joined = format!("{base_pat} {}", positionals[..split].join(" "));
+        o.pattern = Some(joined);
+        if o.auto_regex_literals.is_empty()
+            && let Some(p) = o.pattern.as_deref()
+            && looks_like_regex(p)
+        {
+            o.mode = "regex";
+            o.auto_regex_literals = vec![p.to_owned()];
+        }
+    } else if is_coalesce_ident_token(base_pat) {
+        let mut parts = Vec::with_capacity(split + 1);
+        parts.push(base_pat.to_owned());
+        parts.extend_from_slice(&positionals[..split]);
+        o.pattern = Some(parts.join("|"));
+        o.mode = "regex";
+        o.auto_regex_literals = parts.clone();
+        o.branch_sources = parts;
+    } else {
+        return false;
+    }
+    o.scopes = probe.scopes;
+    o.pending_scopes = probe.pending_scopes;
+    o.file_ranges = probe.file_ranges;
+    true
+}
+
+fn push_scope_arg_at(o: &mut GrepOpts, cwd: &Path, raw: &str) -> Result<(), String> {
+    if crate::resolve_at(cwd, raw).exists() {
+        return push_scope(&mut o.scopes, canonical_scope_at(cwd, raw)?);
+    }
+    let (base, range) = crate::idiom_absorb::split_path_and_range(raw)?;
+    if crate::resolve_at(cwd, base).exists() {
+        let canon = canonical_scope_at(cwd, base)?;
+        if let Some(r) = range {
+            if !canon.is_file() {
+                return Err(format!(
+                    "line range in '{raw}' requires a regular file, not a directory"
+                ));
+            }
+            o.file_ranges.insert(canon.clone(), r);
+        }
+        return push_scope(&mut o.scopes, canon);
+    }
+    if !crate::idiom_absorb::is_disabled()
+        && crate::idiom_absorb::looks_like_resolvable_basename(base)
+    {
+        if o.scopes.len() + o.pending_scopes.len() >= MAX_SCOPES {
+            return Err(format!("too many search paths (max {MAX_SCOPES})"));
+        }
+        o.pending_scopes.push(crate::idiom_absorb::PendingScope {
+            raw: raw.to_owned(),
+            basename: base.to_owned(),
+            range,
+        });
+        return Ok(());
+    }
+    push_scope(&mut o.scopes, canonical_scope_at(cwd, base)?)
 }
 
 fn parse_type_exts(raw: &str) -> Result<&'static [&'static str], String> {
@@ -288,9 +466,10 @@ pub fn looks_like_ext(raw: &str) -> bool {
 }
 
 /// Whether a pattern given without `-F`/`-E`/`-w` is unambiguously a regular expression: an
-/// unescaped `|`, a `\b \B \s \S \d \D \w \W` class, `.*` or `.+`, a leading `^` or a trailing
-/// unescaped `$`. Plain punctuation (`foo.rs`, `Vec<u8>`, `fn(a, b)`, `a::b`, `arr[0]`) stays
-/// literal.
+/// unescaped `|`, a `\b \B \s \S \d \D \w \W` class, an escaped regex metacharacter
+/// (`\. \( \) \[ \] \{ \} \+ \* \? \^ \$` when compiling cleanly), `.*` or `.+`, a leading `^`
+/// or a trailing unescaped `$`. Plain punctuation (`foo.rs`, `Vec<u8>`, `fn(a, b)`, `a::b`,
+/// `arr[0]`) stays literal.
 pub fn looks_like_regex(pattern: &str) -> bool {
     if pattern.starts_with('^') || pattern.contains(".*") || pattern.contains(".+") {
         return true;
@@ -314,7 +493,7 @@ pub fn looks_like_regex(pattern: &str) -> bool {
         }
         i += 1;
     }
-    false
+    crate::idiom_absorb::has_safe_eager_regex(pattern)
 }
 
 /// Escapes regex metacharacters so `text` matches itself.
@@ -348,8 +527,160 @@ pub fn regex_escape(text: &str) -> String {
     out
 }
 
+fn is_valued_grep_long_flag(name: &str) -> bool {
+    matches!(
+        name,
+        "pattern"
+            | "regexp"
+            | "token-budget"
+            | "context"
+            | "after-context"
+            | "before-context"
+            | "limit"
+            | "max-files"
+            | "max-results"
+            | "max-count"
+            | "max-columns"
+            | "offset"
+            | "dir"
+            | "scope"
+            | "ext"
+            | "extension"
+            | "type"
+            | "glob"
+            | "include"
+            | "not-glob"
+            | "exclude"
+            | "exclude-dir"
+            | "name-is"
+            | "since"
+            | "changed-within"
+            | "max-filesize"
+            | "max-depth"
+            | "maxdepth"
+            | "sort"
+            | "sortr"
+            | "path-separator"
+            | "colors"
+            | "engine"
+    )
+}
+
+fn has_pattern_after(rest_args: &[String], cwd: &Path) -> bool {
+    let mut after_ddash = false;
+    let mut after_positionals: Vec<&str> = Vec::new();
+    let mut after_e_vals: Vec<&str> = Vec::new();
+    let mut j = 0;
+    while j < rest_args.len() {
+        let a = &rest_args[j];
+        if after_ddash {
+            after_positionals.push(a.as_str());
+            j += 1;
+            continue;
+        }
+        if a == "--" {
+            after_ddash = true;
+            j += 1;
+            continue;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            if let Some((flag, _val)) = long.split_once('=') {
+                if matches!(flag, "pattern" | "regexp") {
+                    return true;
+                }
+            } else if matches!(long, "pattern" | "regexp") {
+                return true;
+            } else if matches!(long, "color" | "colour") {
+                if rest_args
+                    .get(j + 1)
+                    .is_some_and(|n| matches!(n.as_str(), "auto" | "always" | "never"))
+                {
+                    j += 1;
+                }
+            } else if is_valued_grep_long_flag(long) {
+                j += 1;
+            }
+            j += 1;
+            continue;
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            let cluster = &a[1..];
+            for (pos, ch) in cluster.char_indices() {
+                let rest = &cluster[pos + ch.len_utf8()..];
+                match ch {
+                    'P' => return true,
+                    'e' => {
+                        if !rest.is_empty() {
+                            after_e_vals.push(rest);
+                        } else {
+                            j += 1;
+                            if let Some(v) = rest_args.get(j) {
+                                after_e_vals.push(v.as_str());
+                            }
+                        }
+                        break;
+                    }
+                    'C' | 'A' | 'B' | 'N' | 'M' | 'm' | 't' | 'g' | 'd' => {
+                        if rest.is_empty() {
+                            j += 1;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            j += 1;
+            continue;
+        }
+        after_positionals.push(a.as_str());
+        j += 1;
+    }
+
+    after_positionals.len() >= 2
+        || (after_positionals.len() == 1 && !crate::resolve_at(cwd, after_positionals[0]).exists())
+        || after_e_vals.iter().any(|v| !looks_like_ext(v))
+}
+
+fn try_absorb_files_limit(
+    args: &[String],
+    i: &mut usize,
+    cwd: &Path,
+    o: &mut GrepOpts,
+    positionals: &[String],
+    e_vals: &[String],
+) {
+    if o.limit.is_some() {
+        return;
+    }
+    let Some(next) = args.get(*i + 1) else {
+        return;
+    };
+    if next.is_empty() || !next.bytes().all(|b| b.is_ascii_digit()) {
+        return;
+    }
+    let Ok(n) = next.parse::<u64>() else {
+        return;
+    };
+    if !(1..=2_000).contains(&n) || crate::resolve_at(cwd, next).exists() {
+        return;
+    }
+    let pattern_before = !positionals.is_empty()
+        || !o.patterns.is_empty()
+        || e_vals.len() >= 2
+        || e_vals.iter().any(|v| !looks_like_ext(v));
+    if pattern_before || has_pattern_after(&args[*i + 2..], cwd) {
+        o.limit = Some(n);
+        *i += 1;
+    }
+}
+
 /// Parses `hd grep` / `hyp grep` arguments (everything after `grep` / `g`). `Ok(None)` means print help.
+#[allow(dead_code)]
 pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
+    parse_grep_args_at(args, Path::new("."))
+}
+
+pub fn parse_grep_args_at(args: &[String], cwd: &Path) -> Result<Option<GrepOpts>, String> {
     // A lone `-h` asks for help; anywhere else it is POSIX `--no-filename`.
     if args.is_empty() || (args.len() == 1 && args[0] == "-h") {
         return Ok(None);
@@ -402,12 +733,12 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
                     o.token_budget = Some(parse_range(val, "--token-budget", 200, 8_000)?);
                     o.agent = true;
                 }
-                "context" => o.context = Some(parse_range(val, "--context", 0, 10)?),
+                "context" => o.context = Some(parse_context(val, "--context")?),
                 "after-context" => {
-                    o.after_context = Some(parse_range(val, "--after-context", 0, 10)?);
+                    o.after_context = Some(parse_context(val, "--after-context")?);
                 }
                 "before-context" => {
-                    o.before_context = Some(parse_range(val, "--before-context", 0, 10)?);
+                    o.before_context = Some(parse_context(val, "--before-context")?);
                 }
                 "limit" | "max-files" | "max-results" => {
                     o.limit = Some(parse_range(val, "--limit", 1, 2_000)?);
@@ -419,7 +750,7 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
                 "offset" => o.offset = Some(parse_range(val, "--offset", 0, 100_000)?),
                 "dir" | "scope" => {
                     used_dir_flag = true;
-                    push_scope(&mut o.scopes, canonical_scope(val)?)?;
+                    push_scope_arg_at(&mut o, cwd, val)?;
                 }
                 "ext" | "extension" => o.exts.push(parse_ext(val)?),
                 "type" => {
@@ -439,9 +770,11 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
                 "max-filesize" => o.size_max = Some(format::parse_size_bytes(val)?),
                 "color" | "colour" => {}
                 _ => {
-                    return Err(format!(
-                        "unknown flag: {arg} (see 'grep --help'; use -- before a pattern that starts with '-')"
-                    ));
+                    if !crate::idiom_absorb::try_absorb_long_flag(arg, args, &mut i)? {
+                        return Err(format!(
+                            "unknown flag: {arg} (see 'grep --help'; use -- before a pattern that starts with '-')"
+                        ));
+                    }
                 }
             }
             i += 1;
@@ -461,12 +794,20 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
             "--case-sensitive" => o.case = "sensitive",
             "--smart-case" => o.case = "smart",
             "--agent" => o.agent = true,
+            "--toon" => {
+                o.agent = true;
+                o.toon = true;
+            }
             "--token-budget" => {
                 o.token_budget = Some(parse_range(&next_val(&mut i, arg)?, arg, 200, 8_000)?);
                 o.agent = true;
             }
             "--json" => o.json = true,
-            "--files" | "--files-with-matches" => files = true,
+            "--files" | "--files-with-matches" => {
+                files = true;
+                count = false;
+                try_absorb_files_limit(args, &mut i, cwd, &mut o, &positionals, &e_vals);
+            }
             "--files-without-match" => o.files_without_match = true,
             "--invert-match" => o.invert = true,
             "--only-matching" => o.only_matching = true,
@@ -474,12 +815,19 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
             "--no-filename" => o.no_filename = true,
             "--with-filename" => o.no_filename = false,
             "--stats" => o.stats = true,
-            "--count" => count = true,
+            "--count" => {
+                count = true;
+                files = false;
+            }
             "--print0" => o.print0 = true,
             "--pipe" | "--line-buffered" => o.pipe = true,
             "--vimgrep" => o.vimgrep = true,
             "--quiet" | "--silent" => o.quiet = true,
             "--no-trigram" => o.no_trigram = true,
+            "--no-fold" => o.no_fold = true,
+            "--full-counts" => o.full_counts = true,
+            "--sizes" | "--with-sizes" => o.with_sizes = true,
+            "--no-xref" => o.no_xref = true,
             "--recursive" | "--line-number" | "--no-heading" => {}
             "--color" | "--colour" => {
                 if let Some(next) = args.get(i + 1)
@@ -488,12 +836,12 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
                     i += 1;
                 }
             }
-            "--context" => o.context = Some(parse_range(&next_val(&mut i, arg)?, arg, 0, 10)?),
+            "--context" => o.context = Some(parse_context(&next_val(&mut i, arg)?, arg)?),
             "--after-context" => {
-                o.after_context = Some(parse_range(&next_val(&mut i, arg)?, arg, 0, 10)?);
+                o.after_context = Some(parse_context(&next_val(&mut i, arg)?, arg)?);
             }
             "--before-context" => {
-                o.before_context = Some(parse_range(&next_val(&mut i, arg)?, arg, 0, 10)?);
+                o.before_context = Some(parse_context(&next_val(&mut i, arg)?, arg)?);
             }
             "--limit" | "--max-files" | "--max-results" => {
                 o.limit = Some(parse_range(&next_val(&mut i, arg)?, arg, 1, 2_000)?);
@@ -508,7 +856,8 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
             "--cwd" => {}
             "--dir" | "--scope" => {
                 used_dir_flag = true;
-                push_scope(&mut o.scopes, canonical_scope(&next_val(&mut i, arg)?)?)?;
+                let val = next_val(&mut i, arg)?;
+                push_scope_arg_at(&mut o, cwd, &val)?;
             }
             "--ext" | "--extension" => o.exts.push(parse_ext(&next_val(&mut i, arg)?)?),
             "--type" => {
@@ -539,12 +888,15 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
             "--binary" => o.binary = true,
             "--no-wait" => o.no_wait = true,
             s if s.starts_with("--") => {
-                return Err(format!(
-                    "unknown flag: {s} (see 'grep --help'; use -- before a pattern that starts with '-')"
-                ));
+                if !crate::idiom_absorb::try_absorb_long_flag(arg, args, &mut i)? {
+                    return Err(format!(
+                        "unknown flag: {s} (see 'grep --help'; use -- before a pattern that starts with '-')"
+                    ));
+                }
             }
             s if s.starts_with('-') && s.len() > 1 => {
                 let cluster = &s[1..];
+                let mut absorb_limit_after_cluster = false;
                 for (pos, ch) in cluster.char_indices() {
                     let rest = &cluster[pos + ch.len_utf8()..];
                     let take_val = |idx: &mut usize, flag_ch: char| -> Result<String, String> {
@@ -558,7 +910,10 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
                         'h' => o.no_filename = true,
                         'H' => o.no_filename = false,
                         'r' | 'R' | 'n' | 'I' => {}
-                        'c' => count = true,
+                        'c' => {
+                            count = true;
+                            files = false;
+                        }
                         'i' => o.case = "insensitive",
                         's' => o.case = "sensitive",
                         'S' => o.case = "smart",
@@ -569,7 +924,13 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
                         'L' => o.files_without_match = true,
                         'o' => o.only_matching = true,
                         'x' => o.line_regexp = true,
-                        'l' => files = true,
+                        'l' => {
+                            files = true;
+                            count = false;
+                            if rest.is_empty() {
+                                absorb_limit_after_cluster = true;
+                            }
+                        }
                         'q' => o.quiet = true,
                         '0' => o.print0 = true,
                         '.' => o.hidden = true,
@@ -582,7 +943,7 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
                         }
                         'C' | 'A' | 'B' => {
                             let val = take_val(&mut i, ch)?;
-                            let n = parse_range(&val, &format!("-{ch}"), 0, 10)?;
+                            let n = parse_context(&val, &format!("-{ch}"))?;
                             match ch {
                                 'A' => o.after_context = Some(n),
                                 'B' => o.before_context = Some(n),
@@ -618,8 +979,10 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
                         }
                         'd' => {
                             let val = take_val(&mut i, ch)?;
-                            used_dir_flag = true;
-                            push_scope(&mut o.scopes, canonical_scope(&val)?)?;
+                            if !crate::idiom_absorb::is_dash_d_depth_alias(&val) {
+                                used_dir_flag = true;
+                                push_scope_arg_at(&mut o, cwd, &val)?;
+                            }
                             break;
                         }
                         _ => {
@@ -628,6 +991,9 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
                             ));
                         }
                     }
+                }
+                if absorb_limit_after_cluster {
+                    try_absorb_files_limit(args, &mut i, cwd, &mut o, &positionals, &e_vals);
                 }
             }
             _ => positionals.push(arg.clone()),
@@ -644,7 +1010,7 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
     if !e_vals.is_empty() {
         let pattern_elsewhere = !o.patterns.is_empty()
             || positionals.len() >= 2
-            || (positionals.len() == 1 && !Path::new(&positionals[0]).exists());
+            || (positionals.len() == 1 && !crate::resolve_at(cwd, &positionals[0]).exists());
         if pattern_elsewhere && e_vals.iter().all(|v| looks_like_ext(v)) {
             for val in &e_vals {
                 o.exts.push(parse_ext(val)?);
@@ -653,6 +1019,7 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
             e_patterns = e_vals;
         }
     }
+    let had_e_patterns = !e_patterns.is_empty();
     if e_patterns.is_empty() {
         if o.patterns.is_empty() {
             if positionals.is_empty() {
@@ -687,6 +1054,7 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
             if !explicit {
                 o.auto_regex_literals = e_patterns.clone();
             }
+            o.branch_sources = e_patterns;
             o.mode = "regex";
             o.pattern = Some(joined);
         } else {
@@ -712,15 +1080,36 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
                 positionals.len()
             ));
         }
-        for raw in positionals {
-            push_scope(&mut o.scopes, canonical_scope(&raw)?)?;
+        let mut scope_probe = GrepOpts::default();
+        let mut scope_err: Option<String> = None;
+        for raw in &positionals {
+            if let Err(e) = push_scope_arg_at(&mut scope_probe, cwd, raw) {
+                scope_err = Some(e);
+                break;
+            }
+        }
+        if let Some(err) = scope_err {
+            if !(!had_e_patterns && try_coalesce_unquoted_pattern(&mut o, cwd, &positionals)) {
+                return Err(err);
+            }
+        } else {
+            o.scopes = scope_probe.scopes;
+            o.pending_scopes = scope_probe.pending_scopes;
+            o.file_ranges = scope_probe.file_ranges;
         }
     }
-    if o.scopes.is_empty() {
-        o.scopes.push(canonical_scope(".")?);
+    if o.scopes.is_empty() && o.pending_scopes.is_empty() {
+        o.scopes.push(canonical_scope_at(cwd, ".")?);
+    } else {
+        o.explicit_scopes = true;
     }
 
-    if o.pattern.as_deref() == Some("") || o.patterns.iter().any(String::is_empty) {
+    if o.patterns.iter().any(String::is_empty)
+        || (o.pattern.as_deref() == Some("")
+            && !is_empty_pattern_file_slice(&o)
+            && !is_empty_pattern_dir_slice(&o)
+            && !crate::idiom_absorb::should_defer_empty_pattern(&o))
+    {
         return Err("empty pattern".into());
     }
     if o.patterns.len() > MAX_PATTERNS {
@@ -730,9 +1119,6 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
         return Err(
             "-P patterns are literal only (drop -E / -w, or use one -E 'a|b' regex)".into(),
         );
-    }
-    if files && count {
-        return Err("use --files or --count, not both".into());
     }
     if o.files_without_match && count {
         return Err("use -L or --count, not both".into());
@@ -750,10 +1136,27 @@ pub fn parse_grep_args(args: &[String]) -> Result<Option<GrepOpts>, String> {
     Ok(Some(o))
 }
 
-/// Context lines `(before, after)`: `-B`/`-A` win over `-C` on their side.
+/// True when `hyp g "" FILE...` was invoked with an empty pattern and every path argument is a
+/// regular file (not a directory): emits a secret-redacted numbered file slice (`1..=200` lines)
+/// instead of failing with `exit 2: empty pattern`.
+pub fn is_empty_pattern_file_slice(o: &GrepOpts) -> bool {
+    crate::idiom_absorb::is_file_slice_pattern(o)
+}
+
+/// True when `hyp g [-.] "" <DIR>` was invoked with an empty pattern and an explicit directory
+/// scope: slices up to 8 readable non-secret files inside `<DIR>` with secret redaction.
+pub fn is_empty_pattern_dir_slice(o: &GrepOpts) -> bool {
+    crate::idiom_absorb::is_dir_slice_pattern(o)
+}
+
+/// Context lines `(before, after)`: `-B`/`-A` win over `-C` on their side, clamped at
+/// `MAX_CONTEXT`.
 pub fn context_pair(o: &GrepOpts) -> (u64, u64) {
-    let c = o.context.unwrap_or(0);
-    (o.before_context.unwrap_or(c), o.after_context.unwrap_or(c))
+    let c = o.context.unwrap_or(0).min(MAX_CONTEXT);
+    (
+        o.before_context.unwrap_or(c).min(MAX_CONTEXT),
+        o.after_context.unwrap_or(c).min(MAX_CONTEXT),
+    )
 }
 
 /// Whether the request uses a grep v2 field an older helper would ignore silently.
@@ -778,6 +1181,7 @@ pub fn literal_retry(o: &GrepOpts) -> Option<GrepOpts> {
         lit.patterns = o.auto_regex_literals.clone();
     }
     lit.auto_regex_literals.clear();
+    lit.branch_sources.clear();
     Some(lit)
 }
 
@@ -844,6 +1248,9 @@ pub fn build_grep_request_for_scope(o: &GrepOpts, scope: Option<&Path>) -> (Valu
         req["max_matches_per_file"] = o.per_file.unwrap_or(AGENT_PER_FILE).into();
         req["max_line_chars"] = o.max_columns.unwrap_or(AGENT_LINE_CHARS).into();
         req["heatmap"] = HEATMAP_DIRS.into();
+        if crate::epistemic_cert::is_enabled() {
+            req["accounting"] = true.into();
+        }
     } else if o.quiet && !o.json {
         req["max_files"] = 1.into();
         req["max_matches_per_file"] = 1.into();
@@ -937,6 +1344,7 @@ pub fn agent_payload(reply: &Value) -> Value {
     if let Some(obj) = v.as_object_mut() {
         obj.remove("id");
         obj.remove("ok");
+        obj.remove(crate::epistemic_cert::INTERNAL_ACCT_KEY);
         if let Some(b) = obj.get("b").and_then(Value::as_str) {
             let clean = client::strip_verbatim_prefix(PathBuf::from(b));
             obj.insert("b".into(), clean.to_string_lossy().into_owned().into());
@@ -955,11 +1363,11 @@ fn file_path(f: &Value) -> String {
     format::agent_clean(&raw_file_path(f))
 }
 
-fn clean_text(raw: &str) -> String {
+pub(crate) fn clean_text(raw: &str) -> String {
     format::agent_clean(&raw.trim_end_matches(['\r', '\n']).replace('\t', "    "))
 }
 
-fn clip(line: String, cap: usize) -> String {
+pub(crate) fn clip(line: String, cap: usize) -> String {
     if line.chars().count() <= cap {
         return line;
     }
@@ -1012,7 +1420,20 @@ fn write_matches(out: &mut impl Write, reply: &Value, cap: usize) -> io::Result<
             prev = Some(n);
             let text = clean_text(&text);
             let row = match col {
-                Some(c) if c > 0 => format!("  {n}:{c}: {text}"),
+                Some(c) if c > 0 => {
+                    let prefix = format!("  {n}:{c}: ");
+                    if !crate::skeleton_map::windowing_disabled() {
+                        let text_cap = cap.saturating_sub(prefix.chars().count()).max(16);
+                        let windowed = crate::skeleton_map::window_around_match_byte(
+                            &text,
+                            c.saturating_sub(1) as usize,
+                            text_cap,
+                        );
+                        format!("{prefix}{windowed}")
+                    } else {
+                        format!("{prefix}{text}")
+                    }
+                }
                 Some(_) => format!("  {n}: {text}"),
                 None => format!("  {n}-  {text}"),
             };
@@ -1119,7 +1540,11 @@ pub fn write_grep_output_for_terminal(
 ) -> io::Result<()> {
     if o.agent || o.json {
         let payload = if o.agent {
-            agent_payload(reply)
+            let mut v = agent_payload(reply);
+            if crate::template_fold::wants_template_fold(o) {
+                crate::template_fold::fold_agent_reply(&mut v);
+            }
+            v
         } else {
             let mut v = reply.clone();
             if let Some(obj) = v.as_object_mut() {
@@ -1127,6 +1552,9 @@ pub fn write_grep_output_for_terminal(
             }
             v
         };
+        if o.agent && o.toon && !o.json {
+            return crate::toon_sigil::write_toon_grep(out, &payload);
+        }
         serde_json::to_writer(&mut *out, &payload)?;
         out.write_all(b"\n")?;
         return out.flush();
@@ -1172,37 +1600,351 @@ pub fn write_grep_output_for_terminal(
     out.flush()
 }
 
+/// Whether agent mode may add micro-context: plain match output with no context, `-o`, `-v`
+/// or `-L` asked for.
+pub fn wants_micro_context(o: &GrepOpts) -> bool {
+    o.agent
+        && o.output == Output::Matches
+        && !is_empty_pattern_file_slice(o)
+        && !is_empty_pattern_dir_slice(o)
+        && o.file_ranges.is_empty()
+        && !o.only_matching
+        && !o.invert
+        && !o.files_without_match
+        && o.context.is_none()
+        && o.before_context.is_none()
+        && o.after_context.is_none()
+}
+
+/// The leading line number of an agent line and whether it is a match (`N:text`).
+pub(crate) fn agent_line_number(line: &str) -> Option<(u64, bool)> {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    let n = line[..digits].parse().ok()?;
+    match line.as_bytes().get(digits) {
+        Some(b':') => Some((n, true)),
+        Some(b'-') => Some((n, false)),
+        _ => None,
+    }
+}
+
+/// One agent line of file text: trimmed, clipped to `cap` characters, control characters
+/// escaped.
+pub(crate) fn micro_line(raw: &str, cap: usize) -> String {
+    format::agent_clean(&clip(raw.trim().replace('\t', "    "), cap))
+}
+
+/// The file lines and matched line numbers behind one agent tuple, read locally. `None` for a
+/// redacted or credential file, a binary or large file, or a file that changed since the
+/// search (a hit line no longer holds the reported text).
+pub(crate) fn micro_source(base: &Path, tuple: &Value) -> Option<(Vec<String>, Vec<u64>)> {
+    let parts = tuple.as_array().filter(|p| p.len() == 3)?;
+    let rel = parts[0].as_str()?;
+    let shown = parts[2].as_array()?;
+    if shown
+        .iter()
+        .any(|l| l.as_str() == Some(crate::tier0::REDACTED))
+    {
+        return None;
+    }
+    let path = base.join(rel);
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    if crate::tier0::is_secret_file(&name) {
+        return None;
+    }
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MICRO_MAX_FILE {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    if bytes[..bytes.len().min(8_192)].contains(&0) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let body = text.strip_suffix('\n').unwrap_or(&text);
+    let lines: Vec<String> = body
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_owned())
+        .collect();
+    let mut hits = Vec::new();
+    for entry in shown {
+        let entry = entry.as_str()?;
+        let (n, is_match) = agent_line_number(entry)?;
+        if !is_match {
+            continue;
+        }
+        let reported = entry.split_once(':').map_or("", |(_, t)| t);
+        let actual = lines.get((n as usize).checked_sub(1)?)?;
+        let actual_alnum = letters_and_digits(actual);
+        let mut cursor = 0usize;
+        for part in reported.split(" ... ") {
+            let needle = letters_and_digits(part);
+            let found = actual_alnum[cursor..].find(&needle)?;
+            cursor += found + needle.len();
+        }
+        hits.push(n);
+    }
+    if hits.is_empty() {
+        return None;
+    }
+    Some((lines, hits))
+}
+
+/// The letters and digits of `text`, with `\xHH` control escapes dropped: compares a reported
+/// (clipped, escaped, trimmed) line with the file line it came from.
+fn letters_and_digits(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek() == Some(&'x') {
+            chars.next();
+            for _ in 0..2 {
+                chars.next_if(char::is_ascii_hexdigit);
+            }
+            continue;
+        }
+        if c.is_alphanumeric() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The agent lines of one tuple with `before`/`after` lines of context around each hit.
+fn micro_window(
+    shown: &[Value],
+    lines: &[String],
+    hits: &[u64],
+    before: u64,
+    after: u64,
+    cap: usize,
+) -> Value {
+    let mut rows: BTreeMap<u64, String> = BTreeMap::new();
+    for &n in hits {
+        let first = n.saturating_sub(before).max(1);
+        let last = (n + after).min(lines.len() as u64);
+        for k in first..=last {
+            if k != n {
+                rows.entry(k)
+                    .or_insert_with(|| format!("{k}-{}", micro_line(&lines[k as usize - 1], cap)));
+            }
+        }
+    }
+    for entry in shown {
+        if let Some(s) = entry.as_str()
+            && let Some((n, true)) = agent_line_number(s)
+        {
+            rows.insert(n, s.to_owned());
+        }
+    }
+    rows.into_values()
+        .map(Value::from)
+        .collect::<Vec<_>>()
+        .into()
+}
+
+/// Agent micro-context: when the reply holds 1 to 5 matches, adds the line before and up to 8
+/// lines after each hit, read from the files directly, as long as the whole reply stays within
+/// 360 tokens (less context is tried first). Redacted and credential files are never read.
+pub fn add_micro_context(reply: &mut Value, cap: usize) {
+    let m = reply["m"].as_u64().unwrap_or(0);
+    if !(1..=MICRO_MAX_MATCHES).contains(&m) {
+        return;
+    }
+    let Some(base) = reply["b"]
+        .as_str()
+        .map(|b| client::strip_verbatim_prefix(PathBuf::from(b)))
+    else {
+        return;
+    };
+    let Some(tuples) = reply["f"].as_array() else {
+        return;
+    };
+    let sources: Vec<_> = tuples.iter().map(|t| micro_source(&base, t)).collect();
+    if sources.iter().all(Option::is_none) {
+        return;
+    }
+    for (before, after) in MICRO_STEPS {
+        let mut candidate = reply.clone();
+        let Some(rows) = candidate["f"].as_array_mut() else {
+            return;
+        };
+        for (tuple, source) in rows.iter_mut().zip(&sources) {
+            if let Some((lines, hits)) = source
+                && let Some(parts) = tuple.as_array_mut()
+            {
+                let shown = parts[2].as_array().cloned().unwrap_or_default();
+                parts[2] = micro_window(&shown, lines, hits, before, after, cap);
+            }
+        }
+        let mut size = candidate.clone();
+        if let Some(obj) = size.as_object_mut() {
+            obj.remove("id");
+            obj.remove("ok");
+        }
+        if serde_json::to_string(&size).map_or(usize::MAX, |s| s.len()) <= MICRO_MAX_BYTES {
+            *reply = candidate;
+            return;
+        }
+    }
+}
+
+/// Agent hint about skipped dotfiles: when nothing matched (or at most 2 matches while the
+/// helper reports hidden files that match), one short line says to add `-.`. It names no file
+/// and no line, so nothing leaks.
+pub fn add_hidden_hint(reply: &mut Value, o: &GrepOpts, scope: &Path) {
+    if !o.agent || o.hidden || path_contains_dot_component(scope) || scope.is_file() {
+        return;
+    }
+    let Some(obj) = reply.as_object_mut() else {
+        return;
+    };
+    let hidden = obj
+        .remove("hidden_matching_files_hint")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let m = obj.get("m").and_then(Value::as_u64).unwrap_or(0);
+    let verified_zero = obj.get("verified_zero").and_then(Value::as_bool) == Some(true);
+    let hint = if hidden > 0 && m <= 2 {
+        format!("{hidden} hidden dotfiles also match; add -. to search them")
+    } else if m == 0 && !verified_zero {
+        HIDDEN_HINT.to_owned()
+    } else {
+        return;
+    };
+    obj.insert("hint".into(), hint.into());
+}
+
+/// Pins `"b"` on single-scope directory `-c` replies to `scope` when the helper or Tier 0
+/// narrowed `"b"` to a deeper LCA subdirectory (e.g. `crates/transport/src/mod_000`), rebasing
+/// relative paths in `"f"` and `"hm"` so `# base=` always reflects the true searched directory.
+pub(crate) fn pin_reply_base_to_scope(reply: &mut Value, scope: &Path) {
+    let Some(obj) = reply.as_object_mut() else {
+        return;
+    };
+    if obj.contains_key("s") {
+        return;
+    }
+    let clean_scope = client::strip_verbatim_prefix(scope.to_path_buf());
+    let Some(old_b_str) = obj.get("b").and_then(Value::as_str).map(str::to_owned) else {
+        return;
+    };
+    let old_b = client::strip_verbatim_prefix(PathBuf::from(&old_b_str));
+    if old_b == clean_scope {
+        return;
+    }
+    let Ok(rel_prefix) = old_b.strip_prefix(&clean_scope) else {
+        return;
+    };
+    let prefix = rel_prefix
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    if prefix.is_empty() {
+        return;
+    }
+    let prepend = |rel: &str| -> String {
+        if rel.is_empty() || rel == "." {
+            prefix.clone()
+        } else if Path::new(rel).is_absolute() {
+            rel.to_owned()
+        } else {
+            format!("{prefix}/{rel}")
+        }
+    };
+    if let Some(files) = obj.get_mut("f").and_then(Value::as_array_mut) {
+        for entry in files.iter_mut() {
+            if let Some(s) = entry.as_str() {
+                *entry = Value::from(prepend(s));
+            } else if let Some(parts) = entry.as_array_mut()
+                && let Some(first) = parts.first_mut()
+                && let Some(s) = first.as_str()
+            {
+                *first = Value::from(prepend(s));
+            }
+        }
+    }
+    if let Some(hm) = obj.get_mut("hm").and_then(Value::as_array_mut) {
+        for row in hm.iter_mut() {
+            if let Some(parts) = row.as_array_mut()
+                && let Some(first) = parts.first_mut()
+                && let Some(s) = first.as_str()
+            {
+                *first = Value::from(prepend(s));
+            }
+        }
+    }
+    obj.insert(
+        "b".into(),
+        format::agent_clean(&clean_scope.to_string_lossy()).into(),
+    );
+}
+
 /// Helper errors and scope verdicts that a direct Tier 0 scan answers instead: the path is
-/// outside every indexed root, or excluded or not indexed inside one.
-const TIER0_SCOPE_CODES: [&str; 4] = [
+/// outside every indexed root, excluded, unindexed, or unverified while building.
+const TIER0_SCOPE_CODES: [&str; 5] = [
     "invalid_scope",
     "outside_root",
     "scope_excluded",
     "scope_not_indexed",
+    "coverage_unverified",
 ];
 
 /// What one scope's search produced.
-enum ScopeOutcome {
+pub(crate) enum ScopeOutcome {
     Reply(Value),
     /// Search this scope directly (Tier 0); the text says why.
     Tier0(String),
+}
+
+/// Builds a helper-shaped reply for `hyp g "" FILE` (or `FILE:START-END` / `FILE:LINE`).
+#[cfg(test)]
+fn slice_file_reply(o: &GrepOpts, path: &Path) -> Result<Value, String> {
+    crate::idiom_absorb::slice_or_search_file_reply(
+        o,
+        path,
+        o.file_ranges.get(path).copied(),
+        false,
+    )
 }
 
 /// Running `--stats` totals across scopes.
 #[derive(Default)]
 struct StatsTotals {
     searched: u64,
+    candidates: u64,
+    trigram_pruned: u64,
     matched: u64,
     matches: u64,
+    bytes: u64,
+    has_bytes: bool,
 }
 
 impl StatsTotals {
     fn add(&mut self, reply: &Value) {
         let stats = &reply["stats"];
-        self.searched += stats["files_searched"]
+        let acct = &reply[crate::epistemic_cert::INTERNAL_ACCT_KEY];
+        let scanned = stats["files_searched"]
             .as_u64()
+            .or_else(|| acct["scanned"].as_u64())
             .or_else(|| reply["scanned"].as_u64())
             .unwrap_or(0);
+        let trigram_pruned = stats["trigram_pruned"]
+            .as_u64()
+            .or_else(|| acct["trigram_pruned"].as_u64())
+            .or_else(|| reply["trigram_pruned"].as_u64())
+            .unwrap_or(0);
+        let candidates = stats["candidates"]
+            .as_u64()
+            .or_else(|| acct["candidates"].as_u64())
+            .or_else(|| reply["candidates"].as_u64())
+            .unwrap_or(scanned);
+        self.searched += scanned;
+        self.candidates += candidates;
+        self.trigram_pruned += trigram_pruned;
         self.matched += reply["total_matching_files"]
             .as_u64()
             .or_else(|| reply["total_files"].as_u64())
@@ -1211,6 +1953,143 @@ impl StatsTotals {
             .as_u64()
             .or_else(|| reply["m"].as_u64())
             .unwrap_or(0);
+        if let Some(b) = reply["bytes"].as_u64() {
+            self.bytes += b;
+            self.has_bytes = true;
+        }
+    }
+}
+
+/// Recursive directory stats `(bytes, files, folders)` using `symlink_metadata` (matches `du -sb`).
+pub(crate) fn local_dir_stats(root: &Path) -> Option<(u64, u64, u64)> {
+    let md = fs::symlink_metadata(root).ok()?;
+    if md.is_file() {
+        return Some((md.len(), 1, 0));
+    }
+    if !md.is_dir() {
+        return None;
+    }
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    let mut folders = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_file() {
+                bytes = bytes.saturating_add(meta.len());
+                files = files.saturating_add(1);
+            } else if meta.is_dir() {
+                folders = folders.saturating_add(1);
+                stack.push(path);
+            }
+        }
+    }
+    Some((bytes, files, folders))
+}
+
+fn local_dir_bytes(root: &Path) -> Option<u64> {
+    local_dir_stats(root).map(|(b, _, _)| b)
+}
+
+fn helper_dir_sizes(
+    client: &mut client::HelperClient,
+    dirs: &[&PathBuf],
+    no_wait: bool,
+) -> Vec<Option<u64>> {
+    let mut out = vec![None; dirs.len()];
+    if dirs.is_empty() {
+        return out;
+    }
+    let str_paths: Vec<String> = dirs
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    if let Ok(first) =
+        client.request_waiting_for_base(json!({"op": "sizes", "paths": str_paths}), !no_wait)
+    {
+        if first["ok"] == true
+            && let Some(folders) = first["folders"].as_array()
+            && folders.len() == dirs.len()
+        {
+            for (slot, entry) in out.iter_mut().zip(folders.iter()) {
+                if entry.get("error").is_none() {
+                    *slot = entry["bytes"].as_u64();
+                }
+            }
+            return out;
+        }
+        if first["error"] == "mixed_roots" {
+            for (slot, s) in out.iter_mut().zip(&str_paths) {
+                if let Ok(r) =
+                    client.request_waiting_for_base(json!({"op": "sizes", "paths": [s]}), !no_wait)
+                    && r["ok"] == true
+                    && let Some(entry) = r["folders"].as_array().and_then(|a| a.first())
+                    && entry.get("error").is_none()
+                {
+                    *slot = entry["bytes"].as_u64();
+                }
+            }
+        }
+    }
+    out
+}
+
+fn fetch_sizes_for_scopes(
+    client: &mut Option<client::HelperClient>,
+    scopes: &[PathBuf],
+    no_wait: bool,
+) -> Vec<Option<u64>> {
+    let mut out = vec![None; scopes.len()];
+    let mut dir_indices = Vec::new();
+    let mut dir_paths = Vec::new();
+    for (idx, scope) in scopes.iter().enumerate() {
+        if let Ok(md) = fs::symlink_metadata(scope)
+            && md.is_file()
+        {
+            out[idx] = Some(md.len());
+        } else {
+            dir_indices.push(idx);
+            dir_paths.push(scope);
+        }
+    }
+    if let Some(c) = client.as_mut()
+        && !dir_paths.is_empty()
+    {
+        let helper_vals = helper_dir_sizes(c, &dir_paths, no_wait);
+        for (&idx, val) in dir_indices.iter().zip(helper_vals) {
+            out[idx] = val;
+        }
+    }
+    for idx in dir_indices {
+        if out[idx].is_none() {
+            out[idx] = local_dir_bytes(&scopes[idx]);
+        }
+    }
+    out
+}
+
+fn format_stats_line(prog: &str, totals: &StatsTotals, elapsed_ms: u128) -> String {
+    if totals.trigram_pruned > 0 {
+        let indexed = totals.candidates.max(totals.searched) + totals.trigram_pruned;
+        format!(
+            "{prog}: stats: {indexed} scope files searched ({} pruned by trigram, {} scanned), {} files matched, {} matching lines, {elapsed_ms} ms",
+            totals.trigram_pruned, totals.searched, totals.matched, totals.matches
+        )
+    } else {
+        format!(
+            "{prog}: stats: {} files searched, {} files matched, {} matching lines, {elapsed_ms} ms",
+            totals.searched, totals.matched, totals.matches
+        )
     }
 }
 
@@ -1219,7 +2098,7 @@ fn first_line(text: &str) -> &str {
 }
 
 /// Asks the helper for one scope. `Ok(Tier0)` when a direct scan should answer instead.
-fn helper_scope(
+pub(crate) fn helper_scope(
     client: &mut client::HelperClient,
     o: &GrepOpts,
     scope: &Path,
@@ -1237,16 +2116,24 @@ fn helper_scope(
         if TIER0_SCOPE_CODES.contains(&code) {
             return Ok(ScopeOutcome::Tier0(code.to_owned()));
         }
+        if code == "invalid_context" {
+            let (before, after) = context_pair(o);
+            if before > 10 || after > 10 {
+                return Ok(ScopeOutcome::Tier0("helper context limit".into()));
+            }
+        }
         return Err(grep_error(&reply));
     }
+    let cov = reply["coverage"].as_str().or_else(|| reply["cov"].as_str());
     let reason = reply["scope_reason"]
         .as_str()
         .or_else(|| reply["sr"].as_str());
-    if let Some(reason) = reason
-        && TIER0_SCOPE_CODES.contains(&reason)
-        && !reply_has_matches(&reply, o.agent)
+    if !reply_has_matches(&reply, o.agent)
+        && (reason.is_some_and(|r| TIER0_SCOPE_CODES.contains(&r))
+            || matches!(cov, Some("building" | "unavailable")))
     {
-        return Ok(ScopeOutcome::Tier0(reason.to_owned()));
+        let why = reason.or(cov).unwrap_or("coverage_unverified");
+        return Ok(ScopeOutcome::Tier0(why.to_owned()));
     }
     if uses_v2_fields(o) && reply.get("total_matching_files").is_none() {
         // A helper that predates grep v2 ignores -v/-L/-o/-x and -A/-B: never show its
@@ -1258,23 +2145,159 @@ fn helper_scope(
     Ok(ScopeOutcome::Reply(reply))
 }
 
+fn execute_scope_query(
+    client: &mut Option<client::HelperClient>,
+    opts: &mut GrepOpts,
+    scope: &Path,
+    prog: &str,
+    human: bool,
+) -> Result<(Value, bool), String> {
+    let quiet = opts.quiet;
+    let mut outcome = match client.as_mut() {
+        Some(c) => match helper_scope(c, opts, scope) {
+            Err(e) if e.starts_with("invalid regex") => match literal_retry(opts) {
+                Some(lit) => {
+                    *opts = lit;
+                    helper_scope(c, opts, scope)?
+                }
+                None => return Err(e),
+            },
+            other => other?,
+        },
+        None => ScopeOutcome::Tier0(String::new()),
+    };
+    let mut used_tier0 = false;
+    if let ScopeOutcome::Tier0(reason) = &outcome {
+        used_tier0 = true;
+        if client.is_some() && human && !quiet && !reason.is_empty() {
+            eprintln!(
+                "{prog}: note: {} is not served by the index ({reason}); searched it directly",
+                scope.display()
+            );
+        }
+        let reply = match crate::tier0::search(opts, scope) {
+            Err(e) if e.starts_with("invalid regex") => match literal_retry(opts) {
+                Some(lit) => {
+                    *opts = lit;
+                    crate::tier0::search(opts, scope)?
+                }
+                None => return Err(e),
+            },
+            other => other?,
+        };
+        outcome = ScopeOutcome::Reply(reply);
+    }
+    let ScopeOutcome::Reply(reply) = outcome else {
+        unreachable!("Tier 0 always answers")
+    };
+    Ok((reply, used_tier0))
+}
+
 /// `hyp grep`: every scope through the helper, or through the in-process Tier 0 walk when the
 /// helper cannot answer for it (`invalid_scope`, `scope_excluded`, `outside_root`, no daemon).
 /// An auto-promoted regex that fails to compile is retried once as literal text.
+#[allow(dead_code)]
 pub fn run_grep(
     prog: &str,
     opts: GrepOpts,
     out: &mut impl Write,
     is_tty: bool,
 ) -> Result<i32, String> {
+    let mut client = None;
+    let mut tried_connect = false;
+    run_grep_with_client(prog, opts, out, is_tty, &mut client, &mut tried_connect)
+}
+
+/// Builds the effective `GrepOpts` for downstream agent passes (`branch_quota`, `sym_fusion`,
+/// `skeleton_map::window_agent_long_lines`) after `zero_hit_rescue::rescue_scope` mutates `reply`.
+/// Returns `Cow::Borrowed(opts)` with zero allocation when no zero-hit rescue fired.
+pub(crate) fn effective_rescued_opts<'a>(
+    opts: &'a GrepOpts,
+    reply: &Value,
+) -> std::borrow::Cow<'a, GrepOpts> {
+    let Some(kind) = reply.get("rescued").and_then(Value::as_str) else {
+        return std::borrow::Cow::Borrowed(opts);
+    };
+    let mut eff = opts.clone();
+    match kind {
+        "case_insensitive" => {
+            eff.case = "insensitive";
+        }
+        "camel_to_snake" | "snake_to_camel" => {
+            eff.case = "insensitive";
+            if let Some(pat) = reply
+                .get("rescued_pattern")
+                .and_then(Value::as_str)
+                .filter(|p| !p.is_empty())
+            {
+                eff.pattern = Some(pat.to_owned());
+                eff.patterns.clear();
+                eff.auto_regex_literals.clear();
+                eff.branch_sources.clear();
+            }
+        }
+        "regex_pattern" => {
+            eff.mode = "regex";
+            eff.auto_regex_literals.clear();
+        }
+        "word_alternation" => {
+            eff.mode = "regex";
+            if let Some(pat) = opts.pattern.as_deref()
+                && let Some(word_re) = crate::idiom_absorb::word_alternation_regex(pat)
+            {
+                eff.pattern = Some(word_re);
+            }
+            eff.auto_regex_literals.clear();
+            eff.branch_sources.clear();
+        }
+        "literal_fallback" => {
+            if let Some(lit) = literal_retry(&eff) {
+                eff = lit;
+            } else {
+                eff.mode = "literal";
+                eff.auto_regex_literals.clear();
+                eff.branch_sources.clear();
+            }
+        }
+        _ => {
+            if let Some(pat) = reply
+                .get("rescued_pattern")
+                .and_then(Value::as_str)
+                .filter(|p| !p.is_empty())
+            {
+                eff.pattern = Some(pat.to_owned());
+                eff.patterns.clear();
+                eff.auto_regex_literals.clear();
+                eff.branch_sources.clear();
+            }
+        }
+    }
+    std::borrow::Cow::Owned(eff)
+}
+
+/// Same as `run_grep`, reusing a shared `HelperClient` socket across compound `+` / `hyp q`
+/// clauses so multi-op pipelines pay only one Unix-socket connect and `hello` handshake.
+pub fn run_grep_with_client(
+    prog: &str,
+    opts: GrepOpts,
+    out: &mut impl Write,
+    is_tty: bool,
+    shared_client: &mut Option<client::HelperClient>,
+    tried_connect: &mut bool,
+) -> Result<i32, String> {
     let started = std::time::Instant::now();
     let human = !opts.agent && !opts.json;
+    let initial_file_slice = is_empty_pattern_file_slice(&opts);
+    let initial_dir_slice = is_empty_pattern_dir_slice(&opts);
+    let force_tier0 = std::env::var_os("HYPERDRIVE_TIER0").is_some_and(|v| v == "1");
+    let skip_connect = ((initial_file_slice || initial_dir_slice)
+        && opts.pending_scopes.is_empty())
+        || force_tier0;
     let mut opts = opts;
-    let mut client = if std::env::var_os("HYPERDRIVE_TIER0").is_some_and(|v| v == "1") {
-        None
-    } else {
+    if !skip_connect && shared_client.is_none() && !*tried_connect {
+        *tried_connect = true;
         match client::HelperClient::connect_or_spawn() {
-            Ok(c) => Some(c),
+            Ok(c) => *shared_client = Some(c),
             Err(e) => {
                 if std::env::var_os("HYPERDRIVE_NO_TIER0").is_some_and(|v| v == "1") {
                     return Err(e);
@@ -1285,51 +2308,153 @@ pub fn run_grep(
                         first_line(&e)
                     );
                 }
-                None
             }
         }
+    }
+    let mut tier0_none = None;
+    let client: &mut Option<client::HelperClient> = if skip_connect {
+        &mut tier0_none
+    } else {
+        shared_client
     };
-    let mut any_match = false;
+    crate::idiom_absorb::resolve_pending_scopes(client, &mut opts)?;
+    let file_slice = is_empty_pattern_file_slice(&opts);
+    let dir_slice = is_empty_pattern_dir_slice(&opts);
+    if opts.patterns.iter().any(String::is_empty)
+        || (opts.pattern.as_deref() == Some("") && !file_slice && !dir_slice)
+    {
+        return Err("empty pattern".into());
+    }
+    let mut any_match = dir_slice;
     let mut totals = StatsTotals::default();
     let scopes = opts.scopes.clone();
-    for scope in &scopes {
-        let mut outcome = match client.as_mut() {
-            Some(c) => match helper_scope(c, &opts, scope) {
-                Err(e) if e.starts_with("invalid regex") => match literal_retry(&opts) {
-                    Some(lit) => {
-                        opts = lit;
-                        helper_scope(c, &opts, scope)?
-                    }
-                    None => return Err(e),
-                },
-                other => other?,
-            },
-            None => ScopeOutcome::Tier0(String::new()),
+    let scope_bytes =
+        if !file_slice && !dir_slice && opts.output == Output::Count && opts.with_sizes {
+            fetch_sizes_for_scopes(client, &scopes, opts.no_wait)
+        } else {
+            Vec::new()
         };
-        if let ScopeOutcome::Tier0(reason) = &outcome {
-            if client.is_some() && human && !opts.quiet && !reason.is_empty() {
-                eprintln!(
-                    "{prog}: note: {} is not served by the index ({reason}); searched it directly",
-                    scope.display()
-                );
-            }
-            let reply = match crate::tier0::search(&opts, scope) {
-                Err(e) if e.starts_with("invalid regex") => match literal_retry(&opts) {
-                    Some(lit) => {
-                        opts = lit;
-                        crate::tier0::search(&opts, scope)?
-                    }
-                    None => return Err(e),
-                },
-                other => other?,
-            };
-            outcome = ScopeOutcome::Reply(reply);
+    for (scope_idx, scope) in scopes.iter().enumerate() {
+        let range = opts.file_ranges.get(scope).copied();
+        let local_slice = file_slice || dir_slice || range.is_some();
+        let (mut reply, used_tier0) = if dir_slice && scope.is_dir() {
+            (crate::idiom_absorb::slice_dir_reply(&opts, scope)?, true)
+        } else if local_slice {
+            (
+                crate::idiom_absorb::slice_or_search_file_reply(
+                    &opts,
+                    scope,
+                    range,
+                    !file_slice && !dir_slice,
+                )?,
+                true,
+            )
+        } else {
+            execute_scope_query(client, &mut opts, scope, prog, human)?
+        };
+        if !local_slice
+            && opts.output == Output::Count
+            && opts.with_sizes
+            && let Some(bytes) = scope_bytes.get(scope_idx).copied().flatten()
+        {
+            reply["bytes"] = bytes.into();
         }
-        let ScopeOutcome::Reply(reply) = outcome else {
-            unreachable!("Tier 0 always answers")
-        };
-        totals.add(&reply);
-        any_match |= reply_has_matches(&reply, opts.agent);
+        let hidden_probed_zero =
+            if !local_slice && crate::zero_hit_rescue::should_attempt(&opts, &reply) {
+                crate::zero_hit_rescue::rescue_scope(
+                    &opts,
+                    scope,
+                    client.as_mut(),
+                    used_tier0,
+                    &mut reply,
+                )
+            } else {
+                false
+            };
+        if opts.stats
+            && let Some(pruned) = reply["trigram_pruned"]
+                .as_u64()
+                .or_else(|| {
+                    reply[crate::epistemic_cert::INTERNAL_ACCT_KEY]["trigram_pruned"].as_u64()
+                })
+                .filter(|&n| n > 0)
+        {
+            let reply_scanned = reply["scanned"]
+                .as_u64()
+                .or_else(|| reply[crate::epistemic_cert::INTERNAL_ACCT_KEY]["scanned"].as_u64());
+            let reply_candidates = reply["candidates"]
+                .as_u64()
+                .or_else(|| reply[crate::epistemic_cert::INTERNAL_ACCT_KEY]["candidates"].as_u64());
+            if let Some(stats_obj) = reply.get_mut("stats").and_then(Value::as_object_mut) {
+                let scanned = stats_obj
+                    .get("files_searched")
+                    .and_then(Value::as_u64)
+                    .or(reply_scanned)
+                    .unwrap_or(0);
+                let candidates = reply_candidates.unwrap_or(scanned);
+                stats_obj.insert(
+                    "scope_files_indexed".into(),
+                    (candidates.max(scanned) + pruned).into(),
+                );
+                stats_obj.insert("trigram_pruned".into(), pruned.into());
+            }
+        }
+        if opts.agent {
+            let eff_opts = effective_rescued_opts(&opts, &reply);
+            if !local_slice {
+                crate::branch_quota::apply(&eff_opts, scope, &mut reply, |sub_opts| {
+                    let mut sub = sub_opts.clone();
+                    execute_scope_query(client, &mut sub, scope, prog, false)
+                        .map(|(sub_reply, _)| sub_reply)
+                })?;
+                crate::sym_fusion::bucket_and_fold(&eff_opts, scope, &mut reply, |sub_opts| {
+                    let mut sub = sub_opts.clone();
+                    execute_scope_query(client, &mut sub, scope, prog, false)
+                        .map(|(sub_reply, _)| sub_reply)
+                })?;
+            }
+            totals.add(&reply);
+            let line_cap = opts.max_columns.unwrap_or(AGENT_LINE_CHARS) as usize;
+            if !local_slice && wants_micro_context(&opts) {
+                crate::xray_context::add_xray_context(&mut reply, line_cap);
+            }
+            if !local_slice {
+                crate::sym_fusion::fuse_callees(&eff_opts, scope, &mut reply, |sub_opts| {
+                    let mut sub = sub_opts.clone();
+                    execute_scope_query(client, &mut sub, scope, prog, false)
+                        .map(|(sub_reply, _)| sub_reply)
+                })?;
+                crate::sym_fusion::fuse_decl_refs(&eff_opts, scope, &mut reply, |sub_opts| {
+                    let mut sub = sub_opts.clone();
+                    execute_scope_query(client, &mut sub, scope, prog, false)
+                        .map(|(sub_reply, _)| sub_reply)
+                })?;
+                crate::skeleton_map::window_agent_long_lines(&mut reply, &eff_opts, line_cap);
+            }
+            crate::idiom_absorb::attach_resolved_scope(&mut reply, &opts, scope);
+            if scopes.len() > 1 {
+                reply["s"] = scope.to_string_lossy().into_owned().into();
+            } else if opts.output == Output::Count && scope.is_dir() {
+                pin_reply_base_to_scope(&mut reply, scope);
+            }
+            any_match |= reply_has_matches(&reply, true);
+            crate::compound::apply_grep_agent_transforms(&opts, scope, scopes.len(), &mut reply);
+            crate::epistemic_cert::stamp(
+                &mut reply,
+                &opts,
+                scope,
+                crate::epistemic_cert::CertContext {
+                    hidden_probed_zero,
+                    used_tier0,
+                },
+            );
+            if reply.get("hint").is_none() {
+                add_hidden_hint(&mut reply, &opts, scope);
+            }
+        } else {
+            totals.add(&reply);
+            any_match |= reply_has_matches(&reply, false);
+        }
         if !opts.quiet {
             write_grep_output_for_terminal(out, &reply, &opts, is_tty)
                 .map_err(|e| e.to_string())?;
@@ -1337,22 +2462,67 @@ pub fn run_grep(
                 for note in grep_notes(&reply) {
                     eprintln!("{prog}: {note}");
                 }
+                if opts.output == Output::Count
+                    && (scopes.len() > 1 || reply["truncated"] == true || opts.with_sizes)
+                {
+                    let mut own = StatsTotals::default();
+                    own.add(&reply);
+                    if own.has_bytes {
+                        eprintln!(
+                            "{}: total_matches={} files={} bytes={}",
+                            scope.display(),
+                            own.matches,
+                            own.matched,
+                            own.bytes
+                        );
+                    } else {
+                        eprintln!(
+                            "{}: total_matches={} files={}",
+                            scope.display(),
+                            own.matches,
+                            own.matched
+                        );
+                    }
+                }
             }
         }
         if opts.quiet && any_match {
             break;
         }
     }
+    if opts.agent && !opts.quiet && scopes.len() > 1 {
+        let total_bytes = (opts.output == Output::Count && opts.with_sizes && totals.has_bytes)
+            .then_some(totals.bytes);
+        if opts.toon && !opts.json {
+            writeln!(
+                out,
+                "{}",
+                crate::toon_sigil::grep_sum_line_with_bytes(
+                    totals.matches,
+                    totals.matched,
+                    total_bytes
+                )
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            let sum = match total_bytes {
+                Some(b) => {
+                    json!({"sum": {"m": totals.matches, "files": totals.matched, "bytes": b}})
+                }
+                None => json!({"sum": {"m": totals.matches, "files": totals.matched}}),
+            };
+            serde_json::to_writer(&mut *out, &sum).map_err(|e| e.to_string())?;
+            out.write_all(b"\n").map_err(|e| e.to_string())?;
+        }
+        out.flush().map_err(|e| e.to_string())?;
+    }
     if opts.stats && human && !opts.quiet {
         eprintln!(
-            "{prog}: stats: {} files searched, {} files matched, {} matching lines, {} ms",
-            totals.searched,
-            totals.matched,
-            totals.matches,
-            started.elapsed().as_millis()
+            "{}",
+            format_stats_line(prog, &totals, started.elapsed().as_millis())
         );
     }
-    if human && !any_match {
+    if (human || opts.auto_agent) && !any_match {
         return Ok(1);
     }
     Ok(0)
@@ -1367,13 +2537,26 @@ pub fn grep_notes(reply: &Value) -> Vec<String> {
             .as_u64()
             .or_else(|| reply["total_files"].as_u64())
             .unwrap_or(0);
-        let next = reply["next_offset"]
-            .as_u64()
-            .map(|n| format!(", or page with --offset {n}"))
-            .unwrap_or_default();
-        notes.push(format!(
-            "showing {shown} of {total}+ matching files; narrow with -d/-e/-g or raise -N{next}"
-        ));
+        if reply.get("next_offset").is_none()
+            && shown == 1
+            && total == 1
+            && let Some(matches) = reply["files"][0]["matches"].as_array()
+            && let Some(file_total) = reply["files"][0]["match_count"].as_u64()
+            && (matches.len() as u64) < file_total
+        {
+            notes.push(format!(
+                "showing first {} of {file_total} lines (raise -m to see more)",
+                matches.len()
+            ));
+        } else {
+            let next = reply["next_offset"]
+                .as_u64()
+                .map(|n| format!(", or page with --offset {n}"))
+                .unwrap_or_default();
+            notes.push(format!(
+                "showing {shown} of {total}+ matching files; narrow with -d/-e/-g or raise -N{next}"
+            ));
+        }
     }
     if reply["scan_complete"] == false {
         notes.push("scan stopped at the time budget; results may be incomplete".into());
@@ -1597,18 +2780,57 @@ mod tests {
         assert!(o.agent && o.token_budget == Some(900));
         assert_eq!(parse(&["--", "-v"]).pattern.as_deref(), Some("-v"));
 
+        // Context flags allow up to MAX_CONTEXT (250) and clamp higher values instead of failing.
+        assert_eq!(parse(&["-A", "25", "x"]).after_context, Some(25));
+        assert_eq!(parse(&["-C", "50", "x"]).context, Some(50));
+        assert_eq!(parse(&["-B", "250", "x"]).before_context, Some(250));
+        assert_eq!(parse(&["-A", "500", "x"]).after_context, Some(MAX_CONTEXT));
+        assert_eq!(
+            parse(&["--after-context=999", "x"]).after_context,
+            Some(MAX_CONTEXT)
+        );
+        assert_eq!(
+            parse(&["--before-context", "300", "x"]).before_context,
+            Some(MAX_CONTEXT)
+        );
+        assert_eq!(parse(&["--context=1000", "x"]).context, Some(MAX_CONTEXT));
+        assert_eq!(
+            context_pair(&GrepOpts {
+                before_context: Some(400),
+                after_context: Some(999),
+                ..GrepOpts::default()
+            }),
+            (MAX_CONTEXT, MAX_CONTEXT)
+        );
+
+        // Out-of-range numeric bounds clamp cleanly instead of failing exit 2.
+        assert_eq!(parse(&["-N", "0", "x"]).limit, Some(1));
+        assert_eq!(parse(&["-N", "9999", "x"]).limit, Some(2_000));
+        assert_eq!(
+            parse(&["--token-budget", "100", "x"]).token_budget,
+            Some(200)
+        );
+        assert_eq!(
+            parse(&["--token-budget", "99999", "x"]).token_budget,
+            Some(8_000)
+        );
+        assert_eq!(parse(&["--max-columns", "10", "x"]).max_columns, Some(40));
+        assert_eq!(parse(&["-m", "0", "x"]).per_file, Some(1));
+
         assert!(parse_grep_args(&[]).unwrap().is_none());
         assert!(parse_grep_args(&argv(&["-h"])).unwrap().is_none());
+        assert_eq!(parse(&["--files", "--count", "x"]).output, Output::Count);
+        assert_eq!(parse(&["--count", "--files", "x"]).output, Output::Files);
         for bad in [
             &["-v"][..],
             &["-Zq", "x"],
             &["-l5", "x"],
-            &["--files", "--count", "x"],
             &["-0", "--count", "x"],
             &["-E", "-P", "a"],
-            &["-C", "11", "x"],
-            &["-N", "0", "x"],
-            &["--token-budget", "100", "x"],
+            &["-C", "abc", "x"],
+            &["-A", "-1", "x"],
+            &["-N", "-1", "x"],
+            &["--token-budget", "abc", "x"],
             &["-t", "not_a_language", "x"],
             &[""],
         ] {
@@ -1813,19 +3035,43 @@ mod tests {
             "foo.*bar",
             "x.+y",
             r"\W",
+            r"\.verify_quorum_sig\(",
+            r"unsafe \{",
+            "unsafe [{]",
+            "verify_?quantum_?checkpoint",
+            "v[0-9]+",
+            "foo[^a-z]bar",
+            r"arr\[0\]",
         ] {
             let o = parse(&[re]);
             assert_eq!(o.mode, "regex", "{re}");
             assert_eq!(o.auto_regex_literals, [re.to_owned()], "{re}");
         }
         for lit in [
-            "foo.rs", "Vec<u8>", "fn(a, b)", "a::b", "arr[0]", r"a\|b", "$HOME", "cost: $5", "x?",
+            "foo.rs",
+            "Vec<u8>",
+            "[u8]",
+            "#[derive]",
+            "fn(a, b)",
+            "a::b",
+            "arr[0]",
+            r"a\|b",
+            "$HOME",
+            "cost: $5",
+            "x?",
+            "err?",
+            "x?.y",
+            "cond ? a : b",
             "a+b",
         ] {
             let o = parse(&[lit]);
             assert_eq!(o.mode, "literal", "{lit}");
             assert!(o.auto_regex_literals.is_empty(), "{lit}");
         }
+        // `-F` disables regex-escape promotion too.
+        let fixed_esc = parse(&["-F", r"\.verify_quorum_sig\("]);
+        assert_eq!(fixed_esc.mode, "literal");
+        assert!(fixed_esc.explicit_mode && fixed_esc.auto_regex_literals.is_empty());
         // Any explicit mode flag wins.
         for flag in ["-F", "--fixed-strings", "-w", "-E"] {
             let o = parse(&[flag, "a|b"]);
@@ -2005,5 +3251,414 @@ mod tests {
         assert_eq!(render(&l, &parse(&["-L", "x"])), "/r/none.rs\n");
         assert!(reply_has_matches(&l, false));
         assert!(reply_has_matches(&json!({"m": 0, "f": ["none.rs"]}), true));
+    }
+
+    /// A private folder under the OS temp folder, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = env::temp_dir().join(format!(
+                "hd-grep-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(fs::canonicalize(&dir).unwrap())
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const STRUCT_SRC: &str = "use std::path::PathBuf;\n\n/// A parsed thing.\npub struct Foo {\n    pub name: String,\n    pub path: PathBuf,\n    pub size: u64,\n    pub hidden: bool,\n}\n\nimpl Foo {\n    pub fn new() -> Self { todo!() }\n}\n";
+
+    fn agent_reply(dir: &Path, rel: &str, lines: Value) -> Value {
+        json!({"id": 1, "ok": true, "b": dir.to_string_lossy(), "m": 1,
+               "total_matching_files": 1, "us": 5, "f": [[rel, 1, lines]]})
+    }
+
+    #[test]
+    fn micro_context_returns_a_struct_body_in_one_turn() {
+        let d = TempDir::new("micro");
+        fs::create_dir_all(d.0.join("src")).unwrap();
+        fs::write(d.0.join("src/model.rs"), STRUCT_SRC).unwrap();
+        let mut reply = agent_reply(&d.0, "src/model.rs", json!(["4:pub struct Foo {"]));
+        add_micro_context(&mut reply, AGENT_LINE_CHARS as usize);
+        assert_eq!(
+            reply["f"][0][2],
+            json!([
+                "3-/// A parsed thing.",
+                "4:pub struct Foo {",
+                "5-pub name: String,",
+                "6-pub path: PathBuf,",
+                "7-pub size: u64,",
+                "8-pub hidden: bool,",
+                "9-}",
+                "10-",
+                "11-impl Foo {",
+                "12-pub fn new() -> Self { todo!() }"
+            ])
+        );
+        let payload = serde_json::to_string(&agent_payload(&reply)).unwrap();
+        assert!(payload.len() <= MICRO_MAX_BYTES, "{} bytes", payload.len());
+        let body_only = payload.len() - d.0.to_string_lossy().len();
+        assert!(body_only <= 350, "{body_only} bytes: {payload}");
+
+        // More than 5 matches: no context.
+        let mut many = reply.clone();
+        many["m"] = 6.into();
+        many["f"][0][2] = json!(["4:pub struct Foo {"]);
+        let before = many.clone();
+        add_micro_context(&mut many, AGENT_LINE_CHARS as usize);
+        assert_eq!(many, before);
+    }
+
+    #[test]
+    fn micro_context_never_reads_secrets_or_stale_files() {
+        let d = TempDir::new("micro-safe");
+        fs::write(d.0.join(".env"), "A=1\nTOKEN=needle_live\nB=2\n").unwrap();
+        fs::write(d.0.join("prod.pem"), "x\nneedle key\ny\n").unwrap();
+        fs::write(d.0.join("a.rs"), "one\ntwo\nthree\n").unwrap();
+        for (rel, lines) in [
+            (".env", json!(["<redacted-secret-file>"])),
+            ("prod.pem", json!(["2:needle key"])),
+            // The file changed since the search: line 2 no longer holds the text.
+            ("a.rs", json!(["2:needle here"])),
+        ] {
+            let mut reply = agent_reply(&d.0, rel, lines);
+            let before = reply.clone();
+            add_micro_context(&mut reply, AGENT_LINE_CHARS as usize);
+            assert_eq!(reply, before, "{rel}");
+        }
+        // A clipped, escaped hit line still matches its file line.
+        fs::write(d.0.join("t.go"), "func a() {\n\tx := needle\n}\n").unwrap();
+        let mut reply = agent_reply(&d.0, "t.go", json!(["2:\\x09x := needle"]));
+        add_micro_context(&mut reply, AGENT_LINE_CHARS as usize);
+        assert_eq!(
+            reply["f"][0][2],
+            json!(["1-func a() {", "2:\\x09x := needle", "3-}"])
+        );
+    }
+
+    #[test]
+    fn micro_context_shrinks_to_fit_the_token_cap() {
+        let d = TempDir::new("micro-cap");
+        let long = "x".repeat(150);
+        let body: String = (1..=40).map(|i| format!("{long} {i}\n")).collect();
+        fs::write(d.0.join("wide.txt"), &body).unwrap();
+        let mut reply = agent_reply(&d.0, "wide.txt", json!([format!("20:{long} 20")]));
+        add_micro_context(&mut reply, AGENT_LINE_CHARS as usize);
+        let rows = reply["f"][0][2].as_array().unwrap().len();
+        assert!((2..10).contains(&rows), "{rows} rows");
+        let payload = serde_json::to_string(&agent_payload(&reply)).unwrap();
+        assert!(payload.len() <= MICRO_MAX_BYTES, "{} bytes", payload.len());
+    }
+
+    #[test]
+    fn micro_context_only_for_plain_match_output() {
+        assert!(wants_micro_context(&parse(&["-a", "foo"])));
+        for flags in [
+            &["-a", "-C", "2", "foo"][..],
+            &["-a", "-A", "1", "foo"],
+            &["-a", "-B", "1", "foo"],
+            &["-a", "-l", "foo"],
+            &["-a", "-L", "foo"],
+            &["-a", "-c", "foo"],
+            &["-a", "-o", "foo"],
+            &["-a", "-v", "foo"],
+            &["foo"],
+        ] {
+            assert!(!wants_micro_context(&parse(flags)), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn hidden_hint_says_add_dot_flag_without_naming_files() {
+        let d = TempDir::new("hint");
+        let o = parse(&["-a", "foo"]);
+        let mut zero = json!({"b": "/r", "m": 0, "f": []});
+        add_hidden_hint(&mut zero, &o, &d.0);
+        assert_eq!(zero["hint"], HIDDEN_HINT);
+        let mut some = json!({"b": "/r", "m": 3, "f": [["a.rs", 3, []]]});
+        add_hidden_hint(&mut some, &o, &d.0);
+        assert!(some.get("hint").is_none());
+        let mut few = json!({"m": 1, "f": [], "hidden_matching_files_hint": 2});
+        add_hidden_hint(&mut few, &o, &d.0);
+        assert_eq!(
+            few["hint"],
+            "2 hidden dotfiles also match; add -. to search them"
+        );
+        assert!(few.get("hidden_matching_files_hint").is_none());
+        for (opts, scope) in [
+            (parse(&["-a", "-.", "foo"]), d.0.clone()),
+            (parse(&["foo"]), d.0.clone()),
+            (parse(&["-a", "foo"]), d.0.join(".config")),
+        ] {
+            let mut r = json!({"m": 0, "f": []});
+            add_hidden_hint(&mut r, &opts, &scope);
+            assert!(r.get("hint").is_none(), "{r}");
+        }
+    }
+
+    #[test]
+    fn stats_line_reports_indexed_scope_total_when_trigram_pruned() {
+        let mut totals = StatsTotals::default();
+        totals.add(&json!({
+            "candidates": 11,
+            "trigram_pruned": 4980,
+            "scanned": 11,
+            "total_matching_files": 11,
+            "total_matches": 22,
+            "stats": {
+                "files_searched": 11,
+                "files_matched": 11,
+                "total_matches": 22,
+            }
+        }));
+        let line = format_stats_line("hyp", &totals, 2);
+        assert_eq!(
+            line,
+            "hyp: stats: 4991 scope files searched (4980 pruned by trigram, 11 scanned), 11 files matched, 22 matching lines, 2 ms"
+        );
+
+        let mut no_tri = StatsTotals::default();
+        no_tri.add(&json!({
+            "candidates": 50,
+            "scanned": 50,
+            "total_matching_files": 2,
+            "total_matches": 3,
+        }));
+        assert_eq!(
+            format_stats_line("hyp", &no_tri, 4),
+            "hyp: stats: 50 files searched, 2 files matched, 3 matching lines, 4 ms"
+        );
+    }
+
+    #[test]
+    fn empty_pattern_on_regular_file_slices_without_error_and_redacts_secrets() {
+        let d = TempDir::new("empty-slice");
+        let file = d.0.join("sample.rs");
+        let body: String = (1..=250).map(|i| format!("let x_{i} = {i};\n")).collect();
+        fs::write(&file, &body).unwrap();
+        let file_s = file.to_string_lossy().into_owned();
+        let dir_s = d.0.to_string_lossy().into_owned();
+
+        // Bare empty pattern without explicit path still errors; explicit dir slices cleanly.
+        assert!(parse_grep_args(&argv(&[""])).is_err());
+        let dir_opts = parse(&["", &dir_s]);
+        assert!(is_empty_pattern_dir_slice(&dir_opts));
+        let mixed_opts = parse(&["", &file_s, &dir_s]);
+        assert!(is_empty_pattern_dir_slice(&mixed_opts));
+
+        // Regular file parses cleanly and slices lines 1..=200.
+        let o = parse(&["", &file_s]);
+        assert!(is_empty_pattern_file_slice(&o));
+        let reply = slice_file_reply(&o, &o.scopes[0]).unwrap();
+        assert_eq!(reply["total_matches"], 250);
+        assert_eq!(reply["truncated"], true);
+        let matches = reply["files"][0]["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), EMPTY_PATTERN_SLICE_LINES);
+        assert_eq!(matches[0]["line"], 1);
+        assert_eq!(matches[199]["line"], 200);
+        let notes = grep_notes(&reply);
+        assert!(
+            notes[0].contains("showing first 200 of 250 lines"),
+            "{notes:?}"
+        );
+
+        // Secret file is redacted in BOTH agent and human mode.
+        let secret = d.0.join(".env");
+        fs::write(&secret, "API_KEY=super_secret_token_123\n").unwrap();
+        let secret_s = secret.to_string_lossy().into_owned();
+        for args in [
+            vec!["", secret_s.as_str()],
+            vec!["-a", "", secret_s.as_str()],
+        ] {
+            let o = parse(&args);
+            let reply = slice_file_reply(&o, &o.scopes[0]).unwrap();
+            let raw = serde_json::to_string(&reply).unwrap();
+            assert!(!raw.contains("super_secret_token_123"), "{raw}");
+            assert!(raw.contains(crate::tier0::REDACTED), "{raw}");
+        }
+    }
+
+    #[test]
+    fn with_sizes_and_explicit_scopes_parse_and_walk_bytes() {
+        let d = TempDir::new("sizes-flag");
+        let a_dir = d.0.join("alpha");
+        let b_dir = d.0.join("beta");
+        fs::create_dir_all(&a_dir).unwrap();
+        fs::create_dir_all(&b_dir).unwrap();
+        fs::write(a_dir.join("lib.rs"), "pub fn needle() {}\n").unwrap();
+        fs::write(b_dir.join("main.rs"), "needle();\n").unwrap();
+
+        let a_s = a_dir.to_string_lossy().into_owned();
+        let b_s = b_dir.to_string_lossy().into_owned();
+        let implicit = parse(&["-c", "needle"]);
+        assert!(!implicit.with_sizes && !implicit.explicit_scopes);
+
+        let with_sz = parse(&["-c", "--sizes", "-j", "needle", &a_s, &b_s]);
+        assert!(with_sz.with_sizes && with_sz.explicit_scopes);
+        assert_eq!(with_sz.scopes.len(), 2);
+
+        let with_alias = parse(&["-c", "--with-sizes", "needle", &a_s]);
+        assert!(with_alias.with_sizes && with_alias.explicit_scopes);
+
+        let mut buf = Vec::new();
+        let mut client = None;
+        let mut tried = true;
+        let code =
+            run_grep_with_client("hyp", with_sz, &mut buf, false, &mut client, &mut tried).unwrap();
+        assert_eq!(code, 0);
+        let out_txt = String::from_utf8(buf).unwrap();
+        assert!(out_txt.contains("\"bytes\":19"), "{out_txt}");
+        assert!(out_txt.contains("\"bytes\":10"), "{out_txt}");
+        assert_eq!(local_dir_bytes(&a_dir), Some(19));
+        assert_eq!(local_dir_bytes(&b_dir), Some(10));
+    }
+
+    #[test]
+    fn pin_reply_base_to_scope_rebases_lca_descendant_losslessly() {
+        let scope = Path::new("/repo/crates/transport");
+        let mut reply = json!({
+            "b": "/repo/crates/transport/src/mod_000",
+            "m": 2,
+            "total_matching_files": 2,
+            "f": [["eunit_00015.rs", 1], ["sub/eunit_00025.rs", 1]],
+            "hm": [["", 2, 2]]
+        });
+        pin_reply_base_to_scope(&mut reply, scope);
+        assert_eq!(reply["b"], "/repo/crates/transport");
+        assert_eq!(
+            reply["f"],
+            json!([
+                ["src/mod_000/eunit_00015.rs", 1],
+                ["src/mod_000/sub/eunit_00025.rs", 1]
+            ])
+        );
+        assert_eq!(reply["hm"], json!([["src/mod_000", 2, 2]]));
+
+        // Multi-scope replies carrying `"s"` are left untouched.
+        let mut multi = json!({
+            "s": "/repo/crates/transport",
+            "b": "/repo/crates/transport/src/mod_000",
+            "f": [["eunit_00015.rs", 1]]
+        });
+        let multi_before = multi.clone();
+        pin_reply_base_to_scope(&mut multi, scope);
+        assert_eq!(multi, multi_before);
+    }
+
+    #[test]
+    fn effective_rescued_opts_propagates_all_zero_hit_rescue_kinds() {
+        let base = parse(&["-a", "verifyQuantumCheckpoint"]);
+        let plain = json!({ "m": 1, "f": [] });
+        assert!(matches!(
+            effective_rescued_opts(&base, &plain),
+            std::borrow::Cow::Borrowed(_)
+        ));
+
+        let camel = json!({
+            "m": 2,
+            "rescued": "camel_to_snake",
+            "rescued_pattern": "verify_quantum_checkpoint"
+        });
+        let eff_camel = effective_rescued_opts(&base, &camel);
+        assert!(matches!(eff_camel, std::borrow::Cow::Owned(_)));
+        assert_eq!(
+            eff_camel.pattern.as_deref(),
+            Some("verify_quantum_checkpoint")
+        );
+        assert_eq!(eff_camel.case, "insensitive");
+        assert!(eff_camel.patterns.is_empty());
+
+        let ci = json!({ "m": 1, "rescued": "case_insensitive" });
+        let eff_ci = effective_rescued_opts(&base, &ci);
+        assert_eq!(eff_ci.case, "insensitive");
+        assert_eq!(eff_ci.pattern.as_deref(), Some("verifyQuantumCheckpoint"));
+
+        let re_opts = parse(&["-a", "(pub )?fn"]);
+        let re_reply = json!({ "m": 1, "rescued": "regex_pattern" });
+        let eff_re = effective_rescued_opts(&re_opts, &re_reply);
+        assert_eq!(eff_re.mode, "regex");
+        assert!(eff_re.auto_regex_literals.is_empty());
+
+        let wa_opts = parse(&["-a", "-w", "alpha_sym|beta_sym"]);
+        let wa_reply = json!({ "m": 1, "rescued": "word_alternation" });
+        let eff_wa = effective_rescued_opts(&wa_opts, &wa_reply);
+        assert_eq!(eff_wa.mode, "regex");
+        assert_eq!(
+            eff_wa.pattern.as_deref(),
+            Some(r"(?:\balpha_sym\b)|(?:\bbeta_sym\b)")
+        );
+
+        let lit_opts = parse(&["-a", r"foo\.bar"]);
+        let lit_reply = json!({ "m": 1, "rescued": "literal_fallback" });
+        let eff_lit = effective_rescued_opts(&lit_opts, &lit_reply);
+        assert_eq!(eff_lit.mode, "literal");
+        assert_eq!(eff_lit.pattern.as_deref(), Some(r"foo\.bar"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_scope_falls_back_to_tier0_on_building_or_unverified_zero_reply() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("hd-grep-unver-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("h.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            for step in 0..2 {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let reply = if step == 0 {
+                    json!({
+                        "id": id, "ok": true, "b": "/r", "m": 0, "us": 0, "f": [],
+                        "cov": "building", "sr": "coverage_unverified"
+                    })
+                } else {
+                    json!({
+                        "id": id, "ok": true, "b": "/r", "m": 0, "us": 0, "f": [],
+                        "cov": "unavailable"
+                    })
+                };
+                writeln!(writer, "{reply}").unwrap();
+                writer.flush().unwrap();
+            }
+        });
+
+        let mut hc = client::HelperClient::connect_unix(&sock).unwrap();
+        let o = parse(&["-a", "--no-wait", "Signer"]);
+        match helper_scope(&mut hc, &o, &dir).unwrap() {
+            ScopeOutcome::Tier0(why) => assert_eq!(why, "coverage_unverified"),
+            ScopeOutcome::Reply(v) => {
+                panic!("expected Tier0 fallback on unverified zero reply: {v}")
+            }
+        }
+        match helper_scope(&mut hc, &o, &dir).unwrap() {
+            ScopeOutcome::Tier0(why) => assert_eq!(why, "unavailable"),
+            ScopeOutcome::Reply(v) => {
+                panic!("expected Tier0 fallback on unavailable zero reply: {v}")
+            }
+        }
+
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

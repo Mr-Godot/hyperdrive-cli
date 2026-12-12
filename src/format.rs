@@ -223,11 +223,93 @@ pub fn write_find_output(
     out.flush()
 }
 
-pub fn write_sizes_output(
+/// Sorted non-artifact top-subdirectory breakdown attached to `hyp sizes` when auto-depth or
+/// explicit `-d <N>` is active.
+#[derive(Debug, Clone)]
+pub struct SizesSubdirBreakdown {
+    pub depth: usize,
+    pub total_subdirs: usize,
+    pub folders: Vec<Value>,
+}
+
+/// Computes exact `(excluded_files, excluded_bytes)` reconciling the queried parent folder totals
+/// in `replies` against the complete non-artifact subdirectory breakdown `bd` (`EXP-W24-4`).
+///
+/// Returns `Some((files, bytes))` only when every discovered subdir is shown (`folders.len() ==
+/// total_subdirs`), all parent rows succeeded without overlap, every subdir sits strictly under a
+/// queried parent, and parent totals exceed subdir sums. Guarantees `sum(top_subdirs) + excluded
+/// == parent` with zero extra IPC or filesystem syscalls.
+pub(crate) fn compute_subdirs_excluded(
+    replies: &[Value],
+    bd: &SizesSubdirBreakdown,
+) -> Option<(u64, u64)> {
+    if bd.folders.is_empty() || bd.folders.len() != bd.total_subdirs {
+        return None;
+    }
+    let mut parents: Vec<(String, u64, u64)> = Vec::new();
+    for r in replies {
+        for entry in r["folders"].as_array().into_iter().flatten() {
+            if entry.get("error").is_some() {
+                return None;
+            }
+            let raw = entry["path"].as_str()?;
+            let clean = raw.trim_end_matches(['/', '\\']).to_owned();
+            if clean.is_empty() {
+                return None;
+            }
+            let bytes = entry["bytes"].as_u64()?;
+            let files = entry["files"].as_u64()?;
+            parents.push((clean, files, bytes));
+        }
+    }
+    if parents.is_empty() {
+        return None;
+    }
+    let parent_refs: Vec<&str> = parents.iter().map(|(p, _, _)| p.as_str()).collect();
+    let sep = path_sep(&parent_refs);
+    for (i, a) in parent_refs.iter().enumerate() {
+        for (j, b) in parent_refs.iter().enumerate() {
+            if i != j && under(a, b, sep) {
+                return None;
+            }
+        }
+    }
+
+    let mut sub_files = 0u64;
+    let mut sub_bytes = 0u64;
+    for entry in &bd.folders {
+        if entry.get("error").is_some() {
+            return None;
+        }
+        let raw = entry["path"].as_str()?.trim_end_matches(['/', '\\']);
+        if !parent_refs.iter().any(|p| raw != *p && under(raw, p, sep)) {
+            return None;
+        }
+        sub_bytes = sub_bytes.checked_add(entry["bytes"].as_u64()?)?;
+        sub_files = sub_files.checked_add(entry["files"].as_u64()?)?;
+    }
+
+    let mut parent_files = 0u64;
+    let mut parent_bytes = 0u64;
+    for (_, f, b) in &parents {
+        parent_files = parent_files.checked_add(*f)?;
+        parent_bytes = parent_bytes.checked_add(*b)?;
+    }
+    if parent_files < sub_files || parent_bytes < sub_bytes {
+        return None;
+    }
+    let diff_files = parent_files - sub_files;
+    let diff_bytes = parent_bytes - sub_bytes;
+    (diff_files > 0 || diff_bytes > 0).then_some((diff_files, diff_bytes))
+}
+
+pub fn write_sizes_output_with_subdirs(
     out: &mut impl Write,
     replies: &[Value],
     json_mode: bool,
+    subdirs: Option<&SizesSubdirBreakdown>,
 ) -> io::Result<()> {
+    let subdirs = subdirs.filter(|s| !s.folders.is_empty());
     if json_mode {
         let mut all_folders = Vec::new();
         let mut total_us = 0u64;
@@ -249,12 +331,32 @@ pub fn write_sizes_output(
                 }
             }
         }
-        let out_val = json!({
+        let mut out_val = json!({
             "ok": true,
             "took_us": total_us,
             "coverage": cov,
             "folders": all_folders,
         });
+        if let Some(bd) = subdirs {
+            let sub_items: Vec<Value> = bd
+                .folders
+                .iter()
+                .map(|f| {
+                    let mut item = f.clone();
+                    if let Some(b) = f["bytes"].as_u64() {
+                        item["human_size"] = format_bytes(b).into();
+                    }
+                    item
+                })
+                .collect();
+            out_val["top_subdirs_depth"] = (bd.depth as u64).into();
+            out_val["top_subdirs_total"] = (bd.total_subdirs as u64).into();
+            if let Some((ex_files, ex_bytes)) = compute_subdirs_excluded(replies, bd) {
+                out_val["top_subdirs_excluded_files"] = ex_files.into();
+                out_val["top_subdirs_excluded_bytes"] = ex_bytes.into();
+            }
+            out_val["top_subdirs"] = sub_items.into();
+        }
         serde_json::to_writer(&mut *out, &out_val)?;
         out.write_all(b"\n")?;
         return out.flush();
@@ -281,12 +383,48 @@ pub fn write_sizes_output(
             }
         }
     }
+    if let Some(bd) = subdirs {
+        let art_tag = match compute_subdirs_excluded(replies, bd) {
+            Some((ef, eb)) => format!("artifacts=out(excluded={ef}f,{eb}B)"),
+            None => "artifacts=out".to_owned(),
+        };
+        writeln!(
+            out,
+            "# top_subdirs depth={} {art_tag} shown={}/{}",
+            bd.depth,
+            bd.folders.len(),
+            bd.total_subdirs
+        )?;
+        for f in &bd.folders {
+            let path = f["path"].as_str().unwrap_or("");
+            let bytes = f["bytes"].as_u64().unwrap_or(0);
+            let files = f["files"].as_u64().unwrap_or(0);
+            let dirs = f["folders"].as_u64().unwrap_or(0);
+            writeln!(
+                out,
+                "{:>10}  {:>8} f  {:>7} d  {path}",
+                format_bytes(bytes),
+                files,
+                dirs
+            )?;
+        }
+    }
     out.flush()
 }
 
 /// `sizes -b`: `<bytes>\t<path>` per folder, exactly like `du -sb`. A folder the helper could
 /// not size goes to stderr; returns whether any did.
+#[cfg(test)]
 pub fn write_sizes_bytes(out: &mut impl Write, replies: &[Value], prog: &str) -> io::Result<bool> {
+    write_sizes_bytes_with_subdirs(out, replies, prog, None)
+}
+
+pub fn write_sizes_bytes_with_subdirs(
+    out: &mut impl Write,
+    replies: &[Value],
+    prog: &str,
+    subdirs: Option<&SizesSubdirBreakdown>,
+) -> io::Result<bool> {
     let mut failed = false;
     for r in replies {
         for f in r["folders"].as_array().into_iter().flatten() {
@@ -297,6 +435,12 @@ pub fn write_sizes_bytes(out: &mut impl Write, replies: &[Value], prog: &str) ->
             } else {
                 writeln!(out, "{}\t{path}", f["bytes"].as_u64().unwrap_or(0))?;
             }
+        }
+    }
+    if let Some(bd) = subdirs {
+        for f in &bd.folders {
+            let path = agent_clean(f["path"].as_str().unwrap_or(""));
+            writeln!(out, "{}\t{path}", f["bytes"].as_u64().unwrap_or(0))?;
         }
     }
     out.flush()?;
@@ -481,7 +625,7 @@ pub fn pick_base(paths: &[&str], dirs: &[&str], scope: Option<&str>, root: Optio
     base
 }
 
-fn rel_to<'a>(path: &'a str, base: &str) -> &'a str {
+pub(crate) fn rel_to<'a>(path: &'a str, base: &str) -> &'a str {
     if base.is_empty() {
         return path;
     }
@@ -659,7 +803,38 @@ pub fn agent_sizes_payload(replies: &[Value]) -> Value {
 
 /// The agent sizes reply; `exact_bytes` (`-b`) puts integer byte counts where the compact
 /// reply has `14.5M`.
+#[cfg(test)]
 pub fn agent_sizes_payload_with(replies: &[Value], exact_bytes: bool) -> Value {
+    agent_sizes_payload_with_subdirs(replies, exact_bytes, None)
+}
+
+fn format_agent_size_row(entry: &Value, exact_bytes: bool) -> Value {
+    let path = agent_clean(entry["path"].as_str().unwrap_or(""));
+    if let Some(err) = entry["error"].as_str() {
+        json!([path, "err", err])
+    } else {
+        let bytes = entry["bytes"].as_u64().unwrap_or(0);
+        let size: Value = if exact_bytes {
+            bytes.into()
+        } else {
+            compact_size(bytes).into()
+        };
+        json!([
+            path,
+            size,
+            entry["files"].as_u64().unwrap_or(0),
+            entry["folders"].as_u64().unwrap_or(0)
+        ])
+    }
+}
+
+/// Agent `sizes` payload with optional sorted `# top_subdirs` breakdown (`EXP-W21-2`).
+pub fn agent_sizes_payload_with_subdirs(
+    replies: &[Value],
+    exact_bytes: bool,
+    subdirs: Option<&SizesSubdirBreakdown>,
+) -> Value {
+    let subdirs = subdirs.filter(|s| !s.folders.is_empty());
     let mut f = Vec::new();
     let mut us = 0u64;
     let mut cov = "complete";
@@ -671,41 +846,70 @@ pub fn agent_sizes_payload_with(replies: &[Value], exact_bytes: bool) -> Value {
             cov = c;
         }
         for e in r["folders"].as_array().into_iter().flatten() {
-            let path = agent_clean(e["path"].as_str().unwrap_or(""));
-            if let Some(err) = e["error"].as_str() {
-                f.push(json!([path, "err", err]));
-            } else {
-                let bytes = e["bytes"].as_u64().unwrap_or(0);
-                let size: Value = if exact_bytes {
-                    bytes.into()
-                } else {
-                    compact_size(bytes).into()
-                };
-                f.push(json!([
-                    path,
-                    size,
-                    e["files"].as_u64().unwrap_or(0),
-                    e["folders"].as_u64().unwrap_or(0)
-                ]));
-            }
+            f.push(format_agent_size_row(e, exact_bytes));
         }
     }
     let paths: Vec<String> = f
         .iter()
         .map(|row| row[0].as_str().unwrap_or("").to_owned())
         .collect();
+    let mut sub_rows: Vec<Value> = subdirs
+        .map(|bd| {
+            bd.folders
+                .iter()
+                .map(|e| format_agent_size_row(e, exact_bytes))
+                .collect()
+        })
+        .unwrap_or_default();
+    let sub_paths: Vec<String> = sub_rows
+        .iter()
+        .map(|row| row[0].as_str().unwrap_or("").to_owned())
+        .collect();
+
     let mut p = json!({});
-    if paths.len() > 1 {
-        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-        let base = common_dir_prefix(&refs);
-        if !base.is_empty() {
-            for (row, path) in f.iter_mut().zip(&paths) {
-                row[0] = rel_to(path, &base).into();
+    let base = if !sub_paths.is_empty() {
+        let all_refs: Vec<&str> = paths
+            .iter()
+            .chain(sub_paths.iter())
+            .map(String::as_str)
+            .collect();
+        let sep = path_sep(&all_refs);
+        if paths.len() == 1 {
+            let trimmed = paths[0].trim_end_matches(['/', '\\']);
+            if !trimmed.is_empty() && sub_paths.iter().all(|s| under(s, trimmed, sep)) {
+                trimmed.to_owned()
+            } else {
+                common_dir_prefix(&all_refs)
             }
-            p["b"] = base.into();
+        } else {
+            common_dir_prefix(&all_refs)
         }
+    } else if paths.len() > 1 {
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        common_dir_prefix(&refs)
+    } else {
+        String::new()
+    };
+
+    if !base.is_empty() {
+        for (row, path) in f.iter_mut().zip(&paths) {
+            row[0] = rel_to(path, &base).into();
+        }
+        for (row, path) in sub_rows.iter_mut().zip(&sub_paths) {
+            row[0] = rel_to(path, &base).into();
+        }
+        p["b"] = base.into();
     }
     p["f"] = f.into();
+    if let Some(bd) = subdirs {
+        p["top_subdirs"] = sub_rows.into();
+        p["top_subdirs_depth"] = (bd.depth as u64).into();
+        p["top_subdirs_total"] = (bd.total_subdirs as u64).into();
+        if let Some((ex_files, ex_bytes)) = compute_subdirs_excluded(replies, bd) {
+            p["top_subdirs_excluded_files"] = ex_files.into();
+            p["top_subdirs_excluded_bytes"] = ex_bytes.into();
+        }
+    }
     if cov != "complete" {
         p["cov"] = cov.into();
     }
@@ -713,12 +917,16 @@ pub fn agent_sizes_payload_with(replies: &[Value], exact_bytes: bool) -> Value {
     p
 }
 
-pub fn write_agent_sizes(
+pub fn write_agent_sizes_with_subdirs(
     out: &mut impl Write,
     replies: &[Value],
     exact_bytes: bool,
+    subdirs: Option<&SizesSubdirBreakdown>,
 ) -> io::Result<()> {
-    serde_json::to_writer(&mut *out, &agent_sizes_payload_with(replies, exact_bytes))?;
+    serde_json::to_writer(
+        &mut *out,
+        &agent_sizes_payload_with_subdirs(replies, exact_bytes, subdirs),
+    )?;
     out.write_all(b"\n")?;
     out.flush()
 }
@@ -862,5 +1070,59 @@ mod agent_tests {
         assert_eq!(r["cov"], "stale");
         assert_eq!(r["m"][0], "x\t5\t30s");
         assert_eq!(r["d"][0], "y\t30s");
+    }
+
+    #[test]
+    fn subdirs_excluded_reconciles_root_vs_top_subdirs_and_guards_partial_or_overlap() {
+        let replies = vec![json!({
+            "took_us": 10,
+            "coverage": "complete",
+            "folders": [{"path": "/repo", "bytes": 10_000, "files": 100, "folders": 12}]
+        })];
+        let complete = SizesSubdirBreakdown {
+            depth: 2,
+            total_subdirs: 2,
+            folders: vec![
+                json!({"path": "/repo/crates/a", "bytes": 6_000, "files": 40, "folders": 4}),
+                json!({"path": "/repo/services/b", "bytes": 3_000, "files": 20, "folders": 3}),
+            ],
+        };
+        assert_eq!(
+            compute_subdirs_excluded(&replies, &complete),
+            Some((40, 1_000))
+        );
+        let payload = agent_sizes_payload_with_subdirs(&replies, true, Some(&complete));
+        assert_eq!(payload["top_subdirs_excluded_files"], 40);
+        assert_eq!(payload["top_subdirs_excluded_bytes"], 1_000);
+
+        // Truncated (`shown < total_subdirs`) must NOT falsely count hidden subdirs as excluded.
+        let truncated = SizesSubdirBreakdown {
+            depth: 2,
+            total_subdirs: 3,
+            folders: complete.folders.clone(),
+        };
+        assert_eq!(compute_subdirs_excluded(&replies, &truncated), None);
+
+        // Exact 0 difference omits excluded fields cleanly.
+        let zero_diff = SizesSubdirBreakdown {
+            depth: 2,
+            total_subdirs: 2,
+            folders: vec![
+                json!({"path": "/repo/crates/a", "bytes": 6_000, "files": 60, "folders": 4}),
+                json!({"path": "/repo/services/b", "bytes": 4_000, "files": 40, "folders": 3}),
+            ],
+        };
+        assert_eq!(compute_subdirs_excluded(&replies, &zero_diff), None);
+
+        // Overlapping parents (`/repo` + `/repo/crates`) decline to subtract.
+        let overlap = vec![json!({
+            "took_us": 10,
+            "coverage": "complete",
+            "folders": [
+                {"path": "/repo", "bytes": 10_000, "files": 100, "folders": 12},
+                {"path": "/repo/crates", "bytes": 6_000, "files": 40, "folders": 4}
+            ]
+        })];
+        assert_eq!(compute_subdirs_excluded(&overlap, &complete), None);
     }
 }

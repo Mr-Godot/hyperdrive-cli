@@ -279,7 +279,7 @@ pub fn is_secret_file(name: &str) -> bool {
 }
 
 /// Whether a pattern has an uppercase letter; in a regex a letter after `\` is a class.
-fn has_uppercase(pattern: &str, regex: bool) -> bool {
+pub(crate) fn has_uppercase(pattern: &str, regex: bool) -> bool {
     let mut escaped = false;
     for c in pattern.chars() {
         if regex && escaped {
@@ -500,6 +500,7 @@ struct Plan<'a> {
     matcher: Matcher,
     scope: &'a Path,
     show_hidden: bool,
+    hidden_only: bool,
     max_size: u64,
     max_files: u64,
     per_file: u64,
@@ -518,6 +519,9 @@ struct Counters {
     skipped_binary: u64,
     skipped_large: u64,
     skipped_unreadable: u64,
+    skipped_artifact_dirs: u64,
+    skipped_artifact_files: u64,
+    skipped_hidden: u64,
     bytes_read: u64,
     total_files: u64,
     total_matches: u64,
@@ -529,6 +533,15 @@ struct Counters {
 
 /// Searches `scope` (a folder or one file) directly and returns a helper-shaped reply.
 pub fn search(o: &GrepOpts, scope: &Path) -> Result<Value, String> {
+    search_with(o, scope, false)
+}
+
+/// Searches only hidden dotfiles and dot-directories below `scope` directly.
+pub(crate) fn search_hidden_only(o: &GrepOpts, scope: &Path) -> Result<Value, String> {
+    search_with(o, scope, true)
+}
+
+fn search_with(o: &GrepOpts, scope: &Path, hidden_only: bool) -> Result<Value, String> {
     let started = Instant::now();
     let matcher = Matcher::new(o)?;
     let (before, after) = context_pair(o);
@@ -536,7 +549,8 @@ pub fn search(o: &GrepOpts, scope: &Path) -> Result<Value, String> {
         o,
         matcher,
         scope,
-        show_hidden: o.hidden || crate::path_contains_dot_component(scope),
+        show_hidden: hidden_only || o.hidden || crate::path_contains_dot_component(scope),
+        hidden_only,
         max_size: o
             .size_max
             .unwrap_or(DEFAULT_MAX_FILESIZE)
@@ -566,15 +580,22 @@ pub fn search(o: &GrepOpts, scope: &Path) -> Result<Value, String> {
         names_named: !o.globs.is_empty() || !o.name_is.is_empty(),
         lower_exts: o.exts.iter().map(|e| e.to_ascii_lowercase()).collect(),
     };
-    let deadline = started + TIME_BUDGET;
+    let budget = if hidden_only {
+        Duration::from_millis(500)
+    } else {
+        TIME_BUDGET
+    };
+    let deadline = started + budget;
     let mut c = Counters::default();
     let meta = fs::symlink_metadata(scope)
         .map_err(|e| format!("cannot read '{}': {e}", scope.display()))?;
     if meta.is_file() {
         // A file named on the command line is searched whatever its name.
-        visit_file(&plan, &mut c, scope, &meta, true);
+        if !hidden_only {
+            visit_file(&plan, &mut c, scope, &meta, true);
+        }
     } else if meta.is_dir() {
-        walk(&plan, &mut c, scope, 0, deadline);
+        walk(&plan, &mut c, scope, 0, false, deadline);
     }
     let took_us = started.elapsed().as_micros() as u64;
     Ok(if o.agent {
@@ -584,7 +605,14 @@ pub fn search(o: &GrepOpts, scope: &Path) -> Result<Value, String> {
     })
 }
 
-fn walk(plan: &Plan<'_>, c: &mut Counters, dir: &Path, depth: usize, deadline: Instant) {
+fn walk(
+    plan: &Plan<'_>,
+    c: &mut Counters,
+    dir: &Path,
+    depth: usize,
+    in_hidden_dir: bool,
+    deadline: Instant,
+) {
     if c.stopped || depth > MAX_DEPTH {
         return;
     }
@@ -607,11 +635,17 @@ fn walk(plan: &Plan<'_>, c: &mut Counters, dir: &Path, depth: usize, deadline: I
         let name_str = name.to_string_lossy();
         let path = dir.join(&name);
         if kind.is_dir() {
-            if keep_dir(plan, &name_str, &path) {
-                walk(plan, c, &path, depth + 1, deadline);
+            if keep_dir(plan, c, &name_str, &path) {
+                let child_hidden = in_hidden_dir || name_str.starts_with('.');
+                walk(plan, c, &path, depth + 1, child_hidden, deadline);
             }
         } else if kind.is_file() {
-            if name_str.starts_with('.') && !plan.show_hidden {
+            let is_hidden = in_hidden_dir || name_str.starts_with('.');
+            if is_hidden && !plan.show_hidden {
+                c.skipped_hidden += 1;
+                continue;
+            }
+            if plan.hidden_only && !is_hidden {
                 continue;
             }
             if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -622,11 +656,13 @@ fn walk(plan: &Plan<'_>, c: &mut Counters, dir: &Path, depth: usize, deadline: I
 }
 
 /// Whether to descend into `path` (a folder below the scope).
-fn keep_dir(plan: &Plan<'_>, name: &str, path: &Path) -> bool {
+fn keep_dir(plan: &Plan<'_>, c: &mut Counters, name: &str, path: &Path) -> bool {
     if !plan.o.include_artifacts && ARTIFACT_FOLDERS.contains(&name) {
+        c.skipped_artifact_dirs += 1;
         return false;
     }
     if name.starts_with('.') && !plan.show_hidden {
+        c.skipped_hidden += 1;
         return false;
     }
     if plan.o.exclude.iter().any(|w| name.eq_ignore_ascii_case(w)) {
@@ -679,6 +715,7 @@ fn visit_file(plan: &Plan<'_>, c: &mut Counters, path: &Path, meta: &fs::Metadat
             && (LOCKFILES.iter().any(|l| l.eq_ignore_ascii_case(&name))
                 || MINIFIED_SUFFIXES.iter().any(|s| lower.ends_with(s)))
         {
+            c.skipped_artifact_files += 1;
             return;
         }
         if !o.name_is.is_empty() && !o.name_is.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
@@ -880,6 +917,11 @@ fn scan_text(plan: &Plan<'_>, text: &str, redacted: bool) -> (u64, Vec<Hit>) {
 /// `line` cut to at most `max` characters, keeping the byte offset `focus` in view, with
 /// `...` on each cut side and control characters escaped.
 fn clip(line: &str, focus: usize, max: usize) -> String {
+    if !crate::skeleton_map::windowing_disabled() {
+        return format::agent_clean(&crate::skeleton_map::window_around_match_byte(
+            line, focus, max,
+        ));
+    }
     let total = line.chars().count();
     if total <= max {
         return format::agent_clean(line);
@@ -1188,6 +1230,18 @@ fn agent_reply(plan: &Plan<'_>, c: &Counters, took_us: u64) -> Value {
         out.insert("trunc".into(), true.into());
     }
     out.insert("tier0".into(), true.into());
+    out.insert(
+        crate::epistemic_cert::INTERNAL_ACCT_KEY.into(),
+        json!({
+            "scanned": c.scanned,
+            "candidates": c.candidates as u64,
+            "trigram_pruned": 0u64,
+            "filtered_artifacts": c.skipped_artifact_dirs + c.skipped_artifact_files,
+            "skipped_hidden": c.skipped_hidden,
+            "scan_complete": !c.stopped,
+            "trigram_used": false,
+        }),
+    );
     Value::Object(out)
 }
 

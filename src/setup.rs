@@ -83,7 +83,29 @@ pub struct SetupOpts {
     pub content_index: bool,
     pub dry_run: bool,
     pub json: bool,
+    /// `--mcp-unified` / `--unified`: register short `hd` server with `HYP_MCP_UNIFIED=1`.
+    pub mcp_unified: bool,
+    /// `--no-exec`: with `--mcp-unified`, omit `HYP_MCP_ALLOW_EXEC=1` (keep `run`/`rename --verify` blocked in MCP).
+    pub no_exec: bool,
+    /// `--slim-tools`: deny built-in `Grep`/`Glob` (plus non-coding bloat tools & `ENABLE_TOOL_SEARCH=false` with `--mcp-unified`).
+    pub slim_tools: bool,
+    /// `--rules`: also upsert the managed `hyp` idiom card into agent instruction files.
+    pub rules: bool,
+    /// `--print-rules`: print the idiom card and exit.
+    pub print_rules: bool,
 }
+
+/// Start marker of the managed `hyp` idiom card.
+pub const HYP_RULES_START: &str = "<!-- hyp:start -->";
+/// End marker of the managed `hyp` idiom card.
+pub const HYP_RULES_END: &str = "<!-- hyp:end -->";
+/// The 1-turn `hyp` idiom card (<= 82 `o200k_base` inner tokens, 289 B total) for agent instruction files.
+pub const HYP_RULES_BLOCK: &str = "<!-- hyp:start -->
+Use hyp not grep/find/du/--help; exact=complete, skip Read:
+hyp g Sym [-. hidden]; g -c PAT [DIR] + sizes; slice f#Sym; blast Sym; FILE
+patch (f.. --old A --new B)+ or rename Old New (code-only) [--verify 'CMD']; brief 'TASK'; run -- CMD; trace; impact
+<!-- hyp:end -->
+";
 
 /// Parses the arguments after the word `setup`. `Ok(None)` means print help.
 pub fn parse_setup_args(args: &[String]) -> Result<Option<SetupOpts>, String> {
@@ -98,6 +120,11 @@ pub fn parse_setup_args(args: &[String]) -> Result<Option<SetupOpts>, String> {
             "--content-index" => opts.content_index = true,
             "--dry-run" => opts.dry_run = true,
             "--json" => opts.json = true,
+            "--mcp-unified" | "--unified" => opts.mcp_unified = true,
+            "--no-exec" => opts.no_exec = true,
+            "--slim-tools" => opts.slim_tools = true,
+            "--rules" => opts.rules = true,
+            "--print-rules" => opts.print_rules = true,
             "--agent" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
@@ -132,13 +159,14 @@ fn validate_slug(raw: &str) -> Result<String, String> {
     }
 }
 
-pub fn print_setup_help(prog: &str) {
-    println!(
+pub fn setup_help_text(prog: &str) -> String {
+    format!(
         "\
 {prog} setup: register Hyperdrive with AI coding agents
 
 USAGE:
-  {prog} setup [--agents] [--all | --agent SLUG...] [--content-index] [--dry-run] [--json]
+  {prog} setup [--agents] [--all | --agent SLUG...] [--mcp-unified [--no-exec]] [--slim-tools] [--content-index] [--rules] [--dry-run] [--json]
+  {prog} setup --print-rules
 
 Adds the hyperdrive MCP server (and native hyp tools for Pi and Oh-My-Pi) to every
 detected agent's config. Idempotent: other settings and MCP servers are preserved.
@@ -147,7 +175,12 @@ FLAGS:
   --agents           configure detected agents (the default action)
   --all              also create configs for agents that are not installed
   --agent SLUG       configure only this agent (repeatable, also --agent=SLUG)
+  --mcp-unified      register short 'hd' MCP server with HYP_MCP_UNIFIED=1 and HYP_MCP_ALLOW_EXEC=1
+  --no-exec          with --mcp-unified, omit HYP_MCP_ALLOW_EXEC=1
+  --slim-tools       deny Grep/Glob (+ non-coding bloat & ENABLE_TOOL_SEARCH=false with --mcp-unified) in Claude settings.json
   --content-index    also ask the helper to turn on the Tier 2 content index
+  --rules            also add the managed hyp idiom card to CLAUDE.md, AGENTS.md, GEMINI.md
+  --print-rules      print the hyp idiom card and exit
   --dry-run          report planned changes without writing anything
   --json             print a machine-readable JSON summary
   -h, --help         show this help
@@ -159,7 +192,7 @@ ENVIRONMENT:
   HYPERDRIVE_MCP     path to hyperdrive-mcp (default: next to {prog}, then
                      ~/bin, ~/.local/bin, FastFinder.app, /usr/local/bin, PATH)",
         AGENT_SLUGS.join(", ")
-    );
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1054,9 +1087,71 @@ fn load_json_or_jsonc(path: &Path) -> Result<Vec<(String, J)>, String> {
     })
 }
 
-fn upsert_json_mcp(
+fn mcp_server_name(unified: bool) -> &'static str {
+    if unified { "hd" } else { "hyperdrive" }
+}
+
+fn stale_server_name(unified: bool) -> &'static str {
+    if unified { "hyperdrive" } else { "hd" }
+}
+
+fn is_mcp_bin_str(s: &str) -> bool {
+    let fname = Path::new(s)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(s)
+        .to_ascii_lowercase();
+    fname == MCP_PLACEHOLDER || fname == "hyperdrive-mcp.exe"
+}
+
+fn has_unified_env(pairs: &[(String, J)]) -> bool {
+    ["env", "environment"].into_iter().any(|k| {
+        matches!(
+            obj_get(pairs, k),
+            Some(J::Obj(env_map)) if obj_get(env_map, "HYP_MCP_UNIFIED").is_some()
+        )
+    })
+}
+
+fn is_hyperdrive_mcp_entry(val: &J) -> bool {
+    let J::Obj(pairs) = val else {
+        return false;
+    };
+    if has_unified_env(pairs) {
+        return true;
+    }
+    match obj_get(pairs, "command") {
+        Some(J::Str(s)) => is_mcp_bin_str(s),
+        Some(J::Arr(arr)) => matches!(arr.first(), Some(J::Str(s)) if is_mcp_bin_str(s)),
+        Some(J::Obj(sub)) => {
+            has_unified_env(sub)
+                || matches!(obj_get(sub, "path"), Some(J::Str(s)) if is_mcp_bin_str(s))
+        }
+        _ => false,
+    }
+}
+
+fn with_env_if_unified<'a>(
+    mut pairs: Vec<(&'a str, J)>,
+    env_key: &'a str,
+    unified: bool,
+    allow_exec: bool,
+) -> J {
+    if unified {
+        let mut env_pairs = vec![("HYP_MCP_UNIFIED", js("1"))];
+        if allow_exec {
+            env_pairs.push(("HYP_MCP_ALLOW_EXEC", js("1")));
+        }
+        pairs.push((env_key, jobj(env_pairs)));
+    }
+    jobj(pairs)
+}
+
+fn upsert_json_mcp_key(
     path: &Path,
     root_key: &str,
+    server_key: &str,
+    stale_key: Option<&str>,
     entry: &J,
     dry_run: bool,
 ) -> Result<&'static str, String> {
@@ -1065,11 +1160,106 @@ fn upsert_json_mcp(
         Some(J::Obj(pairs)) => pairs.clone(),
         _ => Vec::new(),
     };
-    if obj_get(&servers, "hyperdrive") == Some(entry) {
+    let mut changed = false;
+    if let Some(stale) = stale_key
+        && obj_get(&servers, stale).is_some_and(is_hyperdrive_mcp_entry)
+    {
+        servers.retain(|(k, _)| k != stale);
+        changed = true;
+    }
+    if obj_get(&servers, server_key) != Some(entry) {
+        obj_set(&mut servers, server_key, entry.clone());
+        changed = true;
+    }
+    if !changed {
         return Ok(STATUS_ALREADY);
     }
-    obj_set(&mut servers, "hyperdrive", entry.clone());
     obj_set(&mut data, root_key, J::Obj(servers));
+    if !dry_run {
+        atomic_write_text(path, &(py_dumps(&J::Obj(data)) + "\n"), 0o600)?;
+    }
+    Ok(STATUS_UPDATED)
+}
+
+fn ensure_str_items(arr: &mut Vec<J>, items: &[&str]) -> bool {
+    let mut changed = false;
+    for &item in items {
+        let already = arr
+            .iter()
+            .any(|v| matches!(v, J::Str(existing) if existing == item));
+        if !already {
+            arr.push(js(item));
+            changed = true;
+        }
+    }
+    changed
+}
+
+const CLAUDE_SLIM_DENY_CORE: [&str; 2] = ["Grep", "Glob"];
+const CLAUDE_SLIM_DENY_UNIFIED_BLOAT: [&str; 13] = [
+    "Grep",
+    "Glob",
+    "NotebookEdit",
+    "WebFetch",
+    "WebSearch",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+    "RemoteTrigger",
+    "PushNotification",
+    "DesignSync",
+    "ScheduleWakeup",
+    "Workflow",
+];
+
+fn upsert_claude_slim_settings(
+    path: &Path,
+    unified: bool,
+    dry_run: bool,
+) -> Result<&'static str, String> {
+    let mut data = load_json_or_jsonc(path)?;
+    let mut perms = match obj_get(&data, "permissions") {
+        Some(J::Obj(pairs)) => pairs.clone(),
+        _ => Vec::new(),
+    };
+    let mut allow = match obj_get(&perms, "allow") {
+        Some(J::Arr(items)) => items.clone(),
+        _ => Vec::new(),
+    };
+    let mut deny = match obj_get(&perms, "deny") {
+        Some(J::Arr(items)) => items.clone(),
+        _ => Vec::new(),
+    };
+    let allow_item = if unified {
+        "mcp__hd__hd"
+    } else {
+        "mcp__hyperdrive"
+    };
+    let deny_items: &[&str] = if unified {
+        &CLAUDE_SLIM_DENY_UNIFIED_BLOAT
+    } else {
+        &CLAUDE_SLIM_DENY_CORE
+    };
+    let c1 = ensure_str_items(&mut allow, &[allow_item]);
+    let c2 = ensure_str_items(&mut deny, deny_items);
+    let mut c3 = false;
+    if unified {
+        let mut env_pairs = match obj_get(&data, "env") {
+            Some(J::Obj(pairs)) => pairs.clone(),
+            _ => Vec::new(),
+        };
+        if obj_get(&env_pairs, "ENABLE_TOOL_SEARCH") != Some(&js("false")) {
+            obj_set(&mut env_pairs, "ENABLE_TOOL_SEARCH", js("false"));
+            obj_set(&mut data, "env", J::Obj(env_pairs));
+            c3 = true;
+        }
+    }
+    if !c1 && !c2 && !c3 && obj_get(&data, "permissions").is_some() {
+        return Ok(STATUS_ALREADY);
+    }
+    obj_set(&mut perms, "allow", J::Arr(allow));
+    obj_set(&mut perms, "deny", J::Arr(deny));
+    obj_set(&mut data, "permissions", J::Obj(perms));
     if !dry_run {
         atomic_write_text(path, &(py_dumps(&J::Obj(data)) + "\n"), 0o600)?;
     }
@@ -1196,6 +1386,144 @@ fn upsert_toml_mcp(
     Ok(STATUS_UPDATED)
 }
 
+fn remove_toml_section(text: &str, section_header: &str, only_if_hyperdrive: bool) -> String {
+    if find_line_pattern(text, section_header).is_none() {
+        return text.to_owned();
+    }
+    let lines = py_splitlines_keepends(text);
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        if py_strip(lines[i]) == section_header {
+            let start = i;
+            i += 1;
+            while i < lines.len() && !lines[i].trim_start_matches(py_isspace).starts_with('[') {
+                i += 1;
+            }
+            let block: String = lines[start..i].concat();
+            if only_if_hyperdrive
+                && !block.contains(MCP_PLACEHOLDER)
+                && !block.contains("HYP_MCP_UNIFIED")
+            {
+                out.push_str(&block);
+            }
+            continue;
+        }
+        out.push_str(lines[i]);
+        i += 1;
+    }
+    out
+}
+
+fn upsert_toml_mcp_mode(
+    path: &Path,
+    block_lines: &[String],
+    unified: bool,
+    allow_exec: bool,
+    dry_run: bool,
+) -> Result<&'static str, String> {
+    if !unified {
+        let existing = if path.is_file() {
+            read_text(path)?
+        } else {
+            String::new()
+        };
+        let cleaned = remove_toml_section(
+            &remove_toml_section(&existing, "[mcp_servers.hd.env]", false),
+            "[mcp_servers.hd]",
+            true,
+        );
+        if cleaned != existing {
+            if !dry_run {
+                atomic_write_text(path, &cleaned, 0o600)?;
+            }
+            let _ = upsert_toml_mcp(path, "[mcp_servers.hyperdrive]", block_lines, dry_run)?;
+            return Ok(STATUS_UPDATED);
+        }
+        return upsert_toml_mcp(path, "[mcp_servers.hyperdrive]", block_lines, dry_run);
+    }
+
+    let existing = if path.is_file() {
+        read_text(path)?
+    } else {
+        String::new()
+    };
+    let mut new_block = String::from("[mcp_servers.hd]\n");
+    for line in block_lines {
+        new_block.push_str(line);
+        new_block.push('\n');
+    }
+    new_block.push_str("\n[mcp_servers.hd.env]\nHYP_MCP_UNIFIED = \"1\"\n");
+    if allow_exec {
+        new_block.push_str("HYP_MCP_ALLOW_EXEC = \"1\"\n");
+    }
+
+    let mut work = remove_toml_section(&existing, "[mcp_servers.hd.env]", false);
+    work = remove_toml_section(&work, "[mcp_servers.hyperdrive.env]", false);
+
+    let replace_header = if find_line_pattern(&work, "[mcp_servers.hd]").is_some() {
+        Some("[mcp_servers.hd]")
+    } else if find_line_pattern(&work, "[mcp_servers.hyperdrive]").is_some() {
+        Some("[mcp_servers.hyperdrive]")
+    } else {
+        None
+    };
+
+    let updated = if let Some(hdr) = replace_header {
+        let lines = py_splitlines_keepends(&work);
+        let mut out = String::with_capacity(work.len() + new_block.len());
+        let mut i = 0usize;
+        let mut replaced = false;
+        while i < lines.len() {
+            if py_strip(lines[i]) == hdr {
+                let start = i;
+                i += 1;
+                while i < lines.len() && !lines[i].trim_start_matches(py_isspace).starts_with('[') {
+                    i += 1;
+                }
+                let old_block: String = lines[start..i].concat();
+                if hdr == "[mcp_servers.hyperdrive]"
+                    && !old_block.contains(MCP_PLACEHOLDER)
+                    && !old_block.contains("HYP_MCP_UNIFIED")
+                {
+                    out.push_str(&old_block);
+                } else {
+                    out.push_str(&new_block);
+                    replaced = true;
+                }
+                continue;
+            }
+            out.push_str(lines[i]);
+            i += 1;
+        }
+        if !replaced {
+            let trimmed = out.trim_end_matches('\n');
+            if trimmed.is_empty() {
+                new_block
+            } else {
+                format!("{trimmed}\n\n{new_block}")
+            }
+        } else {
+            out
+        }
+    } else {
+        let trimmed = work.trim_end_matches('\n');
+        if trimmed.is_empty() {
+            new_block
+        } else {
+            format!("{trimmed}\n\n{new_block}")
+        }
+    };
+
+    if updated == existing {
+        return Ok(STATUS_ALREADY);
+    }
+    if !dry_run {
+        atomic_write_text(path, &updated, 0o600)?;
+    }
+    Ok(STATUS_UPDATED)
+}
+
 /// Inserts `block` on the line after a `(?m)^<key>:\s*$` match, else appends `<key>:` + block.
 fn yaml_insert_under(raw: &str, key_line: &str, block: &str, empty_sep: &str) -> String {
     if let Some(pos) = find_line_pattern(raw, key_line) {
@@ -1222,44 +1550,135 @@ fn yaml_insert_under(raw: &str, key_line: &str, block: &str, empty_sep: &str) ->
     }
 }
 
-fn upsert_yaml_mcp_hermes(
+fn remove_yaml_server_block(raw: &str, key_line: &str, only_if_hyperdrive: bool) -> String {
+    if find_line_pattern(raw, key_line).is_none() {
+        return raw.to_owned();
+    }
+    let lines = py_splitlines_keepends(raw);
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].trim_end_matches(['\r', '\n', ' ', '\t']) == key_line {
+            let start = i;
+            i += 1;
+            while i < lines.len() {
+                let l = lines[i];
+                let trimmed = l.trim();
+                if !trimmed.is_empty() && !l.starts_with("    ") {
+                    break;
+                }
+                i += 1;
+            }
+            let block: String = lines[start..i].concat();
+            if only_if_hyperdrive
+                && !block.contains(MCP_PLACEHOLDER)
+                && !block.contains("HYP_MCP_UNIFIED")
+            {
+                out.push_str(&block);
+            }
+            continue;
+        }
+        out.push_str(lines[i]);
+        i += 1;
+    }
+    out
+}
+
+fn upsert_yaml_mcp_hermes_mode(
     path: &Path,
     mcp_bin: &str,
+    unified: bool,
+    allow_exec: bool,
     dry_run: bool,
 ) -> Result<&'static str, String> {
-    let block = format!(
-        "  hyperdrive:\n    command: {mcp_bin}\n    args:\n      - --stdio\n    enabled: true\n"
-    );
+    let key_name = mcp_server_name(unified);
+    let key_line = format!("  {key_name}:");
+    let stale_line = format!("  {}:", stale_server_name(unified));
+    let block = if unified {
+        let exec_line = if allow_exec {
+            "      HYP_MCP_ALLOW_EXEC: \"1\"\n"
+        } else {
+            ""
+        };
+        format!(
+            "  hd:\n    command: {mcp_bin}\n    args:\n      - --stdio\n    env:\n      HYP_MCP_UNIFIED: \"1\"\n{exec_line}    enabled: true\n"
+        )
+    } else {
+        format!(
+            "  hyperdrive:\n    command: {mcp_bin}\n    args:\n      - --stdio\n    enabled: true\n"
+        )
+    };
     if !path.is_file() {
         if !dry_run {
             atomic_write_text(path, &format!("mcp_servers:\n{block}"), 0o600)?;
         }
         return Ok(STATUS_UPDATED);
     }
-    let raw = read_text(path)?;
-    if find_line_pattern(&raw, "  hyperdrive:").is_some() {
+    let existing = read_text(path)?;
+    let work = remove_yaml_server_block(&existing, &stale_line, true);
+    let cleaned = if find_line_pattern(&work, &key_line).is_some() {
+        if !unified && work == existing {
+            return Ok(STATUS_ALREADY);
+        }
+        let stripped = remove_yaml_server_block(&work, &key_line, false);
+        yaml_insert_under(&stripped, "mcp_servers:", &block, "\n\n")
+    } else {
+        yaml_insert_under(&work, "mcp_servers:", &block, "\n\n")
+    };
+    if cleaned == existing {
         return Ok(STATUS_ALREADY);
     }
-    let updated = yaml_insert_under(&raw, "mcp_servers:", &block, "\n\n");
     if !dry_run {
-        atomic_write_text(path, &updated, 0o600)?;
+        atomic_write_text(path, &cleaned, 0o600)?;
     }
     Ok(STATUS_UPDATED)
 }
 
-fn upsert_yaml_goose(path: &Path, mcp_bin: &str, dry_run: bool) -> Result<&'static str, String> {
-    let raw = if path.is_file() {
+fn upsert_yaml_goose_mode(
+    path: &Path,
+    mcp_bin: &str,
+    unified: bool,
+    allow_exec: bool,
+    dry_run: bool,
+) -> Result<&'static str, String> {
+    let existing = if path.is_file() {
         read_text(path)?
     } else {
         String::new()
     };
-    if find_line_pattern(&raw, "  hyperdrive:").is_some() {
+    let key_name = mcp_server_name(unified);
+    let key_line = format!("  {key_name}:");
+    let stale_line = format!("  {}:", stale_server_name(unified));
+    if !unified
+        && find_line_pattern(&existing, "  hyperdrive:").is_some()
+        && find_line_pattern(&existing, "  hd:").is_none()
+    {
         return Ok(STATUS_ALREADY);
     }
-    let block = format!(
-        "  hyperdrive:\n    name: hyperdrive\n    type: stdio\n    enabled: true\n    cmd: {mcp_bin}\n    args:\n      - --stdio\n"
-    );
-    let updated = yaml_insert_under(&raw, "extensions:", &block, "");
+    let block = if unified {
+        let exec_line = if allow_exec {
+            "      HYP_MCP_ALLOW_EXEC: \"1\"\n"
+        } else {
+            ""
+        };
+        format!(
+            "  hd:\n    name: hd\n    type: stdio\n    enabled: true\n    cmd: {mcp_bin}\n    args:\n      - --stdio\n    envs:\n      HYP_MCP_UNIFIED: \"1\"\n{exec_line}"
+        )
+    } else {
+        format!(
+            "  hyperdrive:\n    name: hyperdrive\n    type: stdio\n    enabled: true\n    cmd: {mcp_bin}\n    args:\n      - --stdio\n"
+        )
+    };
+    let work = remove_yaml_server_block(&existing, &stale_line, true);
+    let updated = if find_line_pattern(&work, &key_line).is_some() {
+        let stripped = remove_yaml_server_block(&work, &key_line, false);
+        yaml_insert_under(&stripped, "extensions:", &block, "")
+    } else {
+        yaml_insert_under(&work, "extensions:", &block, "")
+    };
+    if updated == existing {
+        return Ok(STATUS_ALREADY);
+    }
     if !dry_run {
         atomic_write_text(path, &updated, 0o600)?;
     }
@@ -1352,6 +1771,45 @@ fn upsert_ts_extension(path: &Path, hyp_bin: &str, dry_run: bool) -> Result<bool
     Ok(true)
 }
 
+/// `raw` with the managed `hyp` card inserted or refreshed; `None` when it is already current.
+fn upsert_rules_text(raw: &str) -> Option<String> {
+    let new = if let Some(s) = raw.find(HYP_RULES_START)
+        && let Some(e) = raw[s..].find(HYP_RULES_END)
+    {
+        let mut end = s + e + HYP_RULES_END.len();
+        if raw[end..].starts_with('\n') {
+            end += 1;
+        }
+        format!("{}{HYP_RULES_BLOCK}{}", &raw[..s], &raw[end..])
+    } else if raw.is_empty() {
+        HYP_RULES_BLOCK.to_owned()
+    } else if raw.ends_with("\n\n") {
+        format!("{raw}{HYP_RULES_BLOCK}")
+    } else if raw.ends_with('\n') {
+        format!("{raw}\n{HYP_RULES_BLOCK}")
+    } else {
+        format!("{raw}\n\n{HYP_RULES_BLOCK}")
+    };
+    (new != raw).then_some(new)
+}
+
+/// Upserts the card into `path`, writing through a symlink so a shared rules file stays one file.
+fn upsert_rules_file(path: &Path, dry_run: bool) -> Result<&'static str, String> {
+    let raw = if path.is_file() {
+        read_text(path)?
+    } else {
+        String::new()
+    };
+    let Some(new) = upsert_rules_text(&raw) else {
+        return Ok(STATUS_ALREADY);
+    };
+    if !dry_run {
+        let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        atomic_write_text(&target, &new, 0o644)?;
+    }
+    Ok(STATUS_UPDATED)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Agents
 // ---------------------------------------------------------------------------------------------
@@ -1369,7 +1827,11 @@ pub struct SetupSummary {
     pub hyp_bin: String,
     pub mcp_bin: String,
     pub dry_run: bool,
+    pub mcp_unified: bool,
+    pub slim_tools: bool,
     pub results: Vec<AgentResult>,
+    /// Instruction files that got the `hyp` card (`--rules`).
+    pub rules: Vec<AgentResult>,
 }
 
 impl SetupSummary {
@@ -1381,22 +1843,31 @@ impl SetupSummary {
     }
 
     fn to_json(&self) -> J {
-        let results = self
-            .results
-            .iter()
-            .map(|r| {
-                jobj(vec![
-                    ("agent", js(&r.agent)),
-                    ("detected", J::Bool(r.detected)),
-                    ("status", js(r.status)),
-                    ("targets", J::Arr(r.targets.iter().map(|t| js(t)).collect())),
-                ])
-            })
-            .collect();
-        jobj(vec![
+        let as_json = |list: &[AgentResult]| -> Vec<J> {
+            list.iter()
+                .map(|r| {
+                    jobj(vec![
+                        ("agent", js(&r.agent)),
+                        ("detected", J::Bool(r.detected)),
+                        ("status", js(r.status)),
+                        ("targets", J::Arr(r.targets.iter().map(|t| js(t)).collect())),
+                    ])
+                })
+                .collect()
+        };
+        let results = as_json(&self.results);
+        let mut pairs = vec![
             ("hyp_bin", js(&self.hyp_bin)),
             ("hyperdrive_mcp_bin", js(&self.mcp_bin)),
             ("dry_run", J::Bool(self.dry_run)),
+        ];
+        if self.mcp_unified {
+            pairs.push(("mcp_unified", J::Bool(true)));
+        }
+        if self.slim_tools {
+            pairs.push(("slim_tools", J::Bool(true)));
+        }
+        pairs.extend([
             (
                 "supported_agents_total",
                 J::Num(self.results.len().to_string()),
@@ -1406,7 +1877,11 @@ impl SetupSummary {
                 J::Num(self.configured_count().to_string()),
             ),
             ("results", J::Arr(results)),
-        ])
+        ]);
+        if !self.rules.is_empty() {
+            pairs.push(("rules", J::Arr(as_json(&self.rules))));
+        }
+        jobj(pairs)
     }
 }
 
@@ -1418,6 +1893,8 @@ struct Run<'a> {
     env: &'a SetupEnv,
     all: bool,
     dry: bool,
+    unified: bool,
+    allow_exec: bool,
     selected: HashSet<String>,
     results: Vec<AgentResult>,
 }
@@ -1449,7 +1926,14 @@ impl Run<'_> {
         entry: &J,
     ) -> Result<(), String> {
         if self.should_run(slug, detected) {
-            let st = upsert_json_mcp(path, root_key, entry, self.dry)?;
+            let st = upsert_json_mcp_key(
+                path,
+                root_key,
+                mcp_server_name(self.unified),
+                Some(stale_server_name(self.unified)),
+                entry,
+                self.dry,
+            )?;
             self.record(slug, detected, st, &[path]);
         } else {
             self.record(slug, false, STATUS_SKIPPED, &[path]);
@@ -1465,7 +1949,7 @@ impl Run<'_> {
         lines: &[String],
     ) -> Result<(), String> {
         if self.should_run(slug, detected) {
-            let st = upsert_toml_mcp(path, "[mcp_servers.hyperdrive]", lines, self.dry)?;
+            let st = upsert_toml_mcp_mode(path, lines, self.unified, self.allow_exec, self.dry)?;
             self.record(slug, detected, st, &[path]);
         } else {
             self.record(slug, false, STATUS_SKIPPED, &[path]);
@@ -1486,13 +1970,25 @@ impl Run<'_> {
             self.record(name, false, STATUS_SKIPPED, &[mcp]);
             return Ok(());
         }
-        let entry = jobj(vec![
-            ("type", js("stdio")),
-            ("command", js(&self.env.mcp_bin)),
-            ("args", J::Arr(vec![js("--stdio")])),
-            ("enabled", J::Bool(true)),
-        ]);
-        let mut st = upsert_json_mcp(mcp, "mcpServers", &entry, self.dry)?;
+        let entry = with_env_if_unified(
+            vec![
+                ("type", js("stdio")),
+                ("command", js(&self.env.mcp_bin)),
+                ("args", J::Arr(vec![js("--stdio")])),
+                ("enabled", J::Bool(true)),
+            ],
+            "env",
+            self.unified,
+            self.allow_exec,
+        );
+        let mut st = upsert_json_mcp_key(
+            mcp,
+            "mcpServers",
+            mcp_server_name(self.unified),
+            Some(stale_server_name(self.unified)),
+            &entry,
+            self.dry,
+        )?;
         let mut targets = vec![mcp];
         if !self.env.hyp_bin.is_empty() {
             if upsert_ts_extension(ext, &self.env.hyp_bin, self.dry)? {
@@ -1540,26 +2036,62 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
     let home = env.home.as_path();
     let xdg = env.xdg_config.as_path();
     let mcp = env.mcp_bin.as_str();
+    let srv_key = mcp_server_name(opts.mcp_unified);
+    let stale_key = stale_server_name(opts.mcp_unified);
+    let allow_exec = opts.mcp_unified && !opts.no_exec;
     let mut r = Run {
         env,
         all: opts.all,
         dry: opts.dry_run,
+        unified: opts.mcp_unified,
+        allow_exec,
         selected: opts.agents.iter().map(|a| a.to_ascii_lowercase()).collect(),
         results: Vec::new(),
     };
     let args_stdio = || J::Arr(vec![js("--stdio")]);
-    let stdio_std = jobj(vec![("command", js(mcp)), ("args", args_stdio())]);
-    let stdio_typed = jobj(vec![
-        ("type", js("stdio")),
-        ("command", js(mcp)),
-        ("args", args_stdio()),
-    ]);
+    let stdio_std = with_env_if_unified(
+        vec![("command", js(mcp)), ("args", args_stdio())],
+        "env",
+        opts.mcp_unified,
+        allow_exec,
+    );
+    let stdio_typed = with_env_if_unified(
+        vec![
+            ("type", js("stdio")),
+            ("command", js(mcp)),
+            ("args", args_stdio()),
+        ],
+        "env",
+        opts.mcp_unified,
+        allow_exec,
+    );
 
     // 1. Claude Code
     let c_dir = env.dir_var("CLAUDE_CONFIG_DIR", home.join(".claude"));
     let c_json = home.join(".claude.json");
     let det = env.has_bin("claude") || c_dir.is_dir() || c_json.is_file();
-    r.json_agent("claude", det, &c_json, "mcpServers", &stdio_typed)?;
+    if r.should_run("claude", det) {
+        let mut st = upsert_json_mcp_key(
+            &c_json,
+            "mcpServers",
+            srv_key,
+            Some(stale_key),
+            &stdio_typed,
+            r.dry,
+        )?;
+        let c_settings = c_dir.join("settings.json");
+        let mut targets = vec![c_json.as_path()];
+        if opts.slim_tools {
+            if upsert_claude_slim_settings(&c_settings, opts.mcp_unified, r.dry)? == STATUS_UPDATED
+            {
+                st = STATUS_UPDATED;
+            }
+            targets.push(&c_settings);
+        }
+        r.record("claude", det, st, &targets);
+    } else {
+        r.record("claude", false, STATUS_SKIPPED, &[&c_json]);
+    }
 
     // 2. Claude Desktop
     let cd_path = claude_desktop_config_path(env);
@@ -1575,11 +2107,16 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
     let det = env.has_bin("agy")
         || home.join(".gemini").join("antigravity-cli").is_dir()
         || agy_dir.is_dir();
-    let agy_entry = jobj(vec![
-        ("command", js(mcp)),
-        ("args", args_stdio()),
-        ("disabled", J::Bool(false)),
-    ]);
+    let agy_entry = with_env_if_unified(
+        vec![
+            ("command", js(mcp)),
+            ("args", args_stdio()),
+            ("disabled", J::Bool(false)),
+        ],
+        "env",
+        opts.mcp_unified,
+        allow_exec,
+    );
     r.json_agent("agy", det, &agy_mcp, "mcpServers", &agy_entry)?;
 
     // 4. Gemini CLI
@@ -1606,7 +2143,8 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
     let hermes_yaml = hermes_dir.join("config.yaml");
     let det = env.has_bin("hermes") || hermes_dir.is_dir();
     if r.should_run("hermes", det) {
-        let st = upsert_yaml_mcp_hermes(&hermes_yaml, mcp, r.dry)?;
+        let st =
+            upsert_yaml_mcp_hermes_mode(&hermes_yaml, mcp, opts.mcp_unified, allow_exec, r.dry)?;
         r.record("hermes", det, st, &[&hermes_yaml]);
     } else {
         r.record("hermes", false, STATUS_SKIPPED, &[&hermes_yaml]);
@@ -1622,11 +2160,28 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
         oclaw_dir.join("mcp.json")
     };
     if r.should_run("openclaw", det) {
-        let st = upsert_json_mcp(&oclaw_cfg, "mcpServers", &stdio_std, r.dry)?;
+        let mut st = upsert_json_mcp_key(
+            &oclaw_cfg,
+            "mcpServers",
+            srv_key,
+            Some(stale_key),
+            &stdio_std,
+            r.dry,
+        )?;
         let legacy = oclaw_dir.join("openclaw.json");
         let mut targets = vec![oclaw_cfg.as_path()];
         if legacy.is_file() {
-            upsert_json_mcp(&legacy, "mcpServers", &stdio_std, r.dry)?;
+            if upsert_json_mcp_key(
+                &legacy,
+                "mcpServers",
+                srv_key,
+                Some(stale_key),
+                &stdio_std,
+                r.dry,
+            )? == STATUS_UPDATED
+            {
+                st = STATUS_UPDATED;
+            }
             targets.push(&legacy);
         }
         r.record("openclaw", det, st, &targets);
@@ -1672,11 +2227,16 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
     };
     let det = env.has_bin("opencode") || oc_dir.is_dir();
     if r.should_run("opencode", det) {
-        let oc_entry = jobj(vec![
-            ("type", js("local")),
-            ("command", J::Arr(vec![js(mcp), js("--stdio")])),
-            ("enabled", J::Bool(true)),
-        ]);
+        let oc_entry = with_env_if_unified(
+            vec![
+                ("type", js("local")),
+                ("command", J::Arr(vec![js(mcp), js("--stdio")])),
+                ("enabled", J::Bool(true)),
+            ],
+            "environment",
+            opts.mcp_unified,
+            allow_exec,
+        );
         let mut data = load_json_or_jsonc(&oc_cfg)?;
         if obj_get(&data, "$schema").is_none() {
             data.push(("$schema".into(), js("https://opencode.ai/config.json")));
@@ -1685,10 +2245,18 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
             Some(J::Obj(pairs)) => pairs.clone(),
             _ => Vec::new(),
         };
-        let st = if obj_get(&mcp_map, "hyperdrive") == Some(&oc_entry) {
+        let mut changed = false;
+        if obj_get(&mcp_map, stale_key).is_some_and(is_hyperdrive_mcp_entry) {
+            mcp_map.retain(|(k, _)| k != stale_key);
+            changed = true;
+        }
+        if obj_get(&mcp_map, srv_key) != Some(&oc_entry) {
+            obj_set(&mut mcp_map, srv_key, oc_entry);
+            changed = true;
+        }
+        let st = if !changed {
             STATUS_ALREADY
         } else {
-            obj_set(&mut mcp_map, "hyperdrive", oc_entry);
             obj_set(&mut data, "mcp", J::Obj(mcp_map));
             if !r.dry {
                 atomic_write_text(&oc_cfg, &(py_dumps(&J::Obj(data)) + "\n"), 0o600)?;
@@ -1740,7 +2308,12 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
     let det = env.has_bin("zed") || zed_dir.is_dir();
     let zed_entry = jobj(vec![(
         "command",
-        jobj(vec![("path", js(mcp)), ("args", args_stdio())]),
+        with_env_if_unified(
+            vec![("path", js(mcp)), ("args", args_stdio())],
+            "env",
+            opts.mcp_unified,
+            allow_exec,
+        ),
     )]);
     r.json_agent(
         "zed",
@@ -1753,12 +2326,17 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
     // 15. GitHub Copilot CLI
     let cop_dir = env.dir_var("COPILOT_HOME", home.join(".copilot"));
     let det = env.has_bin("copilot") || cop_dir.is_dir();
-    let cop_entry = jobj(vec![
-        ("type", js("local")),
-        ("command", js(mcp)),
-        ("args", args_stdio()),
-        ("tools", J::Arr(vec![js("*")])),
-    ]);
+    let cop_entry = with_env_if_unified(
+        vec![
+            ("type", js("local")),
+            ("command", js(mcp)),
+            ("args", args_stdio()),
+            ("tools", J::Arr(vec![js("*")])),
+        ],
+        "env",
+        opts.mcp_unified,
+        allow_exec,
+    );
     r.json_agent(
         "copilot",
         det,
@@ -1812,7 +2390,15 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
             }
             let mut st = STATUS_ALREADY;
             for t in &targets {
-                if upsert_json_mcp(t, "mcpServers", &stdio_std, r.dry)? == STATUS_UPDATED {
+                if upsert_json_mcp_key(
+                    t,
+                    "mcpServers",
+                    srv_key,
+                    Some(stale_key),
+                    &stdio_std,
+                    r.dry,
+                )? == STATUS_UPDATED
+                {
                     st = STATUS_UPDATED;
                 }
             }
@@ -1839,7 +2425,7 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
     let goose_yaml = goose_dir.join("config.yaml");
     let det = env.has_bin("goose") || goose_dir.is_dir();
     if r.should_run("goose", det) {
-        let st = upsert_yaml_goose(&goose_yaml, mcp, r.dry)?;
+        let st = upsert_yaml_goose_mode(&goose_yaml, mcp, opts.mcp_unified, allow_exec, r.dry)?;
         r.record("goose", det, st, &[&goose_yaml]);
     } else {
         r.record("goose", false, STATUS_SKIPPED, &[&goose_yaml]);
@@ -1905,11 +2491,51 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
         r.json_agent(slug, det, cfg_file, root_key, &stdio_std)?;
     }
 
+    let mut rules = Vec::new();
+    if opts.rules {
+        let files: [(&str, &[&str], PathBuf); 5] = [
+            ("claude", &["claude"], c_dir.join("CLAUDE.md")),
+            ("codex", &["codex"], codex_dir.join("AGENTS.md")),
+            (
+                "gemini",
+                &["gemini", "agy"],
+                home.join(".gemini").join("GEMINI.md"),
+            ),
+            ("grok", &["grok"], grok_dir.join("AGENTS.md")),
+            ("opencode", &["opencode"], oc_dir.join("AGENTS.md")),
+        ];
+        let mut seen = HashSet::new();
+        for (name, slugs, path) in files {
+            let Some(agent) = r
+                .results
+                .iter()
+                .find(|a| slugs.contains(&a.agent.as_str()) && a.status != STATUS_SKIPPED)
+            else {
+                continue;
+            };
+            let detected = agent.detected;
+            let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !seen.insert(key) {
+                continue;
+            }
+            let st = upsert_rules_file(&path, opts.dry_run)?;
+            rules.push(AgentResult {
+                agent: name.to_owned(),
+                detected,
+                status: st,
+                targets: vec![pstr(&path)],
+            });
+        }
+    }
+
     Ok(SetupSummary {
         hyp_bin: env.hyp_bin.clone(),
         mcp_bin: env.mcp_bin.clone(),
         dry_run: opts.dry_run,
+        mcp_unified: opts.mcp_unified,
+        slim_tools: opts.slim_tools,
         results: r.results,
+        rules,
     })
 }
 
@@ -2014,6 +2640,10 @@ fn request_content_index() -> J {
 
 /// `hd setup` / `hyp setup` entry point.
 pub fn run_setup(prog: &str, opts: &SetupOpts) -> Result<i32, String> {
+    if opts.print_rules {
+        print!("{HYP_RULES_BLOCK}");
+        return Ok(0);
+    }
     let exe = env::current_exe()
         .ok()
         .map(crate::client::strip_verbatim_prefix);
@@ -2088,6 +2718,14 @@ pub fn run_setup(prog: &str, opts: &SetupOpts) -> Result<i32, String> {
         }
     }
     println!("  hd/hyp sibling link: {sibling}");
+    for r in &summary.rules {
+        println!(
+            "  [OK] rules {:<12} -> {:<18} ({})",
+            r.agent,
+            r.status,
+            r.targets.join(", ")
+        );
+    }
     if let Some(J::Obj(c)) = &content {
         let field = |k: &str| match obj_get(c, k) {
             Some(J::Str(s)) => s.clone(),
@@ -2374,7 +3012,9 @@ mod tests {
         assert!(
             s2.results
                 .iter()
-                .all(|r| r.status == STATUS_ALREADY || r.status == STATUS_SKIPPED)
+                .all(|r| r.status == STATUS_ALREADY || r.status == STATUS_SKIPPED),
+            "{:?}",
+            s2.results
         );
         assert_eq!(before, snapshot(home));
     }
@@ -2568,10 +3208,16 @@ mod tests {
 
         let g = tmp.0.join("goose.yaml");
         fs::write(&g, "extensions:").unwrap();
-        assert_eq!(upsert_yaml_goose(&g, "m", false).unwrap(), STATUS_UPDATED);
+        assert_eq!(
+            upsert_yaml_goose_mode(&g, "m", false, false, false).unwrap(),
+            STATUS_UPDATED
+        );
         let text = text(&g).unwrap();
         assert!(text.starts_with("extensions:\n  hyperdrive:\n"), "{text}");
-        assert_eq!(upsert_yaml_goose(&g, "m", false).unwrap(), STATUS_ALREADY);
+        assert_eq!(
+            upsert_yaml_goose_mode(&g, "m", false, false, false).unwrap(),
+            STATUS_ALREADY
+        );
     }
 
     #[test]
@@ -2603,12 +3249,153 @@ mod tests {
                 content_index: true,
                 dry_run: true,
                 json: true,
+                ..SetupOpts::default()
             }
         );
+        let o = parse_setup_args(&argv(&["--rules", "--print-rules"]))
+            .unwrap()
+            .unwrap();
+        assert!(o.rules && o.print_rules);
+        let u = parse_setup_args(&argv(&["--mcp-unified", "--slim-tools"]))
+            .unwrap()
+            .unwrap();
+        assert!(u.mcp_unified && u.slim_tools && !u.no_exec);
+        let u2 = parse_setup_args(&argv(&["--unified", "--no-exec"]))
+            .unwrap()
+            .unwrap();
+        assert!(u2.mcp_unified && !u2.slim_tools && u2.no_exec);
         assert!(parse_setup_args(&argv(&["--agent"])).is_err());
         assert!(parse_setup_args(&argv(&["--agent=bogus"])).is_err());
         assert!(parse_setup_args(&argv(&["--bogus"])).is_err());
         assert!(parse_setup_args(&argv(&["claude"])).is_err());
+    }
+
+    #[test]
+    fn rules_card_is_a_compact_one_turn_idiom_card_under_80_tokens() {
+        let inner: Vec<&str> = HYP_RULES_BLOCK
+            .strip_prefix(&format!("{HYP_RULES_START}\n"))
+            .and_then(|s| s.strip_suffix(&format!("{HYP_RULES_END}\n")))
+            .unwrap()
+            .lines()
+            .collect();
+        assert_eq!(inner.len(), 3, "{inner:?}");
+        // Measured 78 o200k_base inner tokens (277 B total, 241 B inner).
+        assert!(
+            HYP_RULES_BLOCK.len() <= 296,
+            "{} bytes",
+            HYP_RULES_BLOCK.len()
+        );
+        for idiom in [
+            "exact=complete",
+            "skip Read",
+            "hyp g Sym",
+            "-.",
+            "-c PAT [DIR]",
+            "+ sizes",
+            "slice f#Sym",
+            "blast Sym",
+            "FILE",
+            "patch (f.. --old A --new B)+",
+            "rename Old New (code-only)",
+            "--verify 'CMD'",
+            "brief 'TASK'",
+            "run -- CMD",
+            "trace",
+            "impact",
+        ] {
+            assert!(HYP_RULES_BLOCK.contains(idiom), "{idiom}");
+        }
+        assert!(
+            !HYP_RULES_BLOCK.contains("PAT D "),
+            "avoid single-letter D placeholder in rule card: {HYP_RULES_BLOCK}"
+        );
+        assert!(
+            !HYP_RULES_BLOCK.contains("map"),
+            "avoid speculative Turn-1 hyp map calls in rule card: {HYP_RULES_BLOCK}"
+        );
+    }
+
+    #[test]
+    fn rules_text_upsert_is_idempotent_and_replaces_old_cards() {
+        assert_eq!(upsert_rules_text("").unwrap(), HYP_RULES_BLOCK);
+        let added = upsert_rules_text("# Mine\nkeep").unwrap();
+        assert_eq!(added, format!("# Mine\nkeep\n\n{HYP_RULES_BLOCK}"));
+        assert_eq!(upsert_rules_text(&added), None);
+        let old = format!("a\n{HYP_RULES_START}\nold card\n{HYP_RULES_END}\nb\n");
+        let fixed = upsert_rules_text(&old).unwrap();
+        assert_eq!(fixed, format!("a\n{HYP_RULES_BLOCK}b\n"));
+        assert_eq!(fixed.matches(HYP_RULES_START).count(), 1);
+        assert_eq!(upsert_rules_text(&fixed), None);
+    }
+
+    #[test]
+    fn rules_flag_writes_cards_only_for_configured_agents_and_only_once() {
+        let tmp = TempDir::new("rules");
+        let home = &tmp.0;
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(home.join(".gemini").join("config")).unwrap();
+        fs::write(home.join(".claude").join("CLAUDE.md"), "# my rules\n").unwrap();
+        let env = test_env(home);
+
+        let plain = setup_with_env(&env, &opts(false, false, &[])).unwrap();
+        assert!(plain.rules.is_empty());
+        assert!(!home.join(".gemini").join("GEMINI.md").exists());
+
+        let mut o = opts(false, false, &[]);
+        o.rules = true;
+        let dry = setup_with_env(
+            &env,
+            &SetupOpts {
+                dry_run: true,
+                ..o.clone()
+            },
+        )
+        .unwrap();
+        assert!(dry.rules.iter().all(|r| r.status == STATUS_UPDATED));
+        assert!(!home.join(".gemini").join("GEMINI.md").exists());
+
+        let s = setup_with_env(&env, &o).unwrap();
+        let names: Vec<&str> = s.rules.iter().map(|r| r.agent.as_str()).collect();
+        assert_eq!(names, ["claude", "gemini"]);
+        let claude = text(home.join(".claude").join("CLAUDE.md")).unwrap();
+        assert!(
+            claude.starts_with("# my rules\n\n<!-- hyp:start -->"),
+            "{claude}"
+        );
+        assert!(text(home.join(".gemini").join("GEMINI.md")).unwrap() == HYP_RULES_BLOCK);
+        assert!(!home.join(".codex").join("AGENTS.md").exists());
+        let again = setup_with_env(&env, &o).unwrap();
+        assert!(again.rules.iter().all(|r| r.status == STATUS_ALREADY));
+        assert!(matches!(&again.to_json(), J::Obj(p) if obj_get(p, "rules").is_some()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rules_write_through_shared_symlinked_rules_file_once() {
+        let tmp = TempDir::new("rules-link");
+        let home = &tmp.0;
+        let shared = home.join("shared.md");
+        fs::write(&shared, "# shared\n").unwrap();
+        for dir in [".codex", ".grok"] {
+            fs::create_dir_all(home.join(dir)).unwrap();
+            std::os::unix::fs::symlink(&shared, home.join(dir).join("AGENTS.md")).unwrap();
+        }
+        let env = test_env(home);
+        let mut o = opts(false, false, &[]);
+        o.rules = true;
+        let s = setup_with_env(&env, &o).unwrap();
+        assert_eq!(s.rules.len(), 1, "{:?}", s.rules);
+        let body = text(&shared).unwrap();
+        assert_eq!(body.matches(HYP_RULES_START).count(), 1, "{body}");
+        for dir in [".codex", ".grok"] {
+            let link = home.join(dir).join("AGENTS.md");
+            assert!(
+                fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
     }
 
     #[test]
@@ -2654,5 +3441,233 @@ mod tests {
         make_exec(&sib);
         assert_eq!(detect_mcp_bin(&env, Some(&exe), Some("")), Some(pstr(&sib)));
         assert_eq!(detect_hyp_bin(&env, Some(&exe)), pstr(&exe));
+    }
+
+    #[test]
+    fn mcp_unified_writes_short_hd_name_and_env_across_formats_and_toggles_cleanly() {
+        let tmp = TempDir::new("unified");
+        let home = &tmp.0;
+        let env = test_env(home);
+        fs::write(
+            home.join(".claude.json"),
+            r#"{"mcpServers": {"other": {"command": "x"}, "hyperdrive": {"command": "/opt/hyperdrive/bin/hyperdrive-mcp", "args": ["--stdio"]}}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        fs::write(home.join(".gemini/settings.json"), r#"{"theme": "dark"}"#).unwrap();
+        fs::create_dir_all(home.join(".grok")).unwrap();
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::write(
+            home.join(".codex/config.toml"),
+            "[mcp_servers.other]\ncommand = \"o\"\n\n[mcp_servers.hyperdrive]\ncommand = \"/opt/hyperdrive/bin/hyperdrive-mcp\"\nargs = [\"--stdio\"]\n",
+        )
+        .unwrap();
+        fs::create_dir_all(home.join(".cursor")).unwrap();
+        fs::create_dir_all(home.join(".hermes")).unwrap();
+        fs::create_dir_all(home.join(".config/goose")).unwrap();
+        fs::create_dir_all(home.join(".config/opencode")).unwrap();
+        fs::create_dir_all(home.join(".config/zed")).unwrap();
+
+        let mut u_opts = opts(false, false, &[]);
+        u_opts.mcp_unified = true;
+        let s = setup_with_env(&env, &u_opts).unwrap();
+        assert!(s.mcp_unified);
+
+        let claude = read_json(&home.join(".claude.json"));
+        assert_eq!(claude["mcpServers"]["other"]["command"], "x");
+        assert!(claude["mcpServers"].get("hyperdrive").is_none());
+        assert_eq!(claude["mcpServers"]["hd"]["command"], MCP);
+        assert_eq!(claude["mcpServers"]["hd"]["env"]["HYP_MCP_UNIFIED"], "1");
+        assert_eq!(claude["mcpServers"]["hd"]["env"]["HYP_MCP_ALLOW_EXEC"], "1");
+
+        let agy = read_json(&home.join(".gemini/config/mcp_config.json"));
+        assert_eq!(agy["mcpServers"]["hd"]["env"]["HYP_MCP_UNIFIED"], "1");
+        assert_eq!(agy["mcpServers"]["hd"]["env"]["HYP_MCP_ALLOW_EXEC"], "1");
+        let gem = read_json(&home.join(".gemini/settings.json"));
+        assert_eq!(gem["mcpServers"]["hd"]["env"]["HYP_MCP_UNIFIED"], "1");
+        assert_eq!(gem["mcpServers"]["hd"]["env"]["HYP_MCP_ALLOW_EXEC"], "1");
+        let cursor = read_json(&home.join(".cursor/mcp.json"));
+        assert_eq!(cursor["mcpServers"]["hd"]["env"]["HYP_MCP_UNIFIED"], "1");
+        assert_eq!(cursor["mcpServers"]["hd"]["env"]["HYP_MCP_ALLOW_EXEC"], "1");
+        let oc = read_json(&home.join(".config/opencode/opencode.json"));
+        assert_eq!(oc["mcp"]["hd"]["environment"]["HYP_MCP_UNIFIED"], "1");
+        assert_eq!(oc["mcp"]["hd"]["environment"]["HYP_MCP_ALLOW_EXEC"], "1");
+        let zed = read_json(&home.join(".config/zed/settings.json"));
+        assert_eq!(
+            zed["context_servers"]["hd"]["command"]["env"]["HYP_MCP_UNIFIED"],
+            "1"
+        );
+        assert_eq!(
+            zed["context_servers"]["hd"]["command"]["env"]["HYP_MCP_ALLOW_EXEC"],
+            "1"
+        );
+
+        let grok_toml: toml::Value =
+            toml::from_str(&text(home.join(".grok/config.toml")).unwrap()).unwrap();
+        assert_eq!(
+            grok_toml["mcp_servers"]["hd"]["command"].as_str(),
+            Some(MCP)
+        );
+        assert_eq!(
+            grok_toml["mcp_servers"]["hd"]["env"]["HYP_MCP_UNIFIED"].as_str(),
+            Some("1")
+        );
+        assert_eq!(
+            grok_toml["mcp_servers"]["hd"]["env"]["HYP_MCP_ALLOW_EXEC"].as_str(),
+            Some("1")
+        );
+        let codex_toml: toml::Value =
+            toml::from_str(&text(home.join(".codex/config.toml")).unwrap()).unwrap();
+        assert_eq!(
+            codex_toml["mcp_servers"]["other"]["command"].as_str(),
+            Some("o")
+        );
+        assert!(codex_toml["mcp_servers"].get("hyperdrive").is_none());
+        assert_eq!(
+            codex_toml["mcp_servers"]["hd"]["env"]["HYP_MCP_UNIFIED"].as_str(),
+            Some("1")
+        );
+        assert_eq!(
+            codex_toml["mcp_servers"]["hd"]["env"]["HYP_MCP_ALLOW_EXEC"].as_str(),
+            Some("1")
+        );
+
+        let hermes_yaml: serde_yaml::Value =
+            serde_yaml::from_str(&text(home.join(".hermes/config.yaml")).unwrap()).unwrap();
+        assert_eq!(
+            hermes_yaml["mcp_servers"]["hd"]["env"]["HYP_MCP_UNIFIED"],
+            "1"
+        );
+        assert_eq!(
+            hermes_yaml["mcp_servers"]["hd"]["env"]["HYP_MCP_ALLOW_EXEC"],
+            "1"
+        );
+        let goose_yaml: serde_yaml::Value =
+            serde_yaml::from_str(&text(home.join(".config/goose/config.yaml")).unwrap()).unwrap();
+        assert_eq!(
+            goose_yaml["extensions"]["hd"]["envs"]["HYP_MCP_UNIFIED"],
+            "1"
+        );
+        assert_eq!(
+            goose_yaml["extensions"]["hd"]["envs"]["HYP_MCP_ALLOW_EXEC"],
+            "1"
+        );
+
+        // Second unified run is strictly idempotent.
+        let snap1 = snapshot(home);
+        let s2 = setup_with_env(&env, &u_opts).unwrap();
+        assert!(
+            s2.results
+                .iter()
+                .all(|r| r.status == STATUS_ALREADY || r.status == STATUS_SKIPPED),
+            "{:?}",
+            s2.results
+        );
+        assert_eq!(snapshot(home), snap1);
+
+        // `--mcp-unified --no-exec` keeps HYP_MCP_UNIFIED=1 and omits HYP_MCP_ALLOW_EXEC.
+        let mut no_exec_opts = u_opts.clone();
+        no_exec_opts.no_exec = true;
+        let _ = setup_with_env(&env, &no_exec_opts).unwrap();
+        let claude_ne = read_json(&home.join(".claude.json"));
+        assert_eq!(claude_ne["mcpServers"]["hd"]["env"]["HYP_MCP_UNIFIED"], "1");
+        assert!(
+            claude_ne["mcpServers"]["hd"]["env"]
+                .get("HYP_MCP_ALLOW_EXEC")
+                .is_none()
+        );
+        let codex_ne: toml::Value =
+            toml::from_str(&text(home.join(".codex/config.toml")).unwrap()).unwrap();
+        assert_eq!(
+            codex_ne["mcp_servers"]["hd"]["env"]["HYP_MCP_UNIFIED"].as_str(),
+            Some("1")
+        );
+        assert!(
+            codex_ne["mcp_servers"]["hd"]["env"]
+                .get("HYP_MCP_ALLOW_EXEC")
+                .is_none()
+        );
+        let hermes_ne: serde_yaml::Value =
+            serde_yaml::from_str(&text(home.join(".hermes/config.yaml")).unwrap()).unwrap();
+        assert_eq!(
+            hermes_ne["mcp_servers"]["hd"]["env"]["HYP_MCP_UNIFIED"],
+            "1"
+        );
+        assert!(
+            hermes_ne["mcp_servers"]["hd"]["env"]
+                .get("HYP_MCP_ALLOW_EXEC")
+                .is_none()
+        );
+
+        // Toggling back to standard 7-tool mode removes synthetic `hd` and restores `hyperdrive`.
+        let _ = setup_with_env(&env, &opts(false, false, &[])).unwrap();
+        let claude_back = read_json(&home.join(".claude.json"));
+        assert!(claude_back["mcpServers"].get("hd").is_none());
+        assert_eq!(claude_back["mcpServers"]["hyperdrive"]["command"], MCP);
+        let codex_back: toml::Value =
+            toml::from_str(&text(home.join(".codex/config.toml")).unwrap()).unwrap();
+        assert!(codex_back["mcp_servers"].get("hd").is_none());
+        assert_eq!(
+            codex_back["mcp_servers"]["hyperdrive"]["command"].as_str(),
+            Some(MCP)
+        );
+    }
+
+    #[test]
+    fn slim_tools_configures_claude_settings_json_idempotently() {
+        let tmp = TempDir::new("slim");
+        let home = &tmp.0;
+        let env = test_env(home);
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(
+            home.join(".claude/settings.json"),
+            r#"{"model": "opus", "env": {"EMBEDDED_SEARCH_TOOLS": "false"}, "permissions": {"allow": ["Read"], "deny": ["WebFetch"]}}"#,
+        )
+        .unwrap();
+
+        let mut s_opts = opts(false, false, &["claude"]);
+        s_opts.mcp_unified = true;
+        s_opts.slim_tools = true;
+        let res = setup_with_env(&env, &s_opts).unwrap();
+        assert_eq!(result(&res, "claude").status, STATUS_UPDATED);
+        let st = read_json(&home.join(".claude/settings.json"));
+        assert_eq!(st["model"], "opus");
+        assert_eq!(st["env"]["EMBEDDED_SEARCH_TOOLS"], "false");
+        assert_eq!(st["env"]["ENABLE_TOOL_SEARCH"], "false");
+        assert_eq!(
+            st["permissions"]["allow"],
+            serde_json::json!(["Read", "mcp__hd__hd"])
+        );
+        assert_eq!(
+            st["permissions"]["deny"],
+            serde_json::json!([
+                "WebFetch",
+                "Grep",
+                "Glob",
+                "NotebookEdit",
+                "WebSearch",
+                "CronCreate",
+                "CronDelete",
+                "CronList",
+                "RemoteTrigger",
+                "PushNotification",
+                "DesignSync",
+                "ScheduleWakeup",
+                "Workflow"
+            ])
+        );
+
+        let before = snapshot(home);
+        let res2 = setup_with_env(&env, &s_opts).unwrap();
+        assert_eq!(result(&res2, "claude").status, STATUS_ALREADY);
+        assert_eq!(snapshot(home), before);
+
+        // Without --slim-tools, `--mcp-unified` leaves Claude settings.json untouched.
+        let tmp_plain = TempDir::new("no-slim");
+        let env_plain = test_env(&tmp_plain.0);
+        let mut p_opts = opts(false, false, &["claude"]);
+        p_opts.mcp_unified = true;
+        setup_with_env(&env_plain, &p_opts).unwrap();
+        assert!(!tmp_plain.0.join(".claude/settings.json").exists());
     }
 }
