@@ -11,18 +11,39 @@
 use crate::client;
 use crate::grep::{GrepOpts, Output, reply_has_matches};
 use crate::tier0::{self, has_uppercase};
+use crate::xray_context::{Lang, expand_declaration};
 use serde_json::{Map, Value, json};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const MIN_BRANCHES: usize = 2;
-const MAX_BRANCHES: usize = 8;
+const MAX_BRANCHES: usize = 16;
+const MAX_PROBE_BRANCHES: usize = 8;
 const AGENT_MAX_FILES: usize = 25;
 const AGENT_PER_FILE: usize = 3;
+const AGENT_SINGLE_FILE_PER_FILE: usize = 25;
+const AGENT_LINE_CHARS: u64 = 160;
 const AGENT_TOKEN_BUDGET: u64 = 1_500;
 const SUBQUERY_MAX_TOKEN_BUDGET: u64 = 8_000;
 const HIDDEN_PROBE_MAX_FILES: u64 = 25;
+const HUB_MAX_FILES: usize = 6;
+const HUB_BRANCH_CAP_MAX: usize = 12;
+const SMALL_SET_MAX_MATCHES: u64 = 24;
+const SMALL_SET_PER_FILE_CAP: usize = 8;
+const SMALL_SET_MAX_ADDED_BYTES: usize = 1_200;
+const SINGLE_FILE_MAX_ADDED_BYTES: usize = 2_400;
+const DENSE_HUB_MAX_QUERY_FILES: usize = 5;
+const DENSE_HUB_MAX_TOP_FILES: usize = 2;
+const DENSE_HUB_FIRST_WINDOW: usize = 10;
+const DENSE_HUB_CLUSTER_MIN_HITS: usize = 6;
+const DENSE_HUB_CLUSTER_SPAN_LINES: u64 = 30;
+const DENSE_HUB_PER_FILE_CAP: usize = 18;
+const DENSE_HUB_MAX_ADDED_BYTES: usize = 1_800;
+const HUB_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const HUB_BINARY_PROBE_BYTES: usize = 8_192;
 const HINT_HIDDEN: &str = "unmatched branch(es) skipped hidden dotfiles; re-run with -.";
 const HINT_NONE_HIDDEN: &str = "unmatched branch(es) matched 0 files (visible or hidden dotfiles)";
 
@@ -110,7 +131,7 @@ impl BranchMatcher {
                         text == needle
                     }
                 } else if *insensitive {
-                    contains_ascii_ci(text.as_bytes(), needle.as_bytes())
+                    find_ascii_ci(text.as_bytes(), needle.as_bytes()).is_some()
                 } else {
                     text.contains(needle.as_str())
                 }
@@ -127,12 +148,40 @@ impl BranchMatcher {
             }
         }
     }
+
+    fn matches_raw_line(&self, raw: &str) -> Option<usize> {
+        match self {
+            Self::Literal {
+                needle,
+                insensitive,
+                line_regexp,
+                has_control,
+            } => {
+                if *has_control {
+                    return None;
+                }
+                if *line_regexp {
+                    let ok = if *insensitive {
+                        raw.eq_ignore_ascii_case(needle)
+                    } else {
+                        raw == needle
+                    };
+                    ok.then_some(0)
+                } else if *insensitive {
+                    find_ascii_ci(raw.as_bytes(), needle.as_bytes())
+                } else {
+                    raw.find(needle.as_str())
+                }
+            }
+            Self::Regex { re, .. } => re.find(raw).map(|m| m.start()),
+        }
+    }
 }
 
-fn contains_ascii_ci(hay: &[u8], lower_needle: &[u8]) -> bool {
+fn find_ascii_ci(hay: &[u8], lower_needle: &[u8]) -> Option<usize> {
     let n = lower_needle.len();
     if n == 0 || hay.len() < n {
-        return false;
+        return None;
     }
     let first = lower_needle[0];
     let alt = first.to_ascii_uppercase();
@@ -140,10 +189,10 @@ fn contains_ascii_ci(hay: &[u8], lower_needle: &[u8]) -> bool {
     for i in 0..=last {
         let b = hay[i];
         if (b == first || b == alt) && hay[i..i + n].eq_ignore_ascii_case(lower_needle) {
-            return true;
+            return Some(i);
         }
     }
-    false
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -157,6 +206,10 @@ pub struct Branch {
 impl Branch {
     pub fn matches_line(&self, text: &str) -> bool {
         self.matcher.matches_line(text)
+    }
+
+    pub(crate) fn matches_raw_line(&self, raw: &str) -> Option<usize> {
+        self.matcher.matches_raw_line(raw)
     }
 }
 
@@ -371,6 +424,7 @@ struct MergedFile {
     lines: Vec<String>,
     branches: Vec<usize>,
     is_files_output: bool,
+    hub_scanned: bool,
 }
 
 impl MergedFile {
@@ -379,6 +433,567 @@ impl MergedFile {
             self.branches.push(bi);
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct HubCandidate {
+    line_no: u64,
+    first_match_byte: usize,
+    branches: Vec<usize>,
+    score: u8,
+}
+
+fn wants_hub_promotion(opts: &GrepOpts) -> bool {
+    opts.agent
+        && opts.per_file.is_none()
+        && opts.output == Output::Matches
+        && !opts.json
+        && !opts.only_matching
+        && !opts.invert
+        && opts.context.is_none()
+        && opts.before_context.is_none()
+        && opts.after_context.is_none()
+}
+
+fn is_hub_import_line(t: &str) -> bool {
+    t.starts_with("use ")
+        || t.starts_with("pub use ")
+        || (t.starts_with("pub(") && t.contains(") use "))
+        || t.starts_with("import ")
+        || t.starts_with("from ")
+}
+
+fn is_hub_decl_line(mut s: &str) -> bool {
+    if s.starts_with("#define ") {
+        return true;
+    }
+    loop {
+        if let Some(after_pub) = s.strip_prefix("pub(") {
+            let Some(close) = after_pub.find(')') else {
+                return false;
+            };
+            s = after_pub[close + 1..].trim_start();
+            continue;
+        }
+        if let Some(after_ext) = s.strip_prefix("extern \"") {
+            let Some(close) = after_ext.find('"') else {
+                return false;
+            };
+            s = after_ext[close + 1..].trim_start();
+            continue;
+        }
+        let Some((kw, rest)) = s.split_once(char::is_whitespace) else {
+            return s.starts_with("impl<");
+        };
+        if matches!(
+            kw,
+            "pub"
+                | "export"
+                | "default"
+                | "async"
+                | "unsafe"
+                | "extern"
+                | "abstract"
+                | "final"
+                | "override"
+                | "virtual"
+                | "inline"
+                | "constexpr"
+        ) {
+            s = rest.trim_start();
+            continue;
+        }
+        if matches!(kw, "const" | "static") {
+            let next = rest.trim_start();
+            if next.starts_with("fn ") || next.starts_with("unsafe ") {
+                s = next;
+                continue;
+            }
+            return true;
+        }
+        return matches!(
+            kw,
+            "fn" | "struct"
+                | "enum"
+                | "trait"
+                | "type"
+                | "impl"
+                | "mod"
+                | "def"
+                | "class"
+                | "func"
+                | "function"
+                | "interface"
+        ) || kw.starts_with("impl<");
+    }
+}
+
+fn decl_header_end_byte(raw: &str) -> usize {
+    let mut in_str = false;
+    let mut esc = false;
+    for (idx, b) in raw.bytes().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' | b'=' => return idx,
+            _ => {}
+        }
+    }
+    raw.len()
+}
+
+fn score_hub_line(raw: &str, first_match_byte: usize) -> u8 {
+    let t = raw.trim();
+    if t.starts_with("//")
+        || t.starts_with("/*")
+        || t == "*"
+        || t.starts_with("* ")
+        || t.starts_with("*\t")
+        || (t.starts_with('#')
+            && !t.starts_with("#[")
+            && !t.starts_with("#![")
+            && !t.starts_with("#define "))
+    {
+        return 1;
+    }
+    if is_hub_import_line(t) {
+        return 0;
+    }
+    if is_hub_decl_line(t) {
+        if first_match_byte < decl_header_end_byte(raw) {
+            return 4;
+        }
+        return 2;
+    }
+    2
+}
+
+fn read_verified_hub_lines(path: &Path, shown_lines: &[String]) -> Option<Vec<String>> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    if tier0::is_secret_file(&name) || crate::slice::classify_sensitive_file(path) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() == 0
+        || meta.len() > HUB_MAX_FILE_BYTES
+    {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes[..bytes.len().min(HUB_BINARY_PROBE_BYTES)].contains(&0) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let body = text.strip_suffix('\n').unwrap_or(&text);
+    let raw_lines: Vec<String> = body
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_owned())
+        .collect();
+    let mut verified_any = false;
+    for entry in shown_lines {
+        let Some((n, is_match, reported)) = parse_agent_line(entry) else {
+            continue;
+        };
+        if !is_match {
+            continue;
+        }
+        let actual = raw_lines.get((n as usize).checked_sub(1)?)?;
+        let actual_alnum = crate::grep::letters_and_digits(actual);
+        let mut cursor = 0usize;
+        for part in reported.split("...") {
+            let needle = crate::grep::letters_and_digits(part);
+            let found = actual_alnum[cursor..].find(&needle)?;
+            cursor += found + needle.len();
+        }
+        verified_any = true;
+    }
+    if !verified_any {
+        return None;
+    }
+    Some(raw_lines)
+}
+
+fn format_hub_agent_line(line_no: u64, raw: &str, match_byte: usize, line_cap: usize) -> String {
+    let trimmed_start = raw.trim_start();
+    let lead_bytes = raw.len().saturating_sub(trimmed_start.len());
+    let trimmed = trimmed_start.trim_end();
+    let focus = match_byte.saturating_sub(lead_bytes).min(trimmed.len());
+    let body = if !crate::skeleton_map::windowing_disabled() {
+        crate::format::agent_clean(&crate::skeleton_map::window_around_match_byte(
+            trimmed, focus, line_cap,
+        ))
+    } else {
+        crate::grep::micro_line(trimmed, line_cap)
+    };
+    format!("{line_no}:{}", body.trim())
+}
+
+fn is_test_hub_path(path: &Path) -> bool {
+    let s = path.to_string_lossy().replace('\\', "/");
+    s.contains("/tests/")
+        || s.contains("/test/")
+        || s.contains("/__tests__/")
+        || s.ends_with("_test.rs")
+        || s.ends_with("_tests.rs")
+}
+
+fn dense_cluster_end_line(candidates: &[HubCandidate]) -> Option<u64> {
+    let first = &candidates[..candidates.len().min(DENSE_HUB_FIRST_WINDOW)];
+    if first.len() < DENSE_HUB_CLUSTER_MIN_HITS {
+        return None;
+    }
+    let mut cluster_end: Option<u64> = None;
+    for start in 0..=(first.len() - DENSE_HUB_CLUSTER_MIN_HITS) {
+        let end = start + DENSE_HUB_CLUSTER_MIN_HITS - 1;
+        if first[end].line_no.saturating_sub(first[start].line_no) <= DENSE_HUB_CLUSTER_SPAN_LINES {
+            let base_line = first[start].line_no;
+            let last = candidates
+                .iter()
+                .filter(|c| c.line_no >= base_line)
+                .take_while(|c| c.line_no.saturating_sub(base_line) <= DENSE_HUB_CLUSTER_SPAN_LINES)
+                .last()
+                .map_or(first[end].line_no, |c| c.line_no);
+            cluster_end = Some(cluster_end.map_or(last, |cur| cur.max(last)));
+        }
+    }
+    cluster_end
+}
+
+#[allow(clippy::too_many_arguments)]
+fn promote_and_unclip_hub_files(
+    opts: &GrepOpts,
+    plan: &BranchPlan,
+    base: &Path,
+    files: &mut [MergedFile],
+    target_indices: &[usize],
+    observed_counts: &mut [usize],
+    primary_truncated: bool,
+    total_matches: u64,
+) -> bool {
+    if !wants_hub_promotion(opts)
+        || target_indices.is_empty()
+        || target_indices.len() > HUB_MAX_FILES
+    {
+        return false;
+    }
+    let num_branches = plan.branches.len();
+    let line_cap = opts.max_columns.unwrap_or(AGENT_LINE_CHARS) as usize;
+    let budget_bytes = (opts.token_budget.unwrap_or(AGENT_TOKEN_BUDGET) * 4) as usize;
+    let branch_file_cap = (AGENT_PER_FILE + num_branches).min(HUB_BRANCH_CAP_MAX);
+    let single_file_unclip = !primary_truncated && files.len() == 1 && target_indices.len() == 1;
+    let allow_small_unclip = !primary_truncated
+        && target_indices.len() <= HUB_MAX_FILES
+        && total_matches <= SMALL_SET_MAX_MATCHES;
+    let allow_dense_hub_unclip = !primary_truncated
+        && opts.per_file.is_none()
+        && files.len() <= DENSE_HUB_MAX_QUERY_FILES
+        && target_indices.len() <= DENSE_HUB_MAX_QUERY_FILES;
+
+    let mut est_bytes = base.to_string_lossy().len() + 128;
+    for &fi in target_indices {
+        let rel_len = rel_to_base(&files[fi].abs_path, base, false).len();
+        let lines_len: usize = files[fi].lines.iter().map(|l| l.len() + 3).sum();
+        est_bytes = est_bytes.saturating_add(rel_len + 16 + lines_len);
+    }
+
+    let mut ordered_targets: Vec<usize> = target_indices.to_vec();
+    if allow_dense_hub_unclip && ordered_targets.len() > 1 {
+        ordered_targets.sort_by_key(|&fi| {
+            (
+                is_test_hub_path(&files[fi].abs_path),
+                Reverse(files[fi].match_count),
+                Reverse(files[fi].branches.len()),
+                fi,
+            )
+        });
+    }
+
+    let mut small_unclip_added = 0usize;
+    let mut dense_unclip_added = 0usize;
+    let mut dense_hubs_unclipped = 0usize;
+    let mut any_modified = false;
+
+    for fi in ordered_targets {
+        if files[fi].redacted
+            || files[fi].is_files_output
+            || files[fi].hub_scanned
+            || files[fi].match_count <= files[fi].lines.len() as u64
+        {
+            continue;
+        }
+        files[fi].hub_scanned = true;
+        let Some(raw_lines) = read_verified_hub_lines(&files[fi].abs_path, &files[fi].lines) else {
+            continue;
+        };
+
+        let mut candidates: Vec<HubCandidate> = Vec::new();
+        let mut by_line_branches: HashMap<u64, (Vec<usize>, u8)> = HashMap::new();
+        for (idx, raw) in raw_lines.iter().enumerate() {
+            let mut matched_branches = Vec::new();
+            let mut first_byte = None;
+            for (bi, br) in plan.branches.iter().enumerate() {
+                if let Some(pos) = br.matches_raw_line(raw) {
+                    if first_byte.is_none_or(|cur| pos < cur) {
+                        first_byte = Some(pos);
+                    }
+                    matched_branches.push(bi);
+                }
+            }
+            if let Some(pos) = first_byte {
+                let line_no = idx as u64 + 1;
+                let score = score_hub_line(raw, pos);
+                by_line_branches.insert(line_no, (matched_branches.clone(), score));
+                candidates.push(HubCandidate {
+                    line_no,
+                    first_match_byte: pos,
+                    branches: matched_branches,
+                    score,
+                });
+            }
+        }
+        if candidates.is_empty() {
+            continue;
+        }
+
+        let mut kept: BTreeMap<u64, String> = BTreeMap::new();
+        let mut branch_refcounts = vec![0usize; num_branches];
+        for entry in &files[fi].lines {
+            if let Some((n, is_match, text)) = parse_agent_line(entry) {
+                if is_match {
+                    if let Some((brs, _)) = by_line_branches.get(&n) {
+                        for &b in brs {
+                            branch_refcounts[b] += 1;
+                        }
+                    } else {
+                        for (bi, br) in plan.branches.iter().enumerate() {
+                            if br.matches_line(text) {
+                                branch_refcounts[bi] += 1;
+                            }
+                        }
+                    }
+                }
+                kept.insert(n, entry.clone());
+            }
+        }
+
+        let mut file_modified = false;
+
+        // Pass 1: Same-file missing-branch guarantee up to `(3 + num_branches).min(12)`.
+        for bi in 0..num_branches {
+            if branch_refcounts[bi] > 0 {
+                continue;
+            }
+            let best = candidates
+                .iter()
+                .filter(|c| !kept.contains_key(&c.line_no) && c.branches.contains(&bi))
+                .max_by_key(|c| {
+                    let newly_covered = c
+                        .branches
+                        .iter()
+                        .filter(|&&b| branch_refcounts[b] == 0)
+                        .count();
+                    (c.score, newly_covered, Reverse(c.line_no))
+                });
+            let Some(cand) = best else {
+                continue;
+            };
+            let entry = format_hub_agent_line(
+                cand.line_no,
+                &raw_lines[cand.line_no as usize - 1],
+                cand.first_match_byte,
+                line_cap,
+            );
+            let cost = entry.len() + 3;
+
+            if kept.len() >= branch_file_cap {
+                let victim = kept
+                    .keys()
+                    .copied()
+                    .filter(|&ln| {
+                        by_line_branches.get(&ln).is_some_and(|(brs, _)| {
+                            !brs.is_empty() && brs.iter().all(|&b| branch_refcounts[b] >= 2)
+                        })
+                    })
+                    .min_by_key(|&ln| {
+                        let sc = by_line_branches.get(&ln).map_or(2, |(_, s)| *s);
+                        (sc, Reverse(ln))
+                    });
+                let Some(v_ln) = victim else {
+                    continue;
+                };
+                let v_cost = kept.get(&v_ln).map_or(0, |s| s.len() + 3);
+                if est_bytes.saturating_add(cost).saturating_sub(v_cost) > budget_bytes {
+                    continue;
+                }
+                kept.remove(&v_ln);
+                est_bytes = est_bytes.saturating_sub(v_cost);
+                if let Some((brs, _)) = by_line_branches.get(&v_ln) {
+                    for &b in brs {
+                        branch_refcounts[b] = branch_refcounts[b].saturating_sub(1);
+                    }
+                }
+            } else if est_bytes + cost > budget_bytes {
+                break;
+            }
+
+            kept.insert(cand.line_no, entry);
+            est_bytes += cost;
+            for &b in &cand.branches {
+                branch_refcounts[b] += 1;
+            }
+            file_modified = true;
+        }
+
+        // Pass 2: Single-file (`files == 1`, `<= 25` matches, `<= +2,400 B`), small-set
+        // (`<= 6` files, `m <= 24`, file `<= 8` matches, `<= +1,200 B`), or top-2 `[def]` hub
+        // dense-cluster unclip (`<= 5` files, `>= 6` of first `10` hits in `<= 30` lines ->
+        // up to `18` matches inside `<= +1,800 B` total, preserving downstream call sites).
+        let has_def_candidate = candidates.iter().any(|c| {
+            c.score >= 4
+                || raw_lines
+                    .get(c.line_no as usize - 1)
+                    .is_some_and(|r| crate::template_fold::is_definition_line(r.trim()))
+        });
+        let pass2_params: Option<(usize, usize, Option<u64>, bool)> =
+            if single_file_unclip && files[fi].match_count <= AGENT_SINGLE_FILE_PER_FILE as u64 {
+                Some((
+                    AGENT_SINGLE_FILE_PER_FILE,
+                    SINGLE_FILE_MAX_ADDED_BYTES,
+                    None,
+                    false,
+                ))
+            } else if allow_small_unclip && files[fi].match_count <= SMALL_SET_PER_FILE_CAP as u64 {
+                Some((
+                    SMALL_SET_PER_FILE_CAP,
+                    SMALL_SET_MAX_ADDED_BYTES,
+                    None,
+                    false,
+                ))
+            } else if allow_dense_hub_unclip
+                && dense_hubs_unclipped < DENSE_HUB_MAX_TOP_FILES
+                && has_def_candidate
+                && let Some(cluster_end) = dense_cluster_end_line(&candidates)
+            {
+                dense_hubs_unclipped += 1;
+                Some((
+                    DENSE_HUB_PER_FILE_CAP,
+                    DENSE_HUB_MAX_ADDED_BYTES,
+                    Some(cluster_end),
+                    true,
+                ))
+            } else {
+                None
+            };
+        if let Some((cap_target, max_added_bytes, dense_cluster_end, is_dense_mode)) = pass2_params
+        {
+            let unclip_cap = cap_target.max(kept.len());
+            let lang = Lang::from_rel_path(&files[fi].abs_path.to_string_lossy());
+            let mut pinpoint_covered_spans: Vec<(u64, u64)> = Vec::new();
+            if single_file_unclip
+                && files[fi].match_count > SMALL_SET_PER_FILE_CAP as u64
+                && opts.toon
+                && !opts.json
+                && lang.is_code()
+            {
+                for &ln in kept.keys() {
+                    if by_line_branches.get(&ln).is_some_and(|(_, sc)| *sc >= 4)
+                        && let Some(idx) = (ln as usize).checked_sub(1)
+                        && idx < raw_lines.len()
+                    {
+                        let end_idx = expand_declaration(&raw_lines, idx, lang, 46);
+                        if end_idx > idx && (end_idx - idx + 1) <= 45 {
+                            pinpoint_covered_spans.push((ln, end_idx as u64 + 1));
+                        }
+                    }
+                }
+            }
+            let mut decl_lines_kept = kept
+                .keys()
+                .filter(|&&ln| {
+                    raw_lines
+                        .get(ln as usize - 1)
+                        .is_some_and(|r| is_hub_decl_line(r.trim()))
+                })
+                .count();
+            let mut remaining: Vec<&HubCandidate> = candidates
+                .iter()
+                .filter(|c| {
+                    !kept.contains_key(&c.line_no)
+                        && !pinpoint_covered_spans
+                            .iter()
+                            .any(|&(s, e)| c.line_no > s && c.line_no <= e)
+                })
+                .collect();
+            if let Some(cluster_end) = dense_cluster_end {
+                remaining.sort_by_key(|c| {
+                    let downstream_code = u8::from(c.score >= 2 && c.line_no > cluster_end);
+                    (Reverse(downstream_code), Reverse(c.score), c.line_no)
+                });
+            } else {
+                remaining.sort_by_key(|c| (Reverse(c.score), c.line_no));
+            }
+            for cand in remaining {
+                if kept.len() >= unclip_cap {
+                    break;
+                }
+                let raw = &raw_lines[cand.line_no as usize - 1];
+                let is_decl = is_hub_decl_line(raw.trim());
+                if is_decl && cand.score < 4 && decl_lines_kept >= 4 {
+                    continue;
+                }
+                let entry =
+                    format_hub_agent_line(cand.line_no, raw, cand.first_match_byte, line_cap);
+                let cost = entry.len() + 3;
+                let used_added = if is_dense_mode {
+                    dense_unclip_added
+                } else {
+                    small_unclip_added
+                };
+                if used_added + cost > max_added_bytes || est_bytes + cost > budget_bytes {
+                    break;
+                }
+                kept.insert(cand.line_no, entry);
+                if is_decl {
+                    decl_lines_kept += 1;
+                }
+                if is_dense_mode {
+                    dense_unclip_added += cost;
+                } else {
+                    small_unclip_added += cost;
+                }
+                est_bytes += cost;
+                for &b in &cand.branches {
+                    branch_refcounts[b] += 1;
+                }
+                file_modified = true;
+            }
+        }
+
+        if file_modified {
+            files[fi].lines = kept.into_values().collect();
+            files[fi].match_count = files[fi].match_count.max(files[fi].lines.len() as u64);
+            for (bi, &cnt) in branch_refcounts.iter().enumerate() {
+                if cnt > 0 && !files[fi].branches.contains(&bi) {
+                    files[fi].add_branch(bi);
+                    observed_counts[bi] += 1;
+                }
+            }
+            any_modified = true;
+        }
+    }
+
+    any_modified
 }
 
 /// Applies Fair Per-Branch Quota and per-branch zero-hit diagnostics to `reply` when `opts`
@@ -401,7 +1016,11 @@ where
 
     let started = Instant::now();
     let slots = opts.limit.unwrap_or(AGENT_MAX_FILES as u64) as usize;
-    let per_file = opts.per_file.unwrap_or(AGENT_PER_FILE as u64) as usize;
+    let per_file = opts.per_file.unwrap_or(if scope.is_file() {
+        AGENT_SINGLE_FILE_PER_FILE as u64
+    } else {
+        AGENT_PER_FILE as u64
+    }) as usize;
     let num_branches = plan.branches.len();
     let quota = 2usize.max(slots / num_branches);
     let is_files_output = opts.output == Output::Files;
@@ -446,6 +1065,21 @@ where
         }
     }
 
+    let mut hub_modified = false;
+    if !primary_truncated && files.len() <= HUB_MAX_FILES {
+        let initial_indices: Vec<usize> = (0..files.len()).collect();
+        hub_modified |= promote_and_unclip_hub_files(
+            opts,
+            &plan,
+            &primary_base,
+            &mut files,
+            &initial_indices,
+            &mut observed_counts,
+            primary_truncated,
+            primary_m,
+        );
+    }
+
     let effective_quota = if primary_truncated && primary_files_len < slots && primary_files_len > 0
     {
         2usize.max(primary_files_len / num_branches).min(quota)
@@ -456,16 +1090,18 @@ where
     let mut matched_visible = observed_counts.iter().map(|&c| c > 0).collect::<Vec<_>>();
     let mut unmatched_indices = Vec::new();
     let mut probed_any = false;
+    let mut probed_branches = 0usize;
     let mut extra_us = 0u64;
 
     for (bi, branch) in plan.branches.iter().enumerate() {
         let obs = observed_counts[bi];
         let need_probe = obs == 0
             || ((primary_truncated || is_files_output || any_redacted) && obs < effective_quota);
-        if !need_probe {
+        if !need_probe || probed_branches >= MAX_PROBE_BRANCHES {
             continue;
         }
         probed_any = true;
+        probed_branches += 1;
         let sub_opts = sub_opts_for_branch(opts, branch, plan.effective_case, quota.max(2) as u64);
         let sub_reply = query_fn(&sub_opts)?;
         extra_us += sub_reply["us"].as_u64().unwrap_or(0);
@@ -485,11 +1121,12 @@ where
                         existing.match_count = existing.match_count.max(mf.match_count);
                         existing.redacted |= mf.redacted;
                         if !existing.redacted && !existing.is_files_output {
+                            let file_cap = existing.lines.len().max(per_file);
                             existing.lines = merge_file_lines(
                                 &existing.lines,
                                 &mf.lines,
                                 &plan.branches,
-                                per_file,
+                                file_cap,
                             );
                         }
                     } else {
@@ -558,7 +1195,11 @@ where
         .len();
 
     // Fast pass-through when nothing was probed, no re-ordering needed, and no diagnostics exist.
-    if !probed_any && unmatched_labels.is_empty() && matching_branches_in_files <= 1 {
+    if !probed_any
+        && !hub_modified
+        && unmatched_labels.is_empty()
+        && matching_branches_in_files <= 1
+    {
         return Ok(());
     }
 
@@ -567,6 +1208,19 @@ where
     } else {
         (0..files.len().min(slots)).collect()
     };
+
+    if selected_indices.len() <= HUB_MAX_FILES {
+        let _ = promote_and_unclip_hub_files(
+            opts,
+            &plan,
+            &primary_base,
+            &mut files,
+            &selected_indices,
+            &mut observed_counts,
+            primary_truncated,
+            primary_m,
+        );
+    }
 
     let mut hm_abs: Vec<(PathBuf, u64, u64)> = Vec::new();
     if let Some(hm) = reply.get("hm").and_then(Value::as_array) {
@@ -668,6 +1322,7 @@ fn parse_tuple(tuple: &Value, base: &Path, is_files_output: bool) -> Option<Merg
             lines: Vec::new(),
             branches: Vec::new(),
             is_files_output: true,
+            hub_scanned: false,
         });
     }
     let arr = tuple.as_array()?;
@@ -689,6 +1344,7 @@ fn parse_tuple(tuple: &Value, base: &Path, is_files_output: bool) -> Option<Merg
         lines,
         branches: Vec::new(),
         is_files_output: false,
+        hub_scanned: false,
     })
 }
 
@@ -1001,6 +1657,17 @@ fn build_final_reply(
     if primary.get("tier0") == Some(&Value::Bool(true)) {
         out.insert("tier0".into(), true.into());
     }
+    if let Some(acct) = primary.get(crate::epistemic_cert::INTERNAL_ACCT_KEY) {
+        out.insert(
+            crate::epistemic_cert::INTERNAL_ACCT_KEY.into(),
+            acct.clone(),
+        );
+    }
+    if hint_text.is_none()
+        && let Some(hid_hint) = primary.get("hidden_matching_files_hint")
+    {
+        out.insert("hidden_matching_files_hint".into(), hid_hint.clone());
+    }
     if !unmatched_labels.is_empty() {
         out.insert("unmatched_branches".into(), json!(unmatched_labels));
     }
@@ -1069,6 +1736,10 @@ mod tests {
             BranchPlan::from_opts(&agent_opts(&["app.toml|config.yaml"])).expect("dot literals");
         assert_eq!(plan_dots.branches[0].mode, "regex");
 
+        let plan_ten =
+            BranchPlan::from_opts(&agent_opts(&["a|b|c|d|e|f|g|h|i|j"])).expect("10 branches");
+        assert_eq!(plan_ten.branches.len(), 10);
+
         for reject in [
             &["single_pattern"][..],
             &["-F", "a|b"],
@@ -1082,7 +1753,7 @@ mod tests {
             &["a+|b"],
             &["^a|b$"],
             &["a||b"],
-            &["a|b|c|d|e|f|g|h|i"],
+            &["a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q"],
             &[r"a\|b"],
         ] {
             assert!(

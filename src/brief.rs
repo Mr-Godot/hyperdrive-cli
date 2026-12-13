@@ -1381,26 +1381,35 @@ fn collect_config_and_recent(
             }
         }
     }
-    if let Some(c) = shared.as_mut()
-        && let Ok(r) = c.request_waiting_for_base(
-            json!({"op": "recent", "scope": dir.to_string_lossy(), "since_secs": 900, "limit": 6, "show_hidden": false}),
-            !no_wait,
-        )
-    {
-        for h in r["hits"].as_array().into_iter().flatten() {
-            if h["kind"].as_str() == Some("dir") {
-                continue;
-            }
-            if let Some(raw) = h["path"].as_str() {
-                let clean = client::strip_verbatim_prefix(PathBuf::from(raw));
-                if let Ok(rp) = clean.strip_prefix(dir) {
-                    let rel = rp.to_string_lossy().replace('\\', "/");
-                    if !rel.is_empty()
-                        && !pack::is_secret_rel(&rel)
-                        && !classify_sensitive_file(&clean)
-                        && !recent.contains(&rel)
-                    {
-                        recent.push(rel);
+    if let Some(c) = shared.as_mut() {
+        let mut req = json!({
+            "op": "recent",
+            "scope": dir.to_string_lossy(),
+            "since_secs": 900,
+            "limit": 6,
+            "show_hidden": false,
+            "not_path_words": crate::DEFAULT_AGENT_ARTIFACTS,
+        });
+        let cachedir_globs = crate::multi_scope::cachedir_tag_not_globs(dir);
+        if !cachedir_globs.is_empty() {
+            req["not_globs"] = cachedir_globs.into();
+        }
+        if let Ok(r) = c.request_waiting_for_base(req, !no_wait) {
+            for h in r["hits"].as_array().into_iter().flatten() {
+                if h["kind"].as_str() == Some("dir") {
+                    continue;
+                }
+                if let Some(raw) = h["path"].as_str() {
+                    let clean = client::strip_verbatim_prefix(PathBuf::from(raw));
+                    if let Ok(rp) = clean.strip_prefix(dir) {
+                        let rel = rp.to_string_lossy().replace('\\', "/");
+                        if !rel.is_empty()
+                            && !pack::is_secret_rel(&rel)
+                            && !classify_sensitive_file(&clean)
+                            && !recent.contains(&rel)
+                        {
+                            recent.push(rel);
+                        }
                     }
                 }
             }

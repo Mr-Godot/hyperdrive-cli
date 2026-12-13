@@ -395,7 +395,7 @@ fn grep_coalesces_unquoted_pattern_only_on_enoent_and_sizes_emits_column_header(
     let txt = String::from_utf8_lossy(&out);
     assert!(txt.contains("reconcile_wal_checkpoint"), "{txt}");
 
-    // Genuine ENOENT with no valid trailing dir or with `/` still fails!
+    // Genuine all-missing ENOENT (single or multi-path with `/`) still fails!
     let err_missing = eval_cli_query_with_client(
         "hyp",
         &[
@@ -419,7 +419,7 @@ fn grep_coalesces_unquoted_pattern_only_on_enoent_and_sizes_emits_column_header(
             "--no-wait".into(),
             "fn".into(),
             "bad/path".into(),
-            dir.to_string_lossy().into_owned(),
+            "other/missing".into(),
         ],
         &dir,
         &mut client,
@@ -428,6 +428,31 @@ fn grep_coalesces_unquoted_pattern_only_on_enoent_and_sizes_emits_column_header(
     )
     .unwrap_err();
     assert!(err_slash.contains("usage: hyp g"), "{err_slash}");
+
+    // Mixed missing slash path + valid dir does NOT coalesce `bad/path` into the pattern;
+    // it skips the missing path cleanly with `# warn_missing:` and searches the valid dir.
+    let (rc_mixed, out_mixed) = eval_cli_query_with_client(
+        "hyp",
+        &[
+            "g".into(),
+            "--no-wait".into(),
+            "fn".into(),
+            "bad/path".into(),
+            dir.to_string_lossy().into_owned(),
+        ],
+        &dir,
+        &mut client,
+        None,
+        EvalFormat::AgentToon,
+    )
+    .unwrap();
+    assert_eq!(rc_mixed, 0);
+    let txt_mixed = String::from_utf8_lossy(&out_mixed);
+    assert!(
+        txt_mixed.contains("# warn_missing: bad/path")
+            && txt_mixed.contains("reconcile_wal_checkpoint"),
+        "expected graceful skip without coalescing slash path:\n{txt_mixed}"
+    );
 
     // `sizes` TOON includes explicit `# path\tbytes\tfiles\tdirs` column header.
     let (rc_s, out_s) = eval_cli_query_with_client(

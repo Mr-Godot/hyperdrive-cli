@@ -418,6 +418,86 @@ fn parse_depth_val(raw: &str) -> Result<u8, String> {
     Ok(n)
 }
 
+fn is_pos_u64(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok_and(|n| n >= 1)
+}
+
+fn looks_like_file_arg(raw: &str, cwd: &Path) -> bool {
+    if raw.is_empty() || raw.contains("::") {
+        return false;
+    }
+    if crate::resolve_at(cwd, raw).is_file() {
+        return true;
+    }
+    if raw.contains('/') || raw.contains('\\') {
+        return true;
+    }
+    raw.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && (1..=8).contains(&ext.len())
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+/// Rescues `hyp blast <file> <start_line> [end_line]` misfires (e.g. `blast broker_proto.rs 25 70`)
+/// by delegating cleanly to `CommandMode::Slice` (`rc=0`) instead of failing with `rc=2`.
+pub(crate) fn try_slice_fallback_from_blast_args(
+    args: &[String],
+    cwd: &Path,
+) -> Option<Result<Option<crate::slice::SliceOpts>, String>> {
+    let mut pos: Vec<&str> = Vec::new();
+    let mut slice_flags: Vec<String> = Vec::new();
+    let mut after_ddash = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        if after_ddash {
+            pos.push(a.as_str());
+            i += 1;
+            continue;
+        }
+        match a.as_str() {
+            "--" => after_ddash = true,
+            "-h" | "--help" => return None,
+            "-j" | "--json" | "-a" | "--agent" | "--include-artifacts" | "--no-wait" => {
+                slice_flags.push(a.clone());
+            }
+            "--toon" | "-w" | "--word" | "--sym" | "--symbol" | "--edit" | "-." | "--hidden" => {}
+            "--depth" | "-e" | "--ext" | "--extension" | "-g" | "--glob" | "--include" => {
+                i += 1;
+            }
+            s if s.starts_with("--depth=") => {}
+            "-d" | "--dir" | "--scope" | "--budget" => {
+                if let Some(v) = args.get(i + 1) {
+                    slice_flags.push(a.clone());
+                    slice_flags.push(v.clone());
+                }
+                i += 1;
+            }
+            s if s.starts_with("--budget=") => slice_flags.push(a.clone()),
+            s if s.starts_with('-') && s.len() > 1 => return None,
+            other => pos.push(other),
+        }
+        i += 1;
+    }
+    if !(pos.len() == 2 || pos.len() == 3) {
+        return None;
+    }
+    if !looks_like_file_arg(pos[0], cwd) || !is_pos_u64(pos[1]) {
+        return None;
+    }
+    if pos.len() == 3 && !is_pos_u64(pos[2]) {
+        return None;
+    }
+    let spec = if pos.len() == 3 {
+        format!("{}:{}-{}", pos[0], pos[1], pos[2])
+    } else {
+        format!("{}:{}", pos[0], pos[1])
+    };
+    slice_flags.push(spec);
+    Some(crate::slice::parse_slice_args_at(&slice_flags, cwd))
+}
+
 pub fn parse_blast_args(args: &[String]) -> Result<Option<BlastOpts>, String> {
     parse_blast_args_at(args, Path::new("."))
 }

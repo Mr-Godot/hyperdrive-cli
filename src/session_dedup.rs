@@ -677,12 +677,25 @@ fn parse_toon_file_header(line: &str) -> Option<&str> {
         return None;
     }
     let b = line.strip_suffix(':')?.trim_end();
-    let stripped = if let Some(pos) = b.rfind(" [").filter(|&p| b[p..].starts_with(" [") && p > 0) {
-        b[..pos].trim_end()
-    } else if let Some(pos) = b.rfind(" (").filter(|_| b.ends_with(')')) {
+    let no_count = if let Some(pos) = b.rfind(" (")
+        && let Some(num_str) = b[pos + 2..].strip_suffix(')')
+        && num_str.parse::<u64>().is_ok()
+    {
         b[..pos].trim_end()
     } else {
         b
+    };
+    let (after_badge, _) = crate::toon_sigil::strip_toon_file_badge(no_count);
+    if after_badge.len() < no_count.len() {
+        return Some(after_badge.trim_end());
+    }
+    let stripped = if let Some(pos) = after_badge
+        .rfind(" [")
+        .filter(|&p| p > 0 && after_badge.ends_with(']'))
+    {
+        after_badge[..pos].trim_end()
+    } else {
+        after_badge
     };
     Some(stripped.strip_suffix(" [def]").unwrap_or(stripped))
 }

@@ -444,17 +444,27 @@ fn recent_fallback_files(
     client: &mut Option<HelperClient>,
     exts: &[String],
 ) -> Vec<String> {
-    if let Some(c) = client.as_mut()
-        && let Ok(r) = c.request(
-            json!({"op":"recent","scope":scope,"since_secs":RECENT_WINDOW_SECS,"limit":24}),
-        )
-        && let Some(arr) = r["f"].as_array()
-    {
-        return arr
-            .iter()
-            .filter_map(|v| v[0].as_str().or_else(|| v.as_str()).map(str::to_owned))
-            .filter(|p| exts.is_empty() || exts.iter().any(|e| p.ends_with(&format!(".{e}"))))
-            .collect();
+    if let Some(c) = client.as_mut() {
+        let mut req = json!({
+            "op": "recent",
+            "scope": scope,
+            "since_secs": RECENT_WINDOW_SECS,
+            "limit": 24,
+            "not_path_words": crate::DEFAULT_AGENT_ARTIFACTS,
+        });
+        let cachedir_globs = crate::multi_scope::cachedir_tag_not_globs(scope);
+        if !cachedir_globs.is_empty() {
+            req["not_globs"] = cachedir_globs.into();
+        }
+        if let Ok(r) = c.request(req)
+            && let Some(arr) = r["f"].as_array()
+        {
+            return arr
+                .iter()
+                .filter_map(|v| v[0].as_str().or_else(|| v.as_str()).map(str::to_owned))
+                .filter(|p| exts.is_empty() || exts.iter().any(|e| p.ends_with(&format!(".{e}"))))
+                .collect();
+        }
     }
     Vec::new()
 }

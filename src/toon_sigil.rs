@@ -221,7 +221,7 @@ fn render_header(obj: &Map<String, Value>, order: &[(&str, &str)], skip: &[&str]
         if !known
             && !matches!(
                 key.as_str(),
-                "b" | "us" | "untrusted" | "tier0" | "id" | "ok"
+                "b" | "us" | "untrusted" | "tier0" | "id" | "ok" | "_fxray"
             )
         {
             push(key, v);
@@ -248,7 +248,12 @@ fn push_heatmap(out: &mut String, hm: Option<&Value>) {
     }
 }
 
-fn push_file_entries(out: &mut String, entries: &[Value], prefixes: Option<&Map<String, Value>>) {
+fn push_file_entries(
+    out: &mut String,
+    entries: &[Value],
+    prefixes: Option<&Map<String, Value>>,
+    fxray: Option<&Map<String, Value>>,
+) {
     for item in entries {
         out.push('\n');
         match item {
@@ -272,7 +277,8 @@ fn push_file_entries(out: &mut String, entries: &[Value], prefixes: Option<&Map<
                 ));
             }
             Value::Array(parts) if parts.len() >= 2 && parts[0].is_string() => {
-                let rel = safe_rel(parts[0].as_str().unwrap_or_default(), prefixes);
+                let raw_part0 = parts[0].as_str().unwrap_or_default();
+                let rel = safe_rel(raw_part0, prefixes);
                 let lines = parts.get(2).and_then(Value::as_array);
                 let mut shown_matches = 0u64;
                 let mut has_def = false;
@@ -289,9 +295,21 @@ fn push_file_entries(out: &mut String, entries: &[Value], prefixes: Option<&Map<
                         }
                     }
                 }
+                let xray = fxray.and_then(|m| {
+                    m.get(raw_part0)
+                        .or_else(|| {
+                            let expanded =
+                                crate::template_fold::expand_trie_path(raw_part0, prefixes);
+                            m.get(&expanded)
+                        })
+                        .and_then(Value::as_str)
+                });
                 out.push_str(&rel);
-                if has_def {
-                    out.push_str(" [def]");
+                match (has_def, xray) {
+                    (true, Some(xr)) => out.push_str(&format!(" [def, {xr}]")),
+                    (true, None) => out.push_str(" [def]"),
+                    (false, Some(xr)) => out.push_str(&format!(" [{xr}]")),
+                    (false, None) => {}
                 }
                 if lines.is_none() || parts[1].as_u64() != Some(shown_matches) {
                     out.push_str(&format!(" ({})", parts[1]));
@@ -424,8 +442,9 @@ pub fn grep_text(reply: &Value) -> String {
         }
     }
 
+    let fxray = obj.get("_fxray").and_then(Value::as_object);
     if let Some(entries) = obj.get("f").and_then(Value::as_array) {
-        push_file_entries(&mut out, entries, prefixes);
+        push_file_entries(&mut out, entries, prefixes, fxray);
     }
 
     if let Some(hidden) = obj
@@ -434,7 +453,7 @@ pub fn grep_text(reply: &Value) -> String {
         .filter(|a| !a.is_empty())
     {
         out.push_str("\n# hidden:");
-        push_file_entries(&mut out, hidden, None);
+        push_file_entries(&mut out, hidden, None, None);
     }
 
     if let Some(callees) = obj
@@ -843,6 +862,43 @@ fn unescape_rel(raw: &str, prefixes: Option<&Map<String, Value>>) -> String {
     raw.to_owned()
 }
 
+fn is_file_xray_tail(s: &str) -> bool {
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return false;
+    }
+    let rest = &s[digits..];
+    rest == "L"
+        || rest == "L, tests=none"
+        || (rest.starts_with("L, tests=L")
+            && !rest["L, tests=L".len()..].is_empty()
+            && rest["L, tests=L".len()..]
+                .bytes()
+                .all(|b| b.is_ascii_digit()))
+}
+
+/// Strips a trailing TOON file-header badge (` [def]`, ` [def, 640L, tests=none]`,
+/// ` [def, 1715L, tests=L1455]`, ` [640L, tests=none]`, ` [180L]`) after optional ` (N)` and `:`
+/// have already been removed. Returns `(clean_rel, has_def)`.
+pub(crate) fn strip_toon_file_badge(body: &str) -> (&str, bool) {
+    if let Some(rel) = body.strip_suffix(" [def]") {
+        return (rel, true);
+    }
+    if let Some(open) = body.rfind(" [")
+        && let Some(inner) = body[open + 2..].strip_suffix(']')
+    {
+        if let Some(xr) = inner.strip_prefix("def, ")
+            && is_file_xray_tail(xr)
+        {
+            return (&body[..open], true);
+        }
+        if is_file_xray_tail(inner) {
+            return (&body[..open], false);
+        }
+    }
+    (body, false)
+}
+
 fn strip_file_header(line: &str) -> Option<(&str, Option<u64>)> {
     let body = line.strip_suffix(':')?;
     let (body, count) = if let Some(open) = body.rfind(" (")
@@ -853,7 +909,7 @@ fn strip_file_header(line: &str) -> Option<(&str, Option<u64>)> {
     } else {
         (body, None)
     };
-    let rel = body.strip_suffix(" [def]").unwrap_or(body);
+    let (rel, _) = strip_toon_file_badge(body);
     Some((rel, count))
 }
 

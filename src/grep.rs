@@ -13,7 +13,7 @@ const MAX_PATTERNS: usize = 16;
 const MAX_SCOPES: usize = 16;
 /// Most context lines on either side of a match (`-A`, `-B`, `-C`); higher values are clamped.
 pub const MAX_CONTEXT: u64 = 250;
-const AGENT_MAX_FILES: u64 = 25;
+pub(crate) const AGENT_MAX_FILES: u64 = 25;
 pub(crate) const AGENT_PER_FILE: u64 = 3;
 pub(crate) const DEFAULT_PER_FILE: u64 = 10;
 pub(crate) const AGENT_LINE_CHARS: u64 = 160;
@@ -437,6 +437,16 @@ fn parse_type_exts(raw: &str) -> Result<&'static [&'static str], String> {
     }
 }
 
+fn push_glob_value(o: &mut GrepOpts, val: String) {
+    if let Some(neg) = val.strip_prefix('!')
+        && !neg.is_empty()
+    {
+        o.not_globs.push(neg.to_owned());
+    } else {
+        o.globs.push(val);
+    }
+}
+
 fn push_exclude_value(o: &mut GrepOpts, val: String) {
     if val.contains(['*', '?', '[', '{', '/']) {
         o.not_globs.push(val);
@@ -758,7 +768,7 @@ pub fn parse_grep_args_at(args: &[String], cwd: &Path) -> Result<Option<GrepOpts
                         o.exts.push((*ext).to_owned());
                     }
                 }
-                "glob" | "include" => o.globs.push(val.to_owned()),
+                "glob" | "include" => push_glob_value(&mut o, val.to_owned()),
                 "not-glob" => o.not_globs.push(val.to_owned()),
                 "exclude" => push_exclude_value(&mut o, val.to_owned()),
                 "exclude-dir" => push_exclude_dir(&mut o, val),
@@ -865,7 +875,7 @@ pub fn parse_grep_args_at(args: &[String], cwd: &Path) -> Result<Option<GrepOpts
                     o.exts.push((*ext).to_owned());
                 }
             }
-            "--glob" | "--include" => o.globs.push(next_val(&mut i, arg)?),
+            "--glob" | "--include" => push_glob_value(&mut o, next_val(&mut i, arg)?),
             "--not-glob" => o.not_globs.push(next_val(&mut i, arg)?),
             "--exclude" => {
                 let val = next_val(&mut i, arg)?;
@@ -974,7 +984,7 @@ pub fn parse_grep_args_at(args: &[String], cwd: &Path) -> Result<Option<GrepOpts
                         }
                         'g' => {
                             let val = take_val(&mut i, ch)?;
-                            o.globs.push(val);
+                            push_glob_value(&mut o, val);
                             break;
                         }
                         'd' => {
@@ -995,6 +1005,17 @@ pub fn parse_grep_args_at(args: &[String], cwd: &Path) -> Result<Option<GrepOpts
                 if absorb_limit_after_cluster {
                     try_absorb_files_limit(args, &mut i, cwd, &mut o, &positionals, &e_vals);
                 }
+            }
+            "[-.]"
+                if !crate::resolve_at(cwd, "[-.]").exists()
+                    && (!positionals.is_empty()
+                        || !o.patterns.is_empty()
+                        || !e_vals.is_empty()
+                        || args[i + 1..]
+                            .iter()
+                            .any(|next| next != "--" && !next.starts_with('-'))) =>
+            {
+                o.hidden = true;
             }
             _ => positionals.push(arg.clone()),
         }
@@ -1090,7 +1111,51 @@ pub fn parse_grep_args_at(args: &[String], cwd: &Path) -> Result<Option<GrepOpts
         }
         if let Some(err) = scope_err {
             if !(!had_e_patterns && try_coalesce_unquoted_pattern(&mut o, cwd, &positionals)) {
-                return Err(err);
+                if positionals.len() >= 2 {
+                    let mut partial = GrepOpts::default();
+                    let mut skipped = Vec::new();
+                    let mut hard_err: Option<String> = None;
+                    for raw in &positionals {
+                        match push_scope_arg_at(&mut partial, cwd, raw) {
+                            Ok(()) => {}
+                            Err(e) => {
+                                let (base, _) = crate::idiom_absorb::split_path_and_range(raw)
+                                    .unwrap_or((raw.as_str(), None));
+                                if !crate::resolve_at(cwd, raw).exists()
+                                    && !crate::resolve_at(cwd, base).exists()
+                                    && !e.starts_with("invalid line")
+                                    && !e.starts_with("line range in")
+                                    && !e.starts_with("too many")
+                                {
+                                    skipped.push(raw.clone());
+                                } else {
+                                    hard_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if hard_err.is_none()
+                        && (!partial.scopes.is_empty() || !partial.pending_scopes.is_empty())
+                    {
+                        for miss in skipped {
+                            partial
+                                .pending_scopes
+                                .push(crate::idiom_absorb::PendingScope {
+                                    raw: miss,
+                                    basename: String::new(),
+                                    range: None,
+                                });
+                        }
+                        o.scopes = partial.scopes;
+                        o.pending_scopes = partial.pending_scopes;
+                        o.file_ranges = partial.file_ranges;
+                    } else {
+                        return Err(hard_err.unwrap_or(err));
+                    }
+                } else {
+                    return Err(err);
+                }
             }
         } else {
             o.scopes = scope_probe.scopes;
@@ -1246,6 +1311,9 @@ pub fn build_grep_request_for_scope(o: &GrepOpts, scope: Option<&Path>) -> (Valu
         req["token_budget"] = o.token_budget.unwrap_or(AGENT_TOKEN_BUDGET).into();
         req["max_files"] = o.limit.unwrap_or(AGENT_MAX_FILES).into();
         req["max_matches_per_file"] = o.per_file.unwrap_or(AGENT_PER_FILE).into();
+        if o.per_file.is_none() && !o.quiet {
+            req["per_file_auto"] = true.into();
+        }
         req["max_line_chars"] = o.max_columns.unwrap_or(AGENT_LINE_CHARS).into();
         req["heatmap"] = HEATMAP_DIRS.into();
         if crate::epistemic_cert::is_enabled() {
@@ -1691,7 +1759,7 @@ pub(crate) fn micro_source(base: &Path, tuple: &Value) -> Option<(Vec<String>, V
 
 /// The letters and digits of `text`, with `\xHH` control escapes dropped: compares a reported
 /// (clipped, escaped, trimmed) line with the file line it came from.
-fn letters_and_digits(text: &str) -> String {
+pub(crate) fn letters_and_digits(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -2145,7 +2213,7 @@ pub(crate) fn helper_scope(
     Ok(ScopeOutcome::Reply(reply))
 }
 
-fn execute_scope_query(
+pub(crate) fn execute_scope_query(
     client: &mut Option<client::HelperClient>,
     opts: &mut GrepOpts,
     scope: &Path,
@@ -2317,7 +2385,62 @@ pub fn run_grep_with_client(
     } else {
         shared_client
     };
-    crate::idiom_absorb::resolve_pending_scopes(client, &mut opts)?;
+    let mut skipped_scopes: Vec<String> = Vec::new();
+    if opts.pending_scopes.iter().any(|p| p.basename.is_empty()) {
+        let all_pending = std::mem::take(&mut opts.pending_scopes);
+        for item in all_pending {
+            if item.basename.is_empty() {
+                skipped_scopes.push(item.raw);
+            } else {
+                opts.pending_scopes.push(item);
+            }
+        }
+    }
+    let total_requested_scopes =
+        opts.scopes.len() + opts.pending_scopes.len() + skipped_scopes.len();
+    if total_requested_scopes >= 2 && !opts.pending_scopes.is_empty() {
+        let pending = std::mem::take(&mut opts.pending_scopes);
+        let mut first_missing_err: Option<String> = None;
+        for item in pending {
+            let raw_name = item.raw.clone();
+            opts.pending_scopes.push(item);
+            match crate::idiom_absorb::resolve_pending_scopes(client, &mut opts) {
+                Ok(()) => {}
+                Err(e)
+                    if e.contains("no file named") || e.contains("No such file or directory") =>
+                {
+                    skipped_scopes.push(raw_name);
+                    if first_missing_err.is_none() {
+                        first_missing_err = Some(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if opts.scopes.is_empty() {
+            return Err(first_missing_err.unwrap_or_else(|| {
+                let miss = skipped_scopes.first().map_or("", String::as_str);
+                format!("cannot read '{miss}': No such file or directory")
+            }));
+        }
+    } else {
+        crate::idiom_absorb::resolve_pending_scopes(client, &mut opts)?;
+        if opts.scopes.is_empty() && !skipped_scopes.is_empty() {
+            let miss = &skipped_scopes[0];
+            return Err(format!("cannot read '{miss}': No such file or directory"));
+        }
+    }
+    if !skipped_scopes.is_empty() && !opts.quiet {
+        if opts.agent && opts.toon && !opts.json {
+            writeln!(out, "# warn_missing: {}", skipped_scopes.join(" "))
+                .map_err(|e| e.to_string())?;
+        } else if human {
+            eprintln!(
+                "{prog}: warning: skipped missing path(s): {}",
+                skipped_scopes.join(", ")
+            );
+        }
+    }
     let file_slice = is_empty_pattern_file_slice(&opts);
     let dir_slice = is_empty_pattern_dir_slice(&opts);
     if opts.patterns.iter().any(String::is_empty)
@@ -2328,6 +2451,20 @@ pub fn run_grep_with_client(
     let mut any_match = dir_slice;
     let mut totals = StatsTotals::default();
     let scopes = opts.scopes.clone();
+    if opts.agent
+        && opts.toon
+        && !opts.json
+        && !opts.quiet
+        && opts.output != Output::Count
+        && scopes.len() > 1
+        && !file_slice
+        && !dir_slice
+        && opts.file_ranges.is_empty()
+    {
+        return crate::multi_scope::run_unified_multi_scope_grep(
+            prog, opts, &scopes, out, is_tty, client,
+        );
+    }
     let scope_bytes =
         if !file_slice && !dir_slice && opts.output == Output::Count && opts.with_sizes {
             fetch_sizes_for_scopes(client, &scopes, opts.no_wait)
@@ -2401,12 +2538,14 @@ pub fn run_grep_with_client(
         }
         if opts.agent {
             let eff_opts = effective_rescued_opts(&opts, &reply);
+            let line_cap = opts.max_columns.unwrap_or(AGENT_LINE_CHARS) as usize;
             if !local_slice {
                 crate::branch_quota::apply(&eff_opts, scope, &mut reply, |sub_opts| {
                     let mut sub = sub_opts.clone();
                     execute_scope_query(client, &mut sub, scope, prog, false)
                         .map(|(sub_reply, _)| sub_reply)
                 })?;
+                crate::context_enrich::promote_pascal_sites(&mut reply, &eff_opts, line_cap);
                 crate::sym_fusion::bucket_and_fold(&eff_opts, scope, &mut reply, |sub_opts| {
                     let mut sub = sub_opts.clone();
                     execute_scope_query(client, &mut sub, scope, prog, false)
@@ -2414,9 +2553,9 @@ pub fn run_grep_with_client(
                 })?;
             }
             totals.add(&reply);
-            let line_cap = opts.max_columns.unwrap_or(AGENT_LINE_CHARS) as usize;
             if !local_slice && wants_micro_context(&opts) {
                 crate::xray_context::add_xray_context(&mut reply, line_cap);
+                crate::context_enrich::enrich_agent_reply(&mut reply, &eff_opts, line_cap);
             }
             if !local_slice {
                 crate::sym_fusion::fuse_callees(&eff_opts, scope, &mut reply, |sub_opts| {
@@ -2892,8 +3031,13 @@ mod tests {
         assert_eq!(req["token_budget"], 1500);
         assert_eq!(req["max_files"], 25);
         assert_eq!(req["max_matches_per_file"], 3);
+        assert_eq!(req["per_file_auto"], true);
         assert_eq!(req["max_line_chars"], 160);
         assert_eq!(req["heatmap"], 8);
+
+        let (req_m, _) = build_grep_request(&parse(&["-a", "-m", "3", "x", &tmp]));
+        assert_eq!(req_m["max_matches_per_file"], 3);
+        assert!(req_m.get("per_file_auto").is_none());
 
         let (req, hidden) = build_grep_request(&parse(&["--hidden", "--binary", "-m", "9", "x"]));
         assert!(hidden && req["show_hidden"] == true);

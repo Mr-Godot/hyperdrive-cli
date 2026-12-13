@@ -21,14 +21,17 @@ const MAX_CALLER_HITS: u64 = 8;
 const CALLER_PER_FILE: u64 = 3;
 const CALLER_LINE_CAP: usize = 140;
 const DECL_WINDOW_PAD: usize = 12;
+const APPEND_EOF_SENTINEL: &str = "\0__HYP_PATCH_APPEND_EOF__\0";
 
 pub const PATCH_HELP: &str = "\
-{PROG} patch - hash/CAS-verified single or multi-file edit + caller check + --verify
+{PROG} patch - CAS/hash-verified single or multi-file edit + --append + --verify
 
 USAGE:
+  {PROG} patch (<FILES...> --old <TEXT> --new <TEXT> [--all])+ [--append <TEXT>] [--verify '<CMD>'] [--rollback-on-fail]
+  {PROG} patch <FILE> --append <TEXT> [--verify '<CMD>']
+  ex: {PROG} patch src/a.rs --old 'old_line' --new 'new_line' --append '#[test] fn t() {}' --verify 'cargo test'
   {PROG} patch <FILE> <L1-L2[@HASH]> --content <TEXT> [--verify [<CMD>]] [--rollback-on-fail]
   {PROG} patch <FILE>:<L1-L2[@HASH]> --content <TEXT>
-  {PROG} patch (<FILES...> --old <TEXT> --new <TEXT> [--all])+ [--verify [<CMD>]] [--rollback-on-fail]
   {PROG} patch --spec <FILE|INLINE> [--verify [<CMD>]] [--rollback-on-fail] [-d DIR]
   printf '...' | {PROG} patch --apply [--verify [<CMD>]] [--rollback-on-fail]
 
@@ -37,6 +40,7 @@ FLAGS:
   -f, --file <PATH>        explicit target file path (useful with repeatable --old/--new groups)
       --old, --find <TEXT> exact anchor substring for flagless-stdin single/multi-file CAS edit
       --new, --with <TEXT> replacement text paired with --old/--find
+      --append <TEXT>      append TEXT cleanly at EOF (combinable with --old/--new and --verify)
       --all                replace every exact --old match in the current group's FILE list
       --spec <FILE|INLINE> JSON, TOON, or unified-diff multi-hunk CAS patch spec
       --apply              read JSON, TOON, or unified-diff multi-hunk CAS patch spec from stdin
@@ -155,6 +159,8 @@ fn is_edit_stop_flag(s: &str) -> bool {
             | "--find"
             | "--new"
             | "--with"
+            | "--append"
+            | "--append-eof"
             | "--all"
             | "--spec"
             | "--apply"
@@ -300,6 +306,8 @@ pub(crate) fn clause_can_end_before_plus(body: &[String]) -> bool {
                 | "--find"
                 | "--new"
                 | "--with"
+                | "--append"
+                | "--append-eof"
                 | "--root"
                 | "--scope"
                 | "-d"
@@ -553,6 +561,38 @@ pub fn parse_patch_args_at(args: &[String], cwd: &Path) -> Result<Option<PatchOp
         Ok(())
     };
 
+    let push_append_val = |val: String,
+                           seen_anchor: &mut bool,
+                           groups: &mut Vec<AnchorGroup>,
+                           files: &mut Vec<String>,
+                           old_o: &mut Option<String>,
+                           new_o: &mut Option<String>,
+                           all_o: &mut bool|
+     -> Result<(), String> {
+        *seen_anchor = true;
+        if old_o.is_some() || new_o.is_some() {
+            flush_group(groups, files, old_o, new_o, all_o)?;
+        }
+        if val.is_empty() {
+            return Err("--append text cannot be empty".into());
+        }
+        let target_files = if files.is_empty() {
+            groups
+                .last()
+                .map(|g| g.files.clone())
+                .ok_or_else(|| "--append requires at least one FILE path".to_owned())?
+        } else {
+            std::mem::take(files)
+        };
+        groups.push(AnchorGroup {
+            files: target_files,
+            old: APPEND_EOF_SENTINEL.to_owned(),
+            new: val,
+            replace_all: false,
+        });
+        Ok(())
+    };
+
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -610,6 +650,15 @@ pub fn parse_patch_args_at(args: &[String], cwd: &Path) -> Result<Option<PatchOp
                     &mut cur_new,
                     &mut cur_all,
                 )?,
+                "append" | "append-eof" => push_append_val(
+                    val.to_owned(),
+                    &mut seen_anchor,
+                    &mut groups,
+                    &mut cur_files,
+                    &mut cur_old,
+                    &mut cur_new,
+                    &mut cur_all,
+                )?,
                 "spec" => spec = Some(val.to_owned()),
                 "verify" | "test" => {
                     let c = (!val.trim().is_empty()).then(|| val.to_owned());
@@ -656,6 +705,18 @@ pub fn parse_patch_args_at(args: &[String], cwd: &Path) -> Result<Option<PatchOp
             "--new" | "--with" => {
                 let val = next_val(&mut i, arg)?;
                 push_new_val(
+                    val,
+                    &mut seen_anchor,
+                    &mut groups,
+                    &mut cur_files,
+                    &mut cur_old,
+                    &mut cur_new,
+                    &mut cur_all,
+                )?;
+            }
+            "--append" | "--append-eof" => {
+                let val = next_val(&mut i, arg)?;
+                push_append_val(
                     val,
                     &mut seen_anchor,
                     &mut groups,
@@ -2455,6 +2516,21 @@ fn parse_json_hunks(raw: &str) -> Result<Vec<HunkSpec>, String> {
             {
                 exp = Some(rh.clone());
             }
+            if let Some(app) = item.get("append").and_then(Value::as_str) {
+                if app.is_empty() {
+                    return Err(format!("hunk #{idx} 'append' text cannot be empty"));
+                }
+                return Ok(HunkSpec {
+                    path: path.to_owned(),
+                    old: APPEND_EOF_SENTINEL.to_owned(),
+                    new: app.to_owned(),
+                    expected_sha16: exp,
+                    hint_line: None,
+                    strip_ab_prefix: false,
+                    range: None,
+                    replace_all: false,
+                });
+            }
             if let Some(old) = old_opt {
                 let new = new_opt.ok_or_else(|| format!("hunk #{idx} missing string 'new'"))?;
                 return Ok(HunkSpec {
@@ -2753,7 +2829,7 @@ fn normalize_hunk_eol(buf: &str, text: &str) -> String {
     }
 }
 
-fn nearest_line_hint(buf: &str, old: &str) -> String {
+fn nearest_line_with_index(buf: &str, old: &str) -> (String, Option<usize>) {
     let lines: Vec<&str> = buf.lines().collect();
     let mut probes: Vec<&str> = old
         .lines()
@@ -2761,7 +2837,7 @@ fn nearest_line_hint(buf: &str, old: &str) -> String {
         .filter(|l| !l.is_empty())
         .collect();
     if probes.is_empty() {
-        return "0 matches".into();
+        return ("0 matches".into(), None);
     }
     probes.sort_by_key(|l| std::cmp::Reverse(l.len()));
     for probe in &probes {
@@ -2770,7 +2846,11 @@ fn nearest_line_hint(buf: &str, old: &str) -> String {
             .enumerate()
             .find(|(_, l)| l.trim() == *probe || l.contains(*probe))
         {
-            return format!("0 matches; nearest L{}: '{}'", idx + 1, line.trim());
+            let red = crate::slice::redact_secret_line(line.trim());
+            return (
+                format!("0 matches; nearest L{}: '{red}'", idx + 1),
+                Some(idx + 1),
+            );
         }
     }
     let toks: Vec<&str> = probes
@@ -2785,9 +2865,13 @@ fn nearest_line_hint(buf: &str, old: &str) -> String {
         .max_by_key(|x| x.2)
         && score > 0
     {
-        return format!("0 matches; nearest L{}: '{}'", idx + 1, line.trim());
+        let red = crate::slice::redact_secret_line(line.trim());
+        return (
+            format!("0 matches; nearest L{}: '{red}'", idx + 1),
+            Some(idx + 1),
+        );
     }
-    "0 matches".into()
+    ("0 matches".into(), None)
 }
 
 fn resolve_target_in_root(
@@ -2862,15 +2946,16 @@ fn actual_lines_hint(buf: &str, hint_line: Option<usize>) -> String {
     if lines.is_empty() {
         return String::new();
     }
-    let lo = hl.saturating_sub(2).max(1);
-    let hi = (hl + 2).min(lines.len());
+    let lo = hl.saturating_sub(3).max(1);
+    let hi = (hl + 3).min(lines.len());
     let mut s = format!("; actual L{lo}-L{hi}: ");
     for ln in lo..=hi {
         if ln > lo {
             s.push_str(" | ");
         }
-        s.push_str(&format!("{ln}:{}", lines[ln - 1].trim()));
-        if s.len() >= 220 {
+        let red = crate::slice::redact_secret_line(lines[ln - 1].trim());
+        s.push_str(&format!("{ln}:{red}"));
+        if s.len() >= 340 {
             break;
         }
     }
@@ -3224,6 +3309,129 @@ fn try_unique_trimmed_cas(
     Ok(Some((win_start, win_end, adjusted.join(eol))))
 }
 
+fn try_unique_nonblank_trimmed_cas(
+    canon: &Path,
+    cur_text: &str,
+    old_n: &str,
+    new_n: &str,
+) -> Option<(usize, usize, String)> {
+    if is_indent_sensitive_file(canon) {
+        return None;
+    }
+    let old_lines = split_trimmed_lines(old_n);
+    let nonblank_old: Vec<(usize, &str)> = old_lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            let t = l.trim();
+            (!t.is_empty()).then_some((i, t))
+        })
+        .collect();
+    if nonblank_old.len() < 2 {
+        return None;
+    }
+
+    let mut disk: Vec<(usize, usize, usize, &str, &str)> = Vec::new();
+    let bytes = cur_text.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let nl = bytes[pos..].iter().position(|&b| b == b'\n');
+        let (end_excl, end_incl) = match nl {
+            Some(off) => {
+                let lf = pos + off;
+                let ee = if lf > pos && bytes[lf - 1] == b'\r' {
+                    lf - 1
+                } else {
+                    lf
+                };
+                (ee, lf + 1)
+            }
+            None => (bytes.len(), bytes.len()),
+        };
+        let raw = &cur_text[pos..end_excl];
+        disk.push((pos, end_excl, end_incl, raw, raw.trim()));
+        pos = end_incl;
+    }
+
+    let mut matched: Option<(usize, usize)> = None;
+    for start_d in 0..disk.len() {
+        if disk[start_d].4 != nonblank_old[0].1 {
+            continue;
+        }
+        let mut d_idx = start_d;
+        let mut ok = true;
+        for &(_, want) in &nonblank_old[1..] {
+            let mut blanks = 0usize;
+            loop {
+                d_idx += 1;
+                if d_idx >= disk.len() {
+                    ok = false;
+                    break;
+                }
+                if disk[d_idx].4.is_empty() {
+                    blanks += 1;
+                    if blanks > 2 {
+                        ok = false;
+                        break;
+                    }
+                    continue;
+                }
+                if disk[d_idx].4 != want {
+                    ok = false;
+                }
+                break;
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some((start_d, d_idx));
+        }
+    }
+
+    let (w_first, w_last) = matched?;
+    let win_start = disk[w_first].0;
+    let win_end = disk[w_last].1;
+    if new_n.is_empty() {
+        return Some((win_start, disk[w_last].2, String::new()));
+    }
+    let eol = if cur_text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let new_lines = split_trimmed_lines(new_n);
+    let old_base = old_lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| leading_hws(l))
+        .min_by_key(|ws| ws.len())
+        .unwrap_or("");
+    let disk_base = disk[w_first..=w_last]
+        .iter()
+        .filter(|r| !r.4.is_empty())
+        .map(|r| leading_hws(r.3))
+        .min_by_key(|ws| ws.len())
+        .unwrap_or("");
+    let adjusted: Vec<String> = new_lines
+        .iter()
+        .map(|&line| {
+            if line.trim().is_empty() {
+                String::new()
+            } else if let Some(rest) = line.strip_prefix(old_base) {
+                format!("{disk_base}{rest}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect();
+    Some((win_start, win_end, adjusted.join(eol)))
+}
+
 fn apply_anchor_replace_all(
     cur_text: &str,
     old_n: &str,
@@ -3315,6 +3523,50 @@ fn stage_all_hunks(
     for (canon, hunk) in anchor_hunks {
         let (rel, orig_bytes, _, cur_text, spans, all_already, indent_norm, dry_hash) =
             files.get_mut(&canon).unwrap();
+        if hunk.old == APPEND_EOF_SENTINEL {
+            let eol = if cur_text.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let app_n = normalize_hunk_eol(cur_text, &hunk.new);
+            let app_trimmed = app_n.trim_end_matches(['\r', '\n']);
+            if !app_trimmed.is_empty()
+                && cur_text
+                    .trim_end_matches(['\r', '\n'])
+                    .ends_with(app_trimmed)
+            {
+                let total = cur_text.lines().count().max(1);
+                let app_cnt = app_trimmed.lines().count().max(1);
+                spans.push((total.saturating_sub(app_cnt - 1).max(1), total));
+                continue;
+            }
+            *all_already = false;
+            if cur_text.is_empty() {
+                let mut next = app_trimmed.to_owned();
+                next.push_str(eol);
+                let end_line = next.lines().count().max(1);
+                *cur_text = next;
+                spans.push((1, end_line));
+            } else {
+                let had_trailing_nl = cur_text.ends_with('\n');
+                if !had_trailing_nl {
+                    cur_text.push_str(eol);
+                }
+                let start_line = cur_text.matches('\n').count() + 1;
+                cur_text.push_str(app_trimmed);
+                if had_trailing_nl || hunk.new.ends_with('\n') {
+                    cur_text.push_str(eol);
+                }
+                let end_line = cur_text
+                    .trim_end_matches(['\r', '\n'])
+                    .matches('\n')
+                    .count()
+                    + 1;
+                spans.push((start_line, end_line.max(start_line)));
+            }
+            continue;
+        }
         if let Some(exp) = &hunk.expected_sha16 {
             let got_sha16 = sha256_hex16(orig_bytes);
             let old_norm = normalize_hunk_eol(cur_text, &hunk.old);
@@ -3364,15 +3616,22 @@ fn stage_all_hunks(
                 false,
                 false,
             ))
-        } else if !hunk.replace_all
-            && hunk.expected_sha16.is_none()
-            && matches.is_empty()
-            && let Some((w_start, w_end, rep_text)) =
+        } else if !hunk.replace_all && hunk.expected_sha16.is_none() && matches.is_empty() {
+            if let Some((w_start, w_end, rep_text)) =
                 try_unique_trimmed_cas(&canon, rel, cur_text, &old_n, &new_n)?
-        {
-            let old_nl = cur_text[w_start..w_end].matches('\n').count();
-            let already = cur_text[w_start..w_end] == rep_text;
-            Some((w_start, w_end, rep_text, old_nl, already, true))
+            {
+                let old_nl = cur_text[w_start..w_end].matches('\n').count();
+                let already = cur_text[w_start..w_end] == rep_text;
+                Some((w_start, w_end, rep_text, old_nl, already, true))
+            } else if let Some((w_start, w_end, rep_text)) =
+                try_unique_nonblank_trimmed_cas(&canon, cur_text, &old_n, &new_n)
+            {
+                let old_nl = cur_text[w_start..w_end].matches('\n').count();
+                let already = cur_text[w_start..w_end] == rep_text;
+                Some((w_start, w_end, rep_text, old_nl, already, true))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -3398,10 +3657,10 @@ fn stage_all_hunks(
                         continue;
                     }
                 }
+                let (near_msg, inferred_hl) = nearest_line_with_index(cur_text, &hunk.old);
                 return Err(format!(
-                    "hunk '{rel}' failed CAS ({}{})",
-                    nearest_line_hint(cur_text, &hunk.old),
-                    actual_lines_hint(cur_text, hunk.hint_line)
+                    "hunk '{rel}' failed CAS ({near_msg}{})",
+                    actual_lines_hint(cur_text, hunk.hint_line.or(inferred_hl))
                 ));
             }
             let lines: Vec<String> = matches
@@ -3678,6 +3937,44 @@ fn execute_staged_transaction(
                 .map(|(rh, sh)| (s.rel.as_str(), rh.as_str(), sh.as_str()))
         })
         .collect();
+    let written_receipts: Vec<(String, String, String, usize, Option<String>)> =
+        if !opts.dry_run && !all_already_applied && (1..=5).contains(&staged.len()) {
+            staged
+                .iter()
+                .filter(|s| !classify_sensitive_file(&s.canon))
+                .map(|s| {
+                    let (new_lines, _, _) = split_file_lines(&s.new_text);
+                    let hash8 = range_hash(&new_lines);
+                    let total_lines = new_lines.len();
+                    let mut span_parts: Vec<String> = s
+                        .new_spans
+                        .iter()
+                        .take(4)
+                        .map(|&(a, b)| {
+                            if a == b {
+                                format!("L{a}")
+                            } else {
+                                format!("L{a}-L{b}")
+                            }
+                        })
+                        .collect();
+                    if s.new_spans.len() > 4 {
+                        span_parts.push(format!("+{}", s.new_spans.len() - 4));
+                    }
+                    let (clean_rel, _) = sanitize_line(&s.rel);
+                    let pkg = nearest_cargo_package(&s.canon, canon_root);
+                    (
+                        clean_rel.into_owned(),
+                        hash8,
+                        span_parts.join(","),
+                        total_lines,
+                        pkg,
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
     if opts.agent && opts.toon && !opts.json {
         writeln!(
             out,
@@ -3697,6 +3994,24 @@ fn execute_staged_transaction(
             if opts.dry_run { " dry_run" } else { "" }
         )
         .map_err(|e| e.to_string())?;
+        if !written_receipts.is_empty() {
+            let items: Vec<String> = written_receipts
+                .iter()
+                .map(|(rel, h8, spans, total, pkg)| {
+                    let mut entry = if spans.is_empty() {
+                        format!("{rel}@{h8} lines={total}")
+                    } else {
+                        format!("{rel}@{h8} {spans} lines={total}")
+                    };
+                    if let Some(pkg) = pkg {
+                        entry.push_str(" pkg=");
+                        entry.push_str(pkg);
+                    }
+                    entry
+                })
+                .collect();
+            writeln!(out, "# written: {}", items.join(", ")).map_err(|e| e.to_string())?;
+        }
         for (rel, rh, sh) in &dry_hashes {
             let (clean_rel, _) = sanitize_line(rel);
             writeln!(out, "# hash {clean_rel} @{rh} sha16={sh}").map_err(|e| e.to_string())?;
@@ -3715,6 +4030,25 @@ fn execute_staged_transaction(
             "callers": callers.iter().map(|c| json!([c.path, c.line, c.text])).collect::<Vec<_>>(),
             "warnings": warnings,
         });
+        if !written_receipts.is_empty() {
+            val["written"] = Value::Array(
+                written_receipts
+                    .iter()
+                    .map(|(rel, h8, spans, total, pkg)| {
+                        let mut item = json!({
+                            "path": rel,
+                            "hash": h8,
+                            "spans": spans,
+                            "lines": total,
+                        });
+                        if let Some(pkg) = pkg {
+                            item["pkg"] = Value::String(pkg.clone());
+                        }
+                        item
+                    })
+                    .collect(),
+            );
+        }
         if any_indent_norm {
             val["cas"] = "indent_normalized".into();
         }
@@ -3731,6 +4065,77 @@ fn execute_staged_transaction(
     }
     out.flush().map_err(|e| e.to_string())?;
     Ok(0)
+}
+
+fn parse_cargo_package_name(raw: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            let hdr = trimmed.split('#').next().unwrap_or("").trim();
+            in_package = hdr == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if k.trim() != "name" {
+            continue;
+        }
+        let v = v.trim();
+        let name = if let Some(rest) = v.strip_prefix('"') {
+            rest.split_once('"').map(|(n, _)| n)
+        } else if let Some(rest) = v.strip_prefix('\'') {
+            rest.split_once('\'').map(|(n, _)| n)
+        } else {
+            None
+        }?;
+        if !name.is_empty()
+            && name.len() <= 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
+
+fn nearest_cargo_package(canon_file: &Path, canon_root: &Path) -> Option<String> {
+    if !canon_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
+    {
+        return None;
+    }
+    let mut cur = canon_file.parent()?;
+    for _ in 0..4 {
+        if !cur.starts_with(canon_root) {
+            break;
+        }
+        let manifest = cur.join("Cargo.toml");
+        if let Ok(meta) = fs::metadata(&manifest)
+            && meta.is_file()
+            && meta.len() <= 262_144
+            && let Ok(raw) = fs::read_to_string(&manifest)
+            && let Some(pkg) = parse_cargo_package_name(&raw)
+        {
+            return Some(pkg);
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    None
 }
 
 fn single_patch_path_checked(opts: &PatchOpts, canon_root: &Path) -> Result<String, String> {
@@ -4107,5 +4512,26 @@ mod tests {
         if let Some(root) = tmp.ancestors().last() {
             assert!(is_transient_system_boundary(root));
         }
+    }
+
+    #[test]
+    fn parses_nearest_cargo_package_name_only_under_package_section() {
+        let virtual_ws = "[workspace]\nmembers = [\"crates/*\"]\n";
+        assert_eq!(parse_cargo_package_name(virtual_ws), None);
+
+        let crate_toml = concat!(
+            "# comment\n",
+            "[[bin]]\n",
+            "name = \"not-the-pkg\"\n",
+            "[package] # header comment\n",
+            "version = \"0.1.0\"\n",
+            "name = \"hyperdrive-linux\" # inline\n",
+            "[dependencies]\n",
+            "name = \"dep-name\"\n",
+        );
+        assert_eq!(
+            parse_cargo_package_name(crate_toml).as_deref(),
+            Some("hyperdrive-linux")
+        );
     }
 }

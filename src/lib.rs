@@ -3,11 +3,13 @@ mod branch_quota;
 pub mod brief;
 pub mod client;
 pub mod compound;
+pub mod context_enrich;
 pub mod epistemic_cert;
 mod format;
 mod grep;
 mod idiom_absorb;
 pub mod impact;
+mod multi_scope;
 pub mod pack;
 pub mod patch_check;
 pub mod patch_verify;
@@ -66,6 +68,8 @@ pub(crate) struct SearchOpts {
     positionals: Vec<String>,
     cwd: Option<PathBuf>,
     scope: Option<PathBuf>,
+    extra_scopes: Vec<PathBuf>,
+    is_files: bool,
     use_cwd: bool,
     exts: Vec<String>,
     kind: Option<&'static str>,
@@ -94,6 +98,32 @@ pub(crate) struct SearchOpts {
     toon: bool,
     include_artifacts: bool,
     no_wait: bool,
+}
+
+impl SearchOpts {
+    pub(crate) fn push_scope(&mut self, dir: PathBuf) {
+        if self.scope.as_ref() == Some(&dir) || self.extra_scopes.contains(&dir) {
+            return;
+        }
+        if self.scope.is_none() {
+            self.scope = Some(dir);
+        } else {
+            self.extra_scopes.push(dir);
+        }
+    }
+
+    pub(crate) fn all_scopes(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Some(s) = &self.scope {
+            out.push(s.clone());
+        }
+        for s in &self.extra_scopes {
+            if !out.contains(s) {
+                out.push(s.clone());
+            }
+        }
+        out
+    }
 }
 
 pub(crate) enum CommandMode {
@@ -263,9 +293,9 @@ const AGENT_HELP: &str = "\
 {PROG} g 'A|B' [DIR..] [-.]  grep; a|b is regex, -. dotfiles
 {PROG} g -w SYM -e rs DIR   whole word, .rs only
 {PROG} g -c PAT DIR..       exact counts per dir
-{PROG} sizes -b DIR..       exact bytes (batch: ... + sizes ...)
-{PROG} QUERY [DIR]          find by name
---human: text out. --help-full";
+{PROG} sizes -b DIR..       exact bytes (batch: c1 + c2, not &&/|)
+{PROG} QUERY [DIR]|slice f1#S f2:a-b|patch .. --verify CMD
+--help-full";
 
 pub(crate) fn agent_help(prog: &str) -> String {
     AGENT_HELP.replace("{PROG}", prog)
@@ -502,16 +532,16 @@ fn build_grep_opts_from_find(
     fallback_cwd: &Path,
     bounded_escalation: bool,
 ) -> grep::GrepOpts {
-    let (scopes, explicit_scopes) = match &opts.scope {
-        Some(sc) => (vec![sc.clone()], true),
-        None => {
-            let dir = opts
-                .cwd
-                .clone()
-                .or_else(|| canonical_dir_at(fallback_cwd, ".").ok())
-                .unwrap_or_else(|| fallback_cwd.to_path_buf());
-            (vec![dir], false)
-        }
+    let all_scopes = opts.all_scopes();
+    let (scopes, explicit_scopes) = if !all_scopes.is_empty() {
+        (all_scopes, true)
+    } else {
+        let dir = opts
+            .cwd
+            .clone()
+            .or_else(|| canonical_dir_at(fallback_cwd, ".").ok())
+            .unwrap_or_else(|| fallback_cwd.to_path_buf());
+        (vec![dir], false)
     };
     let mut mode = "literal";
     let mut explicit_mode = false;
@@ -559,7 +589,7 @@ fn build_grep_opts_from_find(
 /// Routes bare auto-agent declaration queries (`pub trait Foo`, `fn bar`, `struct Baz`, ...)
 /// directly to `CommandMode::Grep` before filename `Find` runs.
 fn try_decl_grep_from_find(opts: &SearchOpts, cwd: &Path) -> Option<grep::GrepOpts> {
-    if has_find_only_filters(opts) || opts.positionals.len() < 2 {
+    if opts.is_files || has_find_only_filters(opts) || opts.positionals.len() < 2 {
         return None;
     }
     let head = opts.positionals[0].as_str();
@@ -587,8 +617,10 @@ fn try_auto_slice_from_find(opts: &SearchOpts, cwd: &Path) -> Option<slice::Slic
 }
 
 fn try_auto_slice_from_find_in(opts: &SearchOpts, scope_dir: &Path) -> Option<slice::SliceOpts> {
-    if opts.positionals.len() != 1
+    if opts.is_files
+        || opts.positionals.len() != 1
         || opts.scope.is_some()
+        || !opts.extra_scopes.is_empty()
         || opts.use_cwd
         || !opts.exts.is_empty()
         || has_find_only_filters(opts)
@@ -998,6 +1030,15 @@ pub(crate) fn resolve_at(cwd: &Path, raw: &str) -> PathBuf {
     }
 }
 
+pub(crate) fn canonical_path_at(cwd: &Path, raw: &str) -> Result<PathBuf, String> {
+    let path = resolve_at(cwd, raw);
+    let resolved = client::strip_verbatim_prefix(
+        fs::canonicalize(&path)
+            .map_err(|e| format!("cannot resolve path '{}': {e}", path.display()))?,
+    );
+    Ok(resolved)
+}
+
 pub(crate) fn canonical_dir_at(cwd: &Path, raw: &str) -> Result<PathBuf, String> {
     let path = resolve_at(cwd, raw);
     let resolved = client::strip_verbatim_prefix(
@@ -1020,7 +1061,7 @@ pub(crate) fn canonical_dir(raw: &str) -> Result<PathBuf, String> {
 pub(crate) fn subcmd_usage(subcmd: &str) -> Option<&'static str> {
     Some(match subcmd {
         "patch" => {
-            "usage: hyp patch (<F..> --old A --new B)+|<F> L1-L2 --content C|--spec JSON [--verify CMD] [--rollback-on-fail]\nex: hyp patch --spec '[{\"path\":\"a.py\",\"old\":\"x\",\"new\":\"y\"}]' --verify pytest"
+            "usage: hyp patch (<F..> --old A --new B)+ [--append T]|F a-b --content C|--spec J [--verify C] [--rollback-on-fail]\nex: hyp patch --spec '[{\"path\":\"a.py\",\"old\":\"x\",\"new\":\"y\"}]' --verify ct"
         }
         "slice" => {
             "usage: hyp slice <PATH:L1-L2|PATH:L|PATH#Sym|#Sym>... [-b TOK] [--sig] [-d DIR]\nex: hyp slice src/lib.rs#parse_args src/foo.rs:10-40 -b 1200"
@@ -1054,6 +1095,9 @@ pub(crate) fn subcmd_usage(subcmd: &str) -> Option<&'static str> {
         }
         "grep" | "g" => {
             "usage: hyp g <PATTERN> [PATH...] [-c|-l|-i|-w|-F|-.] [-e EXT] [-g GLOB] [-C N]\nex: hyp g \"fn parse\" src/ -e rs"
+        }
+        "files" => {
+            "usage: hyp files [QUERY...] [DIR...] [-e EXT] [-g GLOB] [-t f|d|l] [-n LIMIT] [-.]\nex: hyp files -e rs crates apps"
         }
         "savings" => {
             "usage: hyp savings [--quota|--dollars|--json|--reset]\nex: hyp savings --quota --dollars"
@@ -1169,6 +1213,12 @@ pub(crate) fn parse_args_at(args: &[String], cwd: &Path) -> Result<CommandMode, 
             );
         }
         "blast" => {
+            if let Some(res) = blast::try_slice_fallback_from_blast_args(&args[1..], cwd) {
+                return Ok(match res.map_err(|e| with_subcmd_usage("slice", e))? {
+                    None => CommandMode::SliceHelp,
+                    Some(opts) => CommandMode::Slice(opts),
+                });
+            }
             return Ok(
                 match blast::parse_blast_args_at(&args[1..], cwd)
                     .map_err(|e| with_subcmd_usage("blast", e))?
@@ -1199,6 +1249,16 @@ pub(crate) fn parse_args_at(args: &[String], cwd: &Path) -> Result<CommandMode, 
             );
         }
         "slice" => {
+            return Ok(
+                match slice::parse_slice_args_at(&args[1..], cwd)
+                    .map_err(|e| with_subcmd_usage("slice", e))?
+                {
+                    None => CommandMode::SliceHelp,
+                    Some(opts) => CommandMode::Slice(opts),
+                },
+            );
+        }
+        "FILE" | "file" | "read" if args.len() >= 2 => {
             return Ok(
                 match slice::parse_slice_args_at(&args[1..], cwd)
                     .map_err(|e| with_subcmd_usage("slice", e))?
@@ -1312,6 +1372,16 @@ pub(crate) fn parse_args_at(args: &[String], cwd: &Path) -> Result<CommandMode, 
                 None => CommandMode::Help,
                 Some(opts) => CommandMode::Recent(opts),
             });
+        }
+        "files" => {
+            return Ok(
+                match parse_search_opts_at_mode(&args[1..], false, true, cwd)
+                    .map_err(|e| with_subcmd_usage("files", e))?
+                {
+                    None => CommandMode::Help,
+                    Some(opts) => CommandMode::Find(opts),
+                },
+            );
         }
         _ => {}
     }
@@ -1654,7 +1724,10 @@ fn parse_sizes_subcommand_at(args: &[String], cwd: &Path) -> Result<CommandMode,
         paths.push(canonical_dir_at(cwd, ".")?);
     } else {
         for raw in raw_paths {
-            paths.push(canonical_dir_at(cwd, raw)?);
+            let canon = canonical_path_at(cwd, raw)?;
+            if !paths.contains(&canon) {
+                paths.push(canon);
+            }
         }
     }
     Ok(CommandMode::Sizes {
@@ -1686,7 +1759,19 @@ pub(crate) fn parse_search_opts_at(
     is_recent: bool,
     cwd: &Path,
 ) -> Result<Option<SearchOpts>, String> {
-    let mut opts = SearchOpts::default();
+    parse_search_opts_at_mode(args, is_recent, false, cwd)
+}
+
+fn parse_search_opts_at_mode(
+    args: &[String],
+    is_recent: bool,
+    is_files: bool,
+    cwd: &Path,
+) -> Result<Option<SearchOpts>, String> {
+    let mut opts = SearchOpts {
+        is_files,
+        ..SearchOpts::default()
+    };
     let mut i = 0;
     let mut after_ddash = false;
 
@@ -1755,7 +1840,7 @@ pub(crate) fn parse_search_opts_at(
             "-c" | "--cwd" => opts.use_cwd = true,
             "-d" | "--dir" | "--scope" | "--search-path" => {
                 let val = next_val(&mut i, arg)?;
-                opts.scope = Some(canonical_dir_at(cwd, &val)?);
+                opts.push_scope(canonical_dir_at(cwd, &val)?);
             }
             "-l" | "-n" | "--limit" | "--max-results" => {
                 opts.limit = Some(parse_limit(&next_val(&mut i, arg)?)?);
@@ -1809,15 +1894,42 @@ pub(crate) fn parse_search_opts_at(
         || opts.mtime_min.is_some()
         || opts.mtime_max.is_some();
 
-    // Resolve trailing `[SCOPE]` positional if `--scope` / `--cwd` was not already provided.
-    if opts.scope.is_none() && !opts.positionals.is_empty() {
-        let last_is_dir = resolve_at(cwd, opts.positionals.last().unwrap()).is_dir();
-        if last_is_dir
-            && (opts.positionals.len() >= 2
-                || (opts.positionals.len() == 1 && (is_recent || has_named_filter)))
-        {
-            let last = opts.positionals.pop().unwrap();
-            opts.scope = Some(canonical_dir_at(cwd, &last)?);
+    // Resolve trailing `[SCOPE...]` positionals (existing directories) into one or more scopes.
+    let mut trailing_dirs: Vec<PathBuf> = Vec::new();
+    let allow_pop_last = is_recent || is_files || has_named_filter;
+    let can_pop_trailing = allow_pop_last || opts.scope.is_none();
+    while can_pop_trailing && !opts.positionals.is_empty() {
+        let can_pop = if opts.positionals.len() >= 2 {
+            true
+        } else {
+            allow_pop_last
+        };
+        if !can_pop {
+            break;
+        }
+        let last = opts.positionals.last().unwrap();
+        if !resolve_at(cwd, last).is_dir() {
+            break;
+        }
+        let popped = opts.positionals.pop().unwrap();
+        trailing_dirs.push(canonical_dir_at(cwd, &popped)?);
+    }
+    trailing_dirs.reverse();
+    for dir in trailing_dirs {
+        opts.push_scope(dir);
+    }
+    if opts.all_scopes().len() > 16 {
+        return Err(format!(
+            "too many path arguments: {} (max 16)",
+            opts.all_scopes().len()
+        ));
+    }
+    if is_files {
+        if opts.scope.is_none() {
+            opts.scope = Some(canonical_dir_at(cwd, ".")?);
+        }
+        if opts.kind.is_none() {
+            opts.kind = Some("file");
         }
     }
 
@@ -1887,6 +1999,7 @@ fn build_find_or_recent_request(
         })
     };
 
+    let has_query = !q.is_empty() || !words.is_empty();
     if !q.is_empty() {
         req["q"] = q.into();
     }
@@ -1905,11 +2018,38 @@ fn build_find_or_recent_request(
     if !opts.name_is.is_empty() {
         req["name_is"] = opts.name_is.clone().into();
     }
-    if !opts.globs.is_empty() {
-        req["globs"] = opts.globs.clone().into();
+    let has_positive_filter = has_query
+        || !opts.exts.is_empty()
+        || !opts.globs.is_empty()
+        || !opts.name_is.is_empty()
+        || opts.prefix.is_some()
+        || opts.suffix.is_some()
+        || opts.size_min.is_some()
+        || opts.size_max.is_some()
+        || opts.mtime_min.is_some()
+        || opts.mtime_max.is_some();
+
+    let mut globs = opts.globs.clone();
+    if opts.is_files && !is_recent && !has_positive_filter {
+        globs.push("*".to_owned());
     }
-    if !opts.not_globs.is_empty() {
-        req["not_globs"] = opts.not_globs.clone().into();
+    let mut not_globs = opts.not_globs.clone();
+    if opts.agent
+        && !opts.include_artifacts
+        && let Some(scope_dir) = opts.scope.as_deref()
+    {
+        for ng in multi_scope::cachedir_tag_not_globs(scope_dir) {
+            if !not_globs.contains(&ng) {
+                not_globs.push(ng);
+            }
+        }
+    }
+
+    if !globs.is_empty() {
+        req["globs"] = globs.into();
+    }
+    if !not_globs.is_empty() {
+        req["not_globs"] = not_globs.into();
     }
     if opts.exts.len() == 1 {
         req["ext"] = opts.exts[0].clone().into();
@@ -2225,6 +2365,14 @@ fn eval_to_writer(
             dest.flush().map_err(|e| (err_code, e.to_string()))?;
             return Ok(0);
         }
+        if !help_full
+            && matches!(mode, CommandMode::PatchHelp)
+            && let Some(card) = subcmd_usage("patch")
+        {
+            writeln!(dest, "{card}").map_err(|e| (err_code, e.to_string()))?;
+            dest.flush().map_err(|e| (err_code, e.to_string()))?;
+            return Ok(0);
+        }
         apply_auto_agent_at(&mut mode, ctx.cwd);
     }
     apply_toon_format(
@@ -2412,15 +2560,25 @@ fn run_mode(
     Ok(code)
 }
 
+fn local_path_stats(p: &Path) -> Option<(u64, u64, u64)> {
+    if let Ok(meta) = fs::metadata(p)
+        && meta.is_file()
+    {
+        return Some((meta.len(), 1, 0));
+    }
+    grep::local_dir_stats(p)
+}
+
 fn local_sizes_reply(paths: &[PathBuf]) -> Value {
     let started = std::time::Instant::now();
+    let all_files = !paths.is_empty() && paths.iter().all(|p| p.is_file());
     let folders: Vec<Value> = paths
         .iter()
         .map(|p| {
             let clean = client::strip_verbatim_prefix(p.clone())
                 .to_string_lossy()
                 .into_owned();
-            match grep::local_dir_stats(p) {
+            match local_path_stats(p) {
                 Some((bytes, files, dirs)) => json!({
                     "path": clean,
                     "bytes": bytes,
@@ -2436,16 +2594,13 @@ fn local_sizes_reply(paths: &[PathBuf]) -> Value {
         .collect();
     json!({
         "ok": true,
-        "coverage": "partial",
+        "coverage": if all_files { "complete" } else { "partial" },
         "took_us": started.elapsed().as_micros() as u64,
         "folders": folders,
     })
 }
 
 fn fill_sizes_tier0_entries(paths: &[PathBuf], replies: &mut [Value], no_tier0: bool) {
-    if no_tier0 {
-        return;
-    }
     for reply in replies {
         let Some(arr) = reply.get_mut("folders").and_then(Value::as_array_mut) else {
             continue;
@@ -2454,16 +2609,30 @@ fn fill_sizes_tier0_entries(paths: &[PathBuf], replies: &mut [Value], no_tier0: 
             let Some(err) = item.get("error").and_then(Value::as_str) else {
                 continue;
             };
-            if !matches!(
-                err,
-                "outside_root" | "scope_not_indexed" | "scope_excluded" | "unknown_op"
-            ) {
+            let raw = item["path"].as_str().unwrap_or("");
+            let Some(p) = paths.iter().find(|p| p.to_string_lossy() == raw) else {
+                continue;
+            };
+            if p.is_file()
+                && let Some((bytes, files, dirs)) = local_path_stats(p)
+            {
+                *item = json!({
+                    "path": raw,
+                    "bytes": bytes,
+                    "files": files,
+                    "folders": dirs,
+                });
                 continue;
             }
-            let raw = item["path"].as_str().unwrap_or("");
-            if let Some(p) = paths.iter().find(|p| p.to_string_lossy() == raw)
-                && let Some((bytes, files, dirs)) = grep::local_dir_stats(p)
+            if no_tier0
+                || !matches!(
+                    err,
+                    "outside_root" | "scope_not_indexed" | "scope_excluded" | "unknown_op"
+                )
             {
+                continue;
+            }
+            if let Some((bytes, files, dirs)) = grep::local_dir_stats(p) {
                 *item = json!({
                     "path": raw,
                     "bytes": bytes,
@@ -2621,8 +2790,11 @@ fn run_sizes_with_client(
         top,
         no_wait,
     } = run;
-    let force_tier0 = env::var_os("HYPERDRIVE_TIER0").is_some_and(|v| v == "1");
-    let no_tier0 = env::var_os("HYPERDRIVE_NO_TIER0").is_some_and(|v| v == "1");
+    let all_regular_files = !paths.is_empty() && paths.iter().all(|p| p.is_file());
+    let force_tier0 =
+        all_regular_files || env::var_os("HYPERDRIVE_TIER0").is_some_and(|v| v == "1");
+    let no_tier0 =
+        !all_regular_files && env::var_os("HYPERDRIVE_NO_TIER0").is_some_and(|v| v == "1");
     if !force_tier0 && shared_client.is_none() && !*tried_connect {
         *tried_connect = true;
         match client::HelperClient::connect_or_spawn() {
@@ -2632,7 +2804,8 @@ fn run_sizes_with_client(
         }
     }
 
-    let want_subdirs = depth.is_some() || (agent && !explicit_summarize && paths.len() <= 6);
+    let want_subdirs = !all_regular_files
+        && (depth.is_some() || (agent && !explicit_summarize && paths.len() <= 6));
     let discovered = if want_subdirs {
         let target_depth = depth.unwrap_or(if paths.len() == 1 { 2 } else { 1 });
         skeleton_map::discover_size_subdirs(paths, target_depth, depth.is_some())
@@ -2924,6 +3097,9 @@ pub(crate) fn run_mode_with_client(
         CommandMode::Find(opts) => {
             return run_find_with_client(prog, opts, out, is_tty, shared_client, tried_connect);
         }
+        CommandMode::Recent(opts) => {
+            return run_recent_with_client(opts, out, shared_client, tried_connect);
+        }
         _ => {}
     }
 
@@ -2969,7 +3145,8 @@ pub(crate) fn run_mode_with_client(
         | CommandMode::Brief(_)
         | CommandMode::Sizes { .. }
         | CommandMode::Grep(_)
-        | CommandMode::Find(_) => {
+        | CommandMode::Find(_)
+        | CommandMode::Recent(_) => {
             unreachable!()
         }
         CommandMode::Info { json, agent, toon } => {
@@ -3155,33 +3332,6 @@ pub(crate) fn run_mode_with_client(
             }
             out.flush().map_err(|e| e.to_string())?;
         }
-        CommandMode::Recent(opts) => {
-            let (req, need_hidden) = build_find_or_recent_request(&opts, true)?;
-            if need_hidden {
-                client.ensure_hidden_ready(None)?;
-            }
-            let reply = client.request_waiting_for_base(req, !opts.no_wait)?;
-            if reply["ok"] != true {
-                return Err(reply["error"]
-                    .as_str()
-                    .unwrap_or("recent failed")
-                    .to_owned());
-            }
-            if opts.agent {
-                let scope = opts.scope.as_deref().and_then(|p| p.to_str());
-                if opts.toon {
-                    let payload = format::agent_recent_payload(&reply, scope, format::now_unix());
-                    toon_sigil::write_toon_recent(&mut *out, &payload)
-                        .map_err(|e| e.to_string())?;
-                } else {
-                    format::write_agent_recent(&mut *out, &reply, scope)
-                        .map_err(|e| e.to_string())?;
-                }
-            } else {
-                format::write_recent_output(&mut *out, &reply, opts.json)
-                    .map_err(|e| e.to_string())?;
-            }
-        }
     }
 
     Ok(0)
@@ -3265,6 +3415,144 @@ fn grep_buf_is_verified_zero(raw: &[u8], toon: bool) -> bool {
     }
 }
 
+fn execute_find_or_recent_single(
+    opts: &SearchOpts,
+    is_recent: bool,
+    shared_client: &mut Option<client::HelperClient>,
+    tried_connect: &mut bool,
+) -> Result<(Value, bool), String> {
+    let force_tier0 = env::var_os("HYPERDRIVE_TIER0").is_some_and(|v| v == "1");
+    let no_tier0 = env::var_os("HYPERDRIVE_NO_TIER0").is_some_and(|v| v == "1");
+    let fallback_scope = opts
+        .scope
+        .clone()
+        .or_else(|| opts.cwd.clone())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    if force_tier0 && !no_tier0 && fallback_scope.is_dir() {
+        let rep = multi_scope::tier0_find_reply(opts, &fallback_scope, is_recent)?;
+        let need_hidden = opts.hidden || path_contains_dot_component(&fallback_scope);
+        return Ok((rep, need_hidden));
+    }
+
+    let (req, need_hidden) = build_find_or_recent_request(opts, is_recent)?;
+    let client_res = if let Some(c) = shared_client.as_mut() {
+        Ok(c)
+    } else if !*tried_connect {
+        *tried_connect = true;
+        match client::HelperClient::connect_or_spawn() {
+            Ok(c) => {
+                *shared_client = Some(c);
+                Ok(shared_client.as_mut().unwrap())
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        Err("helper unavailable".into())
+    };
+
+    let client = match client_res {
+        Ok(c) => c,
+        Err(e) => {
+            if !no_tier0 && opts.is_files && fallback_scope.is_dir() {
+                let rep = multi_scope::tier0_find_reply(opts, &fallback_scope, is_recent)?;
+                return Ok((rep, need_hidden));
+            }
+            return Err(e);
+        }
+    };
+
+    if need_hidden {
+        client.ensure_hidden_ready(None)?;
+    }
+    let reply = client.request_waiting_for_base(req, !opts.no_wait)?;
+    if reply["ok"] == true {
+        return Ok((reply, need_hidden));
+    }
+    let err_code = reply["error"].as_str().unwrap_or(if is_recent {
+        "recent failed"
+    } else {
+        "find failed"
+    });
+    if !no_tier0
+        && opts.is_files
+        && fallback_scope.is_dir()
+        && matches!(
+            err_code,
+            "invalid_scope"
+                | "outside_root"
+                | "scope_not_indexed"
+                | "scope_excluded"
+                | "unknown_op"
+        )
+    {
+        let rep = multi_scope::tier0_find_reply(opts, &fallback_scope, is_recent)?;
+        return Ok((rep, need_hidden));
+    }
+    Err(err_code.to_owned())
+}
+
+fn execute_find_or_recent(
+    opts: &SearchOpts,
+    is_recent: bool,
+    shared_client: &mut Option<client::HelperClient>,
+    tried_connect: &mut bool,
+) -> Result<(Value, Option<PathBuf>, bool), String> {
+    let scopes = opts.all_scopes();
+    if scopes.len() <= 1 {
+        let (reply, need_hidden) =
+            execute_find_or_recent_single(opts, is_recent, shared_client, tried_connect)?;
+        return Ok((reply, opts.scope.clone(), need_hidden));
+    }
+    let limit = opts.limit.unwrap_or(DEFAULT_LIMIT);
+    let offset = opts.offset.unwrap_or(0);
+    let per_scope_limit = limit.saturating_add(offset).min(MAX_LIMIT);
+    let mut replies = Vec::with_capacity(scopes.len());
+    let mut any_hidden = false;
+    for sc in &scopes {
+        let mut sub = opts.clone();
+        sub.scope = Some(sc.clone());
+        sub.extra_scopes.clear();
+        sub.limit = Some(per_scope_limit);
+        sub.offset = None;
+        let (rep, need_h) =
+            execute_find_or_recent_single(&sub, is_recent, shared_client, tried_connect)?;
+        any_hidden |= need_h;
+        replies.push(rep);
+    }
+    let common_base = multi_scope::common_dir_for_scopes(&scopes);
+    let merged = multi_scope::merge_find_or_recent_replies(
+        &scopes,
+        replies,
+        is_recent,
+        limit as usize,
+        offset as usize,
+    );
+    Ok((merged, Some(common_base), any_hidden))
+}
+
+fn run_recent_with_client(
+    opts: SearchOpts,
+    out: &mut impl Write,
+    shared_client: &mut Option<client::HelperClient>,
+    tried_connect: &mut bool,
+) -> Result<i32, String> {
+    let (reply, display_scope, _) =
+        execute_find_or_recent(&opts, true, shared_client, tried_connect)?;
+    if opts.agent {
+        let scope = display_scope.as_deref().and_then(|p| p.to_str());
+        if opts.toon {
+            let payload = format::agent_recent_payload(&reply, scope, format::now_unix());
+            toon_sigil::write_toon_recent(&mut *out, &payload).map_err(|e| e.to_string())?;
+        } else {
+            format::write_agent_recent(&mut *out, &reply, scope).map_err(|e| e.to_string())?;
+        }
+    } else {
+        format::write_recent_output(&mut *out, &reply, opts.json).map_err(|e| e.to_string())?;
+    }
+    Ok(0)
+}
+
 fn run_find_with_client(
     prog: &str,
     opts: SearchOpts,
@@ -3273,26 +3561,8 @@ fn run_find_with_client(
     shared_client: &mut Option<client::HelperClient>,
     tried_connect: &mut bool,
 ) -> Result<i32, String> {
-    let (req, need_hidden) = build_find_or_recent_request(&opts, false)?;
-    let mut reply = {
-        let client = match shared_client {
-            Some(c) => c,
-            None => {
-                let c = client::HelperClient::connect_or_spawn()?;
-                *shared_client = Some(c);
-                *tried_connect = true;
-                shared_client.as_mut().unwrap()
-            }
-        };
-        if need_hidden {
-            client.ensure_hidden_ready(None)?;
-        }
-        let r = client.request_waiting_for_base(req, !opts.no_wait)?;
-        if r["ok"] != true {
-            return Err(r["error"].as_str().unwrap_or("find failed").to_owned());
-        }
-        r
-    };
+    let (mut reply, display_scope, need_hidden) =
+        execute_find_or_recent(&opts, false, shared_client, tried_connect)?;
 
     let mut find_hits_empty = reply["hits"].as_array().is_none_or(Vec::is_empty);
 
@@ -3305,23 +3575,19 @@ fn run_find_with_client(
     {
         let mut hidden_opts = opts.clone();
         hidden_opts.hidden = true;
-        if let Ok((h_req, _)) = build_find_or_recent_request(&hidden_opts, false)
-            && let Some(client) = shared_client.as_mut()
+        if let Ok((h_reply, _, _)) =
+            execute_find_or_recent(&hidden_opts, false, shared_client, tried_connect)
         {
-            let _ = client.ensure_hidden_ready(None);
-            if let Ok(h_reply) = client.request_waiting_for_base(h_req, !opts.no_wait)
-                && h_reply["ok"] == true
-            {
-                find_hits_empty = h_reply["hits"].as_array().is_none_or(Vec::is_empty);
-                if !find_hits_empty {
-                    reply = h_reply;
-                }
+            find_hits_empty = h_reply["hits"].as_array().is_none_or(Vec::is_empty);
+            if !find_hits_empty {
+                reply = h_reply;
             }
         }
     }
 
     // Bounded Find=0 -> Content/Symbol `g` escalation over the open helper socket (`< 2 ms`).
     if find_hits_empty
+        && !opts.is_files
         && opts.auto_agent
         && opts.agent
         && !opts.print0
@@ -3354,7 +3620,7 @@ fn run_find_with_client(
                 out.flush().map_err(|e| e.to_string())?;
                 return Ok(0);
             }
-            let scope = opts.scope.as_deref().and_then(|p| p.to_str());
+            let scope = display_scope.as_deref().and_then(|p| p.to_str());
             let mut payload = format::agent_find_payload(&reply, scope, format::now_unix());
             if let Some(obj) = payload.as_object_mut() {
                 if grep_buf_is_verified_zero(&grep_buf, opts.toon) {
@@ -3375,7 +3641,7 @@ fn run_find_with_client(
     }
 
     if opts.agent {
-        let scope = opts.scope.as_deref().and_then(|p| p.to_str());
+        let scope = display_scope.as_deref().and_then(|p| p.to_str());
         if opts.toon {
             let payload = format::agent_find_payload(&reply, scope, format::now_unix());
             toon_sigil::write_toon_find(&mut *out, &payload).map_err(|e| e.to_string())?;

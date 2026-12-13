@@ -912,6 +912,179 @@ fn contains_any_symbol_substr(code: &str, symbols: &[String], insensitive: bool)
     }
 }
 
+fn is_pascal_case_ident(sym: &str) -> bool {
+    let b = sym.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_uppercase() && b[1..].iter().any(u8::is_ascii_lowercase)
+}
+
+fn is_pascal_struct_literal(code: &str, start: usize, end: usize) -> bool {
+    let Some(sym) = code.get(start..end) else {
+        return false;
+    };
+    if !is_pascal_case_ident(sym) {
+        return false;
+    }
+    let before = code[..start].trim_end();
+    if before.ends_with('+') || (before.ends_with(':') && !before.ends_with("::")) {
+        return false;
+    }
+    let mut after = code[end..].trim_start();
+    if let Some(rest) = after.strip_prefix("::<") {
+        let mut depth = 1i32;
+        let mut closed = None;
+        for (idx, b) in rest.bytes().enumerate() {
+            match b {
+                b'<' => depth += 1,
+                b'>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        closed = Some(&rest[idx + 1..]);
+                        break;
+                    }
+                }
+                b';' | b'{' | b'}' => return false,
+                _ => {}
+            }
+        }
+        let Some(next) = closed else {
+            return false;
+        };
+        after = next.trim_start();
+    }
+    after.starts_with('{')
+}
+
+/// Stateless check for multi-line Rust `use` continuation lists like
+/// `EXT4_ROOT_INO, EXT4_SUPER_MAGIC, Ext4VolumeScan,` or `self, BrokerRequest,`.
+/// Leaves single-identifier enum variants (`BtrfsBroker,`) and struct fields (`a: T,`) untouched.
+fn is_multiline_import_code(code: &str) -> bool {
+    let t = code.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let ends_brace_semi = t.ends_with("};");
+    let Some(body) = t.strip_suffix("};").or_else(|| t.strip_suffix(',')) else {
+        return false;
+    };
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b':' {
+            if bytes.get(i + 1) == Some(&b':') {
+                i += 2;
+                continue;
+            }
+            return false;
+        }
+        if !matches!(
+            b,
+            b'a'..=b'z'
+                | b'A'..=b'Z'
+                | b'0'..=b'9'
+                | b'_'
+                | b','
+                | b' '
+                | b'\t'
+                | b'*'
+                | b'{'
+                | b'}'
+        ) {
+            return false;
+        }
+        i += 1;
+    }
+    let mut items = 0usize;
+    let mut has_alias = false;
+    let mut starts_import_kw = false;
+    for seg in body.split(',') {
+        let item = seg.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if items == 0
+            && (item == "self"
+                || item.starts_with("self::")
+                || item.starts_with("crate::")
+                || item.starts_with("super::"))
+        {
+            starts_import_kw = true;
+        }
+        let mut words = item.split_whitespace();
+        let Some(_) = words.next() else {
+            continue;
+        };
+        if let Some(w2) = words.next() {
+            let Some(_) = words.next() else {
+                return false;
+            };
+            if w2 != "as" || words.next().is_some() {
+                return false;
+            }
+            has_alias = true;
+        }
+        items += 1;
+    }
+    items >= 2 || ends_brace_semi || has_alias || starts_import_kw
+}
+
+fn looks_like_single_import_item(raw: &str) -> bool {
+    let trimmed = strip_inline_comment(raw.trim()).trim();
+    let Some(item) = trimmed.strip_suffix(',').map(str::trim) else {
+        return false;
+    };
+    if item.is_empty() {
+        return false;
+    }
+    let bytes = item.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            if bytes.get(i + 1) == Some(&b':') {
+                i += 2;
+                continue;
+            }
+            return false;
+        }
+        if !is_ident_byte(bytes[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn line_is_inside_import_block(lines: &[String], line_num: u64) -> bool {
+    let idx = (line_num as usize).saturating_sub(1);
+    if idx == 0 || idx >= lines.len() {
+        return false;
+    }
+    let min_idx = idx.saturating_sub(25);
+    let mut depth = 0i32;
+    for i in (min_idx..idx).rev() {
+        let code = strip_inline_comment(lines[i].trim()).trim();
+        if code.is_empty() {
+            continue;
+        }
+        for b in code.bytes().rev() {
+            match b {
+                b'}' => depth += 1,
+                b'{' => depth -= 1,
+                _ => {}
+            }
+        }
+        if depth < 0 {
+            return is_import_code(code)
+                || code.starts_with("import {")
+                || code.starts_with("export {");
+        }
+        if depth == 0 && code.ends_with(';') {
+            return false;
+        }
+    }
+    false
+}
+
 fn classify_line(raw: &str, plan: &QueryPlan) -> LineRole {
     let trimmed = raw.trim();
     if is_comment_line(trimmed) {
@@ -930,16 +1103,26 @@ fn classify_line(raw: &str, plan: &QueryPlan) -> LineRole {
     if let Some(kind) = classify_def_on_code(code, &spans) {
         return LineRole::Def(kind);
     }
-    if is_import_code(code) {
+    if is_import_code(code) || is_multiline_import_code(code) {
         return LineRole::Import;
     }
-    if spans.iter().any(|&(_, end)| is_call_after(&code[end..])) {
+    if spans.iter().any(|&(start, end)| {
+        is_call_after(&code[end..]) || is_pascal_struct_literal(code, start, end)
+    }) {
         return LineRole::Call;
     }
     LineRole::CodeOther
 }
 
 fn classify_tuple(tuple: &Value, plan: &QueryPlan) -> Option<ClassifiedFile> {
+    classify_tuple_with_base(tuple, plan, None)
+}
+
+fn classify_tuple_with_base(
+    tuple: &Value,
+    plan: &QueryPlan,
+    base: Option<&Path>,
+) -> Option<ClassifiedFile> {
     let parts = tuple.as_array().filter(|p| p.len() == 3)?;
     let rel = parts[0].as_str()?;
     let count = parts[1].as_u64().unwrap_or(0);
@@ -966,6 +1149,7 @@ fn classify_tuple(tuple: &Value, plan: &QueryPlan) -> Option<ClassifiedFile> {
     let mut has_comment = false;
     let mut seen_match_lines = 0u64;
     let mut def_lines = Vec::new();
+    let mut cached_source: Option<Option<Vec<String>>> = None;
 
     for row in rows {
         let Some(entry) = row.as_str() else {
@@ -976,7 +1160,20 @@ fn classify_tuple(tuple: &Value, plan: &QueryPlan) -> Option<ClassifiedFile> {
         };
         seen_match_lines += 1;
         let text = entry.split_once(':').map_or("", |(_, t)| t);
-        match classify_line(text, plan) {
+        let mut role = classify_line(text, plan);
+        if role == LineRole::CodeOther
+            && looks_like_single_import_item(text)
+            && let Some(base_dir) = base
+        {
+            let lines_opt = cached_source
+                .get_or_insert_with(|| micro_source(base_dir, tuple).map(|(ls, _)| ls));
+            if let Some(lines) = lines_opt.as_deref()
+                && line_is_inside_import_block(lines, line_num)
+            {
+                role = LineRole::Import;
+            }
+        }
+        match role {
             LineRole::Def(kind) => {
                 has_def = true;
                 def_lines.push((line_num, kind));
@@ -1403,9 +1600,10 @@ where
         return Ok(());
     };
 
+    let primary_base = reply_base(reply, scope);
     let primary_files: Vec<ClassifiedFile> = primary_tuples
         .iter()
-        .filter_map(|t| classify_tuple(t, &plan))
+        .filter_map(|t| classify_tuple_with_base(t, &plan, Some(&primary_base)))
         .collect();
     let primary_decoys = primary_files
         .iter()
@@ -1434,10 +1632,11 @@ where
         expanded = true;
     }
 
+    let working_base = reply_base(&working, scope);
     let working_tuples = working["f"].as_array().cloned().unwrap_or_default();
     let files: Vec<ClassifiedFile> = working_tuples
         .iter()
-        .filter_map(|t| classify_tuple(t, &plan))
+        .filter_map(|t| classify_tuple_with_base(t, &plan, Some(&working_base)))
         .collect();
     if files.is_empty() {
         return Ok(());

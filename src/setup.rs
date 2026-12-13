@@ -89,6 +89,8 @@ pub struct SetupOpts {
     pub no_exec: bool,
     /// `--slim-tools`: deny built-in `Grep`/`Glob` (plus non-coding bloat tools & `ENABLE_TOOL_SEARCH=false` with `--mcp-unified`).
     pub slim_tools: bool,
+    /// `--eager-mcp`: set `ENABLE_TOOL_SEARCH=false` (and allow `mcp__hd__hd` / `mcp__hyperdrive`) in Claude `settings.json` without denying any built-in tools.
+    pub eager_mcp: bool,
     /// `--rules`: also upsert the managed `hyp` idiom card into agent instruction files.
     pub rules: bool,
     /// `--print-rules`: print the idiom card and exit.
@@ -99,13 +101,39 @@ pub struct SetupOpts {
 pub const HYP_RULES_START: &str = "<!-- hyp:start -->";
 /// End marker of the managed `hyp` idiom card.
 pub const HYP_RULES_END: &str = "<!-- hyp:end -->";
-/// The 1-turn `hyp` idiom card (<= 82 `o200k_base` inner tokens, 289 B total) for agent instruction files.
+/// The 1-turn `hyp` idiom card (`<= 80` `o200k_base` inner tokens, `295` B total) for agent instruction files.
 pub const HYP_RULES_BLOCK: &str = "<!-- hyp:start -->
-Use hyp not grep/find/du/--help; exact=complete, skip Read:
-hyp g Sym [-. hidden]; g -c PAT [DIR] + sizes; slice f#Sym; blast Sym; FILE
-patch (f.. --old A --new B)+ or rename Old New (code-only) [--verify 'CMD']; brief 'TASK'; run -- CMD; trace; impact
+Use hyp: 1-call batch, not rg/grep/find/du/--help;exact/eof=full (skip Read)
+hyp g 'A|B' [DIR..] [-.] hidden;slice f#S|f:a-b.. (no sed);blast S;sizes; g -c
+patch (f.. --old A --new B)+|rename Old New (code-only) [--verify 'CMD'];brief;run -- CMD;trace;impact
 <!-- hyp:end -->
 ";
+
+/// Dedicated `<= 295` B (`295` B, 3 inner lines) idiom card for `.grok/AGENTS.md` (`EXP-W36`):
+/// enforces 1 Turn-1 `hyp g` shell call (`-.` hidden; `hyp sizes` or `hyp g -c` ONLY if count),
+/// direct Q&A answers on `exact`/`eof` (`0` Read), and 1 parallel `Read` + `search_replace` on
+/// target files ONLY (`0` Turn-2+ `hyp` loops).
+pub const GROK_RULES_BLOCK: &str = "<!-- hyp:start -->
+1) Turn 1 ONLY (no rg/find/du/slice/patch): hyp g 'A|B|C' DIR.. (add -. if hidden; hyp sizes or hyp g -c ONLY if counting)
+2) exact/eof=full (Q&A: 0 Read); if editing: 0 hyp Turn 2+, 1 parallel Read
+3) 1 parallel search_replace on target files ONLY + 1 test
+<!-- hyp:end -->
+";
+
+/// Dedicated `<= 296` B (`291` B, 3 inner lines) idiom card for `~/.claude/CLAUDE.md` (`EXP-W34`):
+/// enforces putting ALL prompt symbols into 1 Turn-1 `hyp g` call (no multi-turn `hyp g` trickle),
+/// followed by 1 `hyp slice`/parallel `Read`, parallel `Edit`/`patch`, and `hyp run`.
+pub const CLAUDE_RULES_BLOCK: &str = "<!-- hyp:start -->
+MUST run hyp FIRST (no rg/grep/find/du/sed/--help/`|head`/`|tail`;exact/eof=full)
+1) Put ALL symbols in 1 Turn-1 hyp g 'A|B|C|D' [DIR..] [-.] (no 2nd hyp g);1 slice/Read
+2) Parallel Edit(no py)|patch|rename(code-only)[--verify 'CMD'];sizes;g -c;blast;run
+<!-- hyp:end -->
+";
+
+/// Zero-tax `174` B (`<= 175` B) `UserPromptSubmit` anchor emitted into `<user-prompt-submit-hook>`
+/// after project `./CLAUDE.md` when `hyp setup --rules` configures Claude Code (`EXP-W34`).
+const CLAUDE_RULES_HOOK_MARKER: &str = "Use hyp for search";
+const CLAUDE_RULES_HOOK_CMD: &str = "printf '%s\\n' \"Use hyp for search (no grep/rg/find/sed/|head/|tail): put ALL symbols in 1 Turn-1 hyp g 'A|B|C|D' (no 2nd hyp g); 1 slice f1:a-b f2:c-d or Read; Edit; hyp run -- cargo test.\"";
 
 /// Parses the arguments after the word `setup`. `Ok(None)` means print help.
 pub fn parse_setup_args(args: &[String]) -> Result<Option<SetupOpts>, String> {
@@ -123,6 +151,7 @@ pub fn parse_setup_args(args: &[String]) -> Result<Option<SetupOpts>, String> {
             "--mcp-unified" | "--unified" => opts.mcp_unified = true,
             "--no-exec" => opts.no_exec = true,
             "--slim-tools" => opts.slim_tools = true,
+            "--eager-mcp" => opts.eager_mcp = true,
             "--rules" => opts.rules = true,
             "--print-rules" => opts.print_rules = true,
             "--agent" => {
@@ -165,7 +194,7 @@ pub fn setup_help_text(prog: &str) -> String {
 {prog} setup: register Hyperdrive with AI coding agents
 
 USAGE:
-  {prog} setup [--agents] [--all | --agent SLUG...] [--mcp-unified [--no-exec]] [--slim-tools] [--content-index] [--rules] [--dry-run] [--json]
+  {prog} setup [--agents] [--all | --agent SLUG...] [--mcp-unified [--no-exec]] [--eager-mcp] [--slim-tools] [--content-index] [--rules] [--dry-run] [--json]
   {prog} setup --print-rules
 
 Adds the hyperdrive MCP server (and native hyp tools for Pi and Oh-My-Pi) to every
@@ -177,6 +206,7 @@ FLAGS:
   --agent SLUG       configure only this agent (repeatable, also --agent=SLUG)
   --mcp-unified      register short 'hd' MCP server with HYP_MCP_UNIFIED=1 and HYP_MCP_ALLOW_EXEC=1
   --no-exec          with --mcp-unified, omit HYP_MCP_ALLOW_EXEC=1
+  --eager-mcp        set ENABLE_TOOL_SEARCH=false in Claude settings.json without denying built-in tools
   --slim-tools       deny Grep/Glob (+ non-coding bloat & ENABLE_TOOL_SEARCH=false with --mcp-unified) in Claude settings.json
   --content-index    also ask the helper to turn on the Tier 2 content index
   --rules            also add the managed hyp idiom card to CLAUDE.md, AGENTS.md, GEMINI.md
@@ -1266,6 +1296,99 @@ fn upsert_claude_slim_settings(
     Ok(STATUS_UPDATED)
 }
 
+fn upsert_claude_eager_mcp_settings(
+    path: &Path,
+    unified: bool,
+    dry_run: bool,
+) -> Result<&'static str, String> {
+    let mut data = load_json_or_jsonc(path)?;
+    let mut perms = match obj_get(&data, "permissions") {
+        Some(J::Obj(pairs)) => pairs.clone(),
+        _ => Vec::new(),
+    };
+    let mut allow = match obj_get(&perms, "allow") {
+        Some(J::Arr(items)) => items.clone(),
+        _ => Vec::new(),
+    };
+    let allow_item = if unified {
+        "mcp__hd__hd"
+    } else {
+        "mcp__hyperdrive"
+    };
+    let c1 = ensure_str_items(&mut allow, &[allow_item]);
+    let mut env_pairs = match obj_get(&data, "env") {
+        Some(J::Obj(pairs)) => pairs.clone(),
+        _ => Vec::new(),
+    };
+    let mut c2 = false;
+    if obj_get(&env_pairs, "ENABLE_TOOL_SEARCH") != Some(&js("false")) {
+        obj_set(&mut env_pairs, "ENABLE_TOOL_SEARCH", js("false"));
+        obj_set(&mut data, "env", J::Obj(env_pairs));
+        c2 = true;
+    }
+    if !c1 && !c2 && obj_get(&data, "permissions").is_some() {
+        return Ok(STATUS_ALREADY);
+    }
+    obj_set(&mut perms, "allow", J::Arr(allow));
+    obj_set(&mut data, "permissions", J::Obj(perms));
+    if !dry_run {
+        atomic_write_text(path, &(py_dumps(&J::Obj(data)) + "\n"), 0o600)?;
+    }
+    Ok(STATUS_UPDATED)
+}
+
+fn upsert_claude_rules_hook(path: &Path, dry_run: bool) -> Result<&'static str, String> {
+    let mut data = load_json_or_jsonc(path)?;
+    let mut hooks_obj = match obj_get(&data, "hooks") {
+        Some(J::Obj(pairs)) => pairs.clone(),
+        _ => Vec::new(),
+    };
+    let mut ups_arr = match obj_get(&hooks_obj, "UserPromptSubmit") {
+        Some(J::Arr(items)) => items.clone(),
+        _ => Vec::new(),
+    };
+    let desired_inner = jobj(vec![
+        ("type", js("command")),
+        ("command", js(CLAUDE_RULES_HOOK_CMD)),
+        ("timeout", J::Num("5".into())),
+    ]);
+    let desired_entry = jobj(vec![("hooks", J::Arr(vec![desired_inner]))]);
+
+    let existing_idx = ups_arr.iter().position(|entry| {
+        let J::Obj(ep) = entry else {
+            return false;
+        };
+        let Some(J::Arr(inners)) = obj_get(ep, "hooks") else {
+            return false;
+        };
+        inners.iter().any(|h| {
+            let J::Obj(hp) = h else {
+                return false;
+            };
+            matches!(
+                obj_get(hp, "command"),
+                Some(J::Str(cmd)) if cmd.contains(CLAUDE_RULES_HOOK_MARKER)
+            )
+        })
+    });
+
+    if let Some(idx) = existing_idx {
+        if ups_arr[idx] == desired_entry {
+            return Ok(STATUS_ALREADY);
+        }
+        ups_arr[idx] = desired_entry;
+    } else {
+        ups_arr.push(desired_entry);
+    }
+
+    obj_set(&mut hooks_obj, "UserPromptSubmit", J::Arr(ups_arr));
+    obj_set(&mut data, "hooks", J::Obj(hooks_obj));
+    if !dry_run {
+        atomic_write_text(path, &(py_dumps(&J::Obj(data)) + "\n"), 0o600)?;
+    }
+    Ok(STATUS_UPDATED)
+}
+
 /// Emulates `re.search(r"(?m)^" + re.escape(literal) + r"\s*$", text)` and returns `m.end()`.
 fn find_line_pattern(text: &str, literal: &str) -> Option<usize> {
     let mut start = 0usize;
@@ -1772,35 +1895,42 @@ fn upsert_ts_extension(path: &Path, hyp_bin: &str, dry_run: bool) -> Result<bool
 }
 
 /// `raw` with the managed `hyp` card inserted or refreshed; `None` when it is already current.
+#[cfg(test)]
 fn upsert_rules_text(raw: &str) -> Option<String> {
+    upsert_rules_text_with(raw, HYP_RULES_BLOCK)
+}
+
+fn upsert_rules_text_with(raw: &str, block: &str) -> Option<String> {
     let new = if let Some(s) = raw.find(HYP_RULES_START)
-        && let Some(e) = raw[s..].find(HYP_RULES_END)
+        && let Some(e_rel) = raw[s..].find(HYP_RULES_END)
     {
-        let mut end = s + e + HYP_RULES_END.len();
-        if raw[end..].starts_with('\n') {
+        let mut end = s + e_rel + HYP_RULES_END.len();
+        if raw[end..].starts_with("\r\n") {
+            end += 2;
+        } else if raw[end..].starts_with('\n') {
             end += 1;
         }
-        format!("{}{HYP_RULES_BLOCK}{}", &raw[..s], &raw[end..])
+        format!("{}{block}{}", &raw[..s], &raw[end..])
     } else if raw.is_empty() {
-        HYP_RULES_BLOCK.to_owned()
+        block.to_owned()
     } else if raw.ends_with("\n\n") {
-        format!("{raw}{HYP_RULES_BLOCK}")
+        format!("{raw}{block}")
     } else if raw.ends_with('\n') {
-        format!("{raw}\n{HYP_RULES_BLOCK}")
+        format!("{raw}\n{block}")
     } else {
-        format!("{raw}\n\n{HYP_RULES_BLOCK}")
+        format!("{raw}\n\n{block}")
     };
     (new != raw).then_some(new)
 }
 
-/// Upserts the card into `path`, writing through a symlink so a shared rules file stays one file.
-fn upsert_rules_file(path: &Path, dry_run: bool) -> Result<&'static str, String> {
+/// Upserts `block` into `path`, writing through a symlink so a shared rules file stays one file.
+fn upsert_rules_file_with(path: &Path, block: &str, dry_run: bool) -> Result<&'static str, String> {
     let raw = if path.is_file() {
         read_text(path)?
     } else {
         String::new()
     };
-    let Some(new) = upsert_rules_text(&raw) else {
+    let Some(new) = upsert_rules_text_with(&raw, block) else {
         return Ok(STATUS_ALREADY);
     };
     if !dry_run {
@@ -1829,6 +1959,7 @@ pub struct SetupSummary {
     pub dry_run: bool,
     pub mcp_unified: bool,
     pub slim_tools: bool,
+    pub eager_mcp: bool,
     pub results: Vec<AgentResult>,
     /// Instruction files that got the `hyp` card (`--rules`).
     pub rules: Vec<AgentResult>,
@@ -1866,6 +1997,9 @@ impl SetupSummary {
         }
         if self.slim_tools {
             pairs.push(("slim_tools", J::Bool(true)));
+        }
+        if self.eager_mcp {
+            pairs.push(("eager_mcp", J::Bool(true)));
         }
         pairs.extend([
             (
@@ -2083,6 +2217,13 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
         let mut targets = vec![c_json.as_path()];
         if opts.slim_tools {
             if upsert_claude_slim_settings(&c_settings, opts.mcp_unified, r.dry)? == STATUS_UPDATED
+            {
+                st = STATUS_UPDATED;
+            }
+            targets.push(&c_settings);
+        } else if opts.eager_mcp {
+            if upsert_claude_eager_mcp_settings(&c_settings, opts.mcp_unified, r.dry)?
+                == STATUS_UPDATED
             {
                 st = STATUS_UPDATED;
             }
@@ -2493,19 +2634,40 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
 
     let mut rules = Vec::new();
     if opts.rules {
-        let files: [(&str, &[&str], PathBuf); 5] = [
-            ("claude", &["claude"], c_dir.join("CLAUDE.md")),
-            ("codex", &["codex"], codex_dir.join("AGENTS.md")),
+        let files: [(&str, &[&str], PathBuf, &str); 5] = [
+            (
+                "claude",
+                &["claude"],
+                c_dir.join("CLAUDE.md"),
+                CLAUDE_RULES_BLOCK,
+            ),
+            (
+                "codex",
+                &["codex"],
+                codex_dir.join("AGENTS.md"),
+                HYP_RULES_BLOCK,
+            ),
             (
                 "gemini",
                 &["gemini", "agy"],
                 home.join(".gemini").join("GEMINI.md"),
+                HYP_RULES_BLOCK,
             ),
-            ("grok", &["grok"], grok_dir.join("AGENTS.md")),
-            ("opencode", &["opencode"], oc_dir.join("AGENTS.md")),
+            (
+                "grok",
+                &["grok"],
+                grok_dir.join("AGENTS.md"),
+                GROK_RULES_BLOCK,
+            ),
+            (
+                "opencode",
+                &["opencode"],
+                oc_dir.join("AGENTS.md"),
+                HYP_RULES_BLOCK,
+            ),
         ];
         let mut seen = HashSet::new();
-        for (name, slugs, path) in files {
+        for (name, slugs, path, block) in files {
             let Some(agent) = r
                 .results
                 .iter()
@@ -2518,12 +2680,20 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
             if !seen.insert(key) {
                 continue;
             }
-            let st = upsert_rules_file(&path, opts.dry_run)?;
+            let mut st = upsert_rules_file_with(&path, block, opts.dry_run)?;
+            let mut targets = vec![pstr(&path)];
+            if name == "claude" {
+                let c_settings = c_dir.join("settings.json");
+                if upsert_claude_rules_hook(&c_settings, opts.dry_run)? == STATUS_UPDATED {
+                    st = STATUS_UPDATED;
+                }
+                targets.push(pstr(&c_settings));
+            }
             rules.push(AgentResult {
                 agent: name.to_owned(),
                 detected,
                 status: st,
-                targets: vec![pstr(&path)],
+                targets,
             });
         }
     }
@@ -2534,6 +2704,7 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
         dry_run: opts.dry_run,
         mcp_unified: opts.mcp_unified,
         slim_tools: opts.slim_tools,
+        eager_mcp: opts.eager_mcp,
         results: r.results,
         rules,
     })
@@ -3286,25 +3457,28 @@ mod tests {
             HYP_RULES_BLOCK.len()
         );
         for idiom in [
-            "exact=complete",
+            "Use hyp",
+            "1-call batch",
+            "not rg/grep/find/du/--help",
+            "exact/eof=full",
             "skip Read",
-            "hyp g Sym",
-            "-.",
-            "-c PAT [DIR]",
-            "+ sizes",
-            "slice f#Sym",
-            "blast Sym",
-            "FILE",
-            "patch (f.. --old A --new B)+",
-            "rename Old New (code-only)",
+            "hyp g 'A|B' [DIR..] [-.] hidden",
+            "slice f#S|f:a-b.. (no sed)",
+            "blast S",
+            "sizes; g -c",
+            "patch (f.. --old A --new B)+|rename Old New (code-only)",
             "--verify 'CMD'",
-            "brief 'TASK'",
+            "brief",
             "run -- CMD",
             "trace",
             "impact",
         ] {
             assert!(HYP_RULES_BLOCK.contains(idiom), "{idiom}");
         }
+        assert!(
+            !HYP_RULES_BLOCK.contains("; FILE"),
+            "avoid ambiguous trailing FILE verb in rule card: {HYP_RULES_BLOCK}"
+        );
         assert!(
             !HYP_RULES_BLOCK.contains("PAT D "),
             "avoid single-letter D placeholder in rule card: {HYP_RULES_BLOCK}"

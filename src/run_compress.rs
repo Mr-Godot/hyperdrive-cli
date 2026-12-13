@@ -35,6 +35,8 @@ pub struct RunOpts {
 struct Metrics {
     passed: Option<u64>,
     failed: u64,
+    ignored: u64,
+    suites_passed: usize,
     warnings: Vec<String>,
     total_warnings: usize,
 }
@@ -224,9 +226,15 @@ fn parse_metrics(scrubbed: &str) -> Metrics {
             if let Some(p) = count_before(&low, " passed") {
                 pass_sum += p;
                 has_pass = true;
+                if p > 0 {
+                    m.suites_passed += 1;
+                }
             }
             if let Some(f) = count_before(&low, " failed") {
                 m.failed += f;
+            }
+            if let Some(ig) = count_before(&low, " ignored") {
+                m.ignored += ig;
             }
         } else if t.starts_with("--- PASS:") {
             go_pass += 1;
@@ -249,13 +257,134 @@ fn parse_metrics(scrubbed: &str) -> Metrics {
     m.passed = if has_pass {
         Some(pass_sum)
     } else if go_pass > 0 {
+        if m.suites_passed == 0 {
+            m.suites_passed = 1;
+        }
         Some(go_pass)
     } else if go_pkg_ok > 0 {
+        m.suites_passed = go_pkg_ok as usize;
         Some(go_pkg_ok)
     } else {
         None
     };
     m
+}
+
+/// Builds a concise single-line passing suite receipt (`test result: ok. N passed; ...`) when a
+/// test run passed (`passed > 0`, `failed == 0`) and boilerplate stripping left `stdout_tail`
+/// empty (`EXP-W31-2`), so agents trust the passing suite without re-running `cargo test`.
+fn format_pass_suite_receipt(m: &Metrics) -> Option<String> {
+    let passed = m.passed.filter(|&n| n > 0)?;
+    if m.failed > 0 {
+        return None;
+    }
+    let suites = if m.suites_passed > 1 {
+        format!(" ({} suites)", m.suites_passed)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "test result: ok. {passed} passed; 0 failed; {} ignored{suites}",
+        m.ignored
+    ))
+}
+
+fn is_running_n_tests(t: &str) -> bool {
+    let Some(rest) = t.strip_prefix("running ") else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return false;
+    }
+    matches!(&rest[digits..], " test" | " tests")
+}
+
+fn is_cargo_pkg_progress(t: &str) -> bool {
+    for verb in ["Compiling ", "Checking ", "Fresh ", "Documenting "] {
+        if let Some(rest) = t.strip_prefix(verb)
+            && rest.contains(" v")
+        {
+            return true;
+        }
+    }
+    (t.starts_with("Finished ") && (t.contains(" target(s) in ") || t.contains(" profile [")))
+        || t.starts_with("Blocking waiting for file lock")
+        || t.starts_with("Updating crates.io index")
+        || (t.starts_with("Locking ") && t.contains(" package"))
+        || t.starts_with("Downloading crates")
+        || (t.starts_with("Downloaded ") && t.contains(" crate"))
+        || t.starts_with("Running unittests ")
+        || t.starts_with("Running tests/")
+        || t.starts_with("Running tests\\")
+        || t.starts_with("Running benches/")
+        || t.starts_with("Running benches\\")
+        || (t.starts_with("Running `") && t.ends_with('`'))
+        || (t.starts_with("Doc-tests ")
+            && !t["Doc-tests ".len()..].is_empty()
+            && !t["Doc-tests ".len()..].contains(char::is_whitespace))
+}
+
+fn is_cargo_warn_summary(t: &str) -> bool {
+    let low = t.to_ascii_lowercase();
+    (low.starts_with("warning: `") && low.contains(" generated ") && low.contains(" warning"))
+        || (low.starts_with("warning: ") && low.ends_with(" warnings emitted"))
+        || low == "warning: 1 warning emitted"
+}
+
+fn is_cargo_pass_boilerplate(t: &str) -> bool {
+    t.is_empty()
+        || is_cargo_pkg_progress(t)
+        || is_running_n_tests(t)
+        || t.starts_with("test result: ok.")
+        || (t.starts_with("test ")
+            && (t.ends_with("... ok") || t.contains("... ok (") || t.ends_with("... ignored")))
+        || is_cargo_warn_summary(t)
+}
+
+/// Strips noisy multi-package Cargo build/test runner boilerplate before extracting a passing
+/// `out:` receipt tail so real receipt tokens (such as `VERIFY_TOKEN=...`) survive verbatim while
+/// pure Cargo progress / `Running unittests` / `0 filtered out` lines disappear completely.
+fn strip_cargo_pass_boilerplate(raw: &str) -> String {
+    let mut kept = Vec::new();
+    for line in raw.lines() {
+        let visible = line
+            .trim_end_matches('\r')
+            .rsplit('\r')
+            .find(|s| !s.trim().is_empty())
+            .unwrap_or("");
+        let t = visible.trim();
+        if is_cargo_pass_boilerplate(t) {
+            continue;
+        }
+        kept.push(visible);
+    }
+    kept.join("\n")
+}
+
+/// Strips passing Cargo progress/suite chatter before `trace_diag` failure diagnosis so compiler
+/// errors, panics, and failing test summaries get the full diagnostic budget on multi-package
+/// runs. Falls back to the full scrubbed log if every line was boilerplate.
+fn strip_cargo_diag_boilerplate(scrubbed: &str) -> String {
+    let mut kept = Vec::new();
+    for line in scrubbed.lines() {
+        let t = line.trim();
+        if is_cargo_pkg_progress(t)
+            || is_running_n_tests(t)
+            || t.starts_with("test result: ok.")
+            || (t.starts_with("test ")
+                && (t.ends_with("... ok") || t.contains("... ok (") || t.ends_with("... ignored")))
+            || is_cargo_warn_summary(t)
+        {
+            continue;
+        }
+        kept.push(line);
+    }
+    if kept.iter().any(|l| !l.trim().is_empty()) {
+        kept.join("\n")
+    } else {
+        scrubbed.to_owned()
+    }
 }
 
 pub fn run_compress_with_client(
@@ -294,11 +423,14 @@ pub fn run_compress_with_client(
                 .any(|k| cmd_str.to_ascii_lowercase().contains(k))));
 
     if rc == 0 && !timed_out {
-        let stdout_tail = (!zero_tests)
-            .then(|| extract_pass_tail(&raw_output))
+        let cleaned_pass = (!zero_tests).then(|| strip_cargo_pass_boilerplate(&raw_output));
+        let stdout_tail = cleaned_pass.as_deref().and_then(extract_pass_tail);
+        let suite_receipt = (!zero_tests && stdout_tail.is_none())
+            .then(|| format_pass_suite_receipt(&metrics))
             .flatten();
         if opts.json || (opts.agent && !opts.toon) {
-            let p = json!({"ok": !zero_tests, "rc": rc, "ms": ms, "passed": metrics.passed, "failed": metrics.failed, "warnings_count": metrics.total_warnings, "warnings": metrics.warnings, "zero_tests_matched": zero_tests, "stdout_tail": stdout_tail, "raw": raw_path});
+            let effective_tail = stdout_tail.as_deref().or(suite_receipt.as_deref());
+            let p = json!({"ok": !zero_tests, "rc": rc, "ms": ms, "passed": metrics.passed, "failed": metrics.failed, "warnings_count": metrics.total_warnings, "warnings": metrics.warnings, "zero_tests_matched": zero_tests, "stdout_tail": effective_tail, "raw": raw_path});
             serde_json::to_writer(&mut *out, &p).map_err(|e| e.to_string())?;
             out.write_all(b"\n").map_err(|e| e.to_string())?;
         } else {
@@ -316,10 +448,18 @@ pub fn run_compress_with_client(
             .map_err(|e| e.to_string())?;
             if let Some(tail) = &stdout_tail {
                 writeln!(out, "out: {tail}").map_err(|e| e.to_string())?;
+            } else if let Some(receipt) = &suite_receipt {
+                writeln!(out, "{receipt}").map_err(|e| e.to_string())?;
             }
             if zero_tests {
                 writeln!(out, "! zero_tests_matched").map_err(|e| e.to_string())?;
-                let lines: Vec<_> = scrubbed.lines().filter(|l| !l.trim().is_empty()).collect();
+                let lines: Vec<_> = scrubbed
+                    .lines()
+                    .filter(|l| {
+                        let t = l.trim();
+                        !t.is_empty() && !is_cargo_pkg_progress(t) && !is_cargo_warn_summary(t)
+                    })
+                    .collect();
                 for l in &lines[lines.len().saturating_sub(6)..] {
                     writeln!(out, "{l}").map_err(|e| e.to_string())?;
                 }
@@ -332,10 +472,11 @@ pub fn run_compress_with_client(
         return Ok(0);
     }
 
+    let cleaned_diag = strip_cargo_diag_boilerplate(&scrubbed);
     let diag_input = if timed_out {
-        format!("command timed out after {ms}ms\n{scrubbed}")
+        format!("command timed out after {ms}ms\n{cleaned_diag}")
     } else {
-        scrubbed.clone()
+        cleaned_diag
     };
     let diag = diagnose_log_text(
         &diag_input,
@@ -368,4 +509,69 @@ pub fn run_compress_with_client(
     }
     out.flush().map_err(|e| e.to_string())?;
     Ok(rc.max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_multi_package_cargo_boilerplate_and_keeps_receipts_and_failures() {
+        let pass_log = "\
+   Compiling hyperdrive-core v0.1.0 (/repo/crates/hyperdrive-core)\n\
+   Compiling hd v0.1.0 (/repo/apps/hd)\n\
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.42s\n\
+     Running unittests src/lib.rs (target/debug/deps/hyperdrive_core-a1b2c3)\n\
+running 42 tests\n\
+test index::tests::basic ... ok\n\
+test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n\
+     Running tests/26-1212-run-cli.rs (target/debug/deps/26_1212_run_cli-d4e5f6)\n\
+running 3 tests\n\
+test passing_run ... ok\n\
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s\n\
+   Doc-tests hd\n\
+running 0 tests\n\
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\
+warning: `hyperdrive-macos` (manifest) generated 4 warnings\n";
+
+        let m = parse_metrics(pass_log);
+        assert_eq!(m.passed, Some(45));
+        assert_eq!(m.failed, 0);
+        assert_eq!(m.total_warnings, 0);
+        assert_eq!(
+            format_pass_suite_receipt(&m).as_deref(),
+            Some("test result: ok. 45 passed; 0 failed; 0 ignored (2 suites)")
+        );
+
+        let cleaned = strip_cargo_pass_boilerplate(pass_log);
+        assert!(
+            cleaned.trim().is_empty(),
+            "expected all pure Cargo boilerplate stripped, got:\n{cleaned}"
+        );
+        assert!(extract_pass_tail(&cleaned).is_none());
+
+        // Real receipt token printed alongside Cargo boilerplate survives verbatim.
+        let with_receipt = format!("{pass_log}VERIFY_TOKEN=w28-clean-pass\n");
+        let cleaned_r = strip_cargo_pass_boilerplate(&with_receipt);
+        assert_eq!(
+            extract_pass_tail(&cleaned_r).as_deref(),
+            Some("VERIFY_TOKEN=w28-clean-pass")
+        );
+
+        // Failing multi-package log strips passing suite chatter while preserving panic + FAILED.
+        let fail_log = format!(
+            "{pass_log}\
+             thread 'suite::broken' panicked at src/lib.rs:12:5:\n\
+             assertion `left == right` failed\n\
+             test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+        );
+        let diag = strip_cargo_diag_boilerplate(&fail_log);
+        assert!(!diag.contains("Compiling "), "{diag}");
+        assert!(!diag.contains("Finished `test`"), "{diag}");
+        assert!(!diag.contains("Running unittests"), "{diag}");
+        assert!(!diag.contains("Doc-tests hd"), "{diag}");
+        assert!(!diag.contains("test result: ok."), "{diag}");
+        assert!(diag.contains("panicked at src/lib.rs:12:5:"), "{diag}");
+        assert!(diag.contains("test result: FAILED."), "{diag}");
+    }
 }

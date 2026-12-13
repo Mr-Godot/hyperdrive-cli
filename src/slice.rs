@@ -2,11 +2,11 @@
 //!
 //! Replaces repeated whole-file `Read` calls with a single bounded, secret-redacted batch slice
 //! accepting `1..=12` specs:
-//! - `path:a-b` — 1-based inclusive line range
-//! - `path:line` (or `path:line:col`) — `+-15` lines around `line` (configurable via `-C`)
-//! - `path#Symbol` (or `path#Type::method`) — full AST-lite declaration block via `xray_context`
-//! - `#Symbol` — unique symbol resolution via the live `hyperdrive-helper` index (or Tier 0)
-//! - `path` — lines `1..=120` (graceful zero-error fallback)
+//! - `path:a-b` (or `path:a..b`, `path:a-`, `path:tail`) - 1-based inclusive line range
+//! - `path:line` (or `path:line:col`) - `+-15` lines around `line` (configurable via `-C`)
+//! - `path#Symbol` (or `path#Sym1,Sym2`, `path#Type::method`) - full AST-lite declaration block
+//! - `#Symbol` - unique symbol resolution via the live `hyperdrive-helper` index (or Tier 0)
+//! - `path` - lines `1..=300` (graceful zero-error whole-file coverage for small/medium files)
 //!
 //! Overlapping and adjacent ranges (`gap <= 3` lines) in the same file merge automatically.
 //! Sensitive files (`.env*`, private keys, credentials) are never opened; inline secret values in
@@ -47,7 +47,15 @@ pub const MERGE_GAP_LINES: u64 = 3;
 /// Maximum lines expanded for a single symbol declaration before budget folding.
 pub const MAX_SYMBOL_EXPAND_LINES: usize = 600;
 /// Default line count when a bare file path is passed without `:range` or `#Symbol`.
-pub const DEFAULT_BARE_FILE_LINES: u64 = 120;
+pub const DEFAULT_BARE_FILE_LINES: u64 = 300;
+/// Default tail line window for `path:tail` / `path:eof` and out-of-range large-file tail clamps.
+pub const DEFAULT_TAIL_LINES: u64 = 80;
+/// Large-file line threshold above which an out-of-range `start > total_lines` range clamps to EOF tail.
+const LARGE_FILE_EOF_CLAMP_MIN_LINES: u64 = 80;
+/// Sentinel base encoding `path:tail` / `path:tail-N` inside `SliceSpec::FileRange` without breaking external `SliceSpec` matches.
+const TAIL_SENTINEL_BASE: u64 = u64::MAX - 1_000_000;
+/// Max sibling source files scanned in the same directory on a `path#Symbol` cross-module re-export miss.
+const MAX_SIBLING_MODULE_FILES: usize = 32;
 /// Estimated bytes per BPE token (matches `grep::AGENT_TOKEN_BUDGET * 4`).
 pub const BYTES_PER_TOKEN: usize = 4;
 
@@ -101,11 +109,11 @@ USAGE:
   {PROG} slice [FLAGS] <SPEC>...
 
 SPECS (1 to 12 per call):
-  path:a-b               1-based inclusive line range
+  path:a-b               1-based inclusive line range (also path:a-, path:tail, path:a-b,c-d)
   path:line              line with +-15 lines context (override with -C)
-  path#Symbol            full AST-lite declaration block for Symbol in path
+  path#Symbol            full AST-lite declaration block for Symbol in path (also path#S1,S2)
   #Symbol                resolve unique Symbol via live helper index and slice it
-  path                   first 120 lines of path
+  path                   first 300 lines of path
 
 FLAGS:
   -b, --budget <N>       estimated token budget (32..=32000, default 4000; 800 with --sig)
@@ -228,6 +236,7 @@ pub fn parse_slice_args_at(args: &[String], cwd: &Path) -> Result<Option<SliceOp
             "-a" | "--agent" => agent = true,
             "--include-artifacts" => include_artifacts = true,
             "--no-wait" => no_wait = true,
+            "--raw" => {}
             "-b" | "--budget" | "--token-budget" => {
                 i += 1;
                 let v = args
@@ -294,14 +303,17 @@ pub fn parse_slice_args_at(args: &[String], cwd: &Path) -> Result<Option<SliceOp
             );
         }
     }
+    let scope_dir = crate::canonical_dir_at(cwd, raw_dir.as_deref().unwrap_or("."))?;
+    if !sig_only {
+        raw_specs = coalesce_positional_line_ranges(raw_specs);
+        raw_specs = expand_multi_anchor_specs(&raw_specs, &scope_dir);
+    }
     if raw_specs.len() > MAX_SPECS {
         return Err(format!(
             "too many slice specs: {} (max {MAX_SPECS})",
             raw_specs.len()
         ));
     }
-
-    let scope_dir = crate::canonical_dir_at(cwd, raw_dir.as_deref().unwrap_or("."))?;
     // Validate every spec syntactically upfront so invalid ranges abort before emitting output.
     if !sig_only {
         for raw in &raw_specs {
@@ -345,6 +357,41 @@ fn is_ascii_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
+fn is_pos_line_arg(s: &str) -> bool {
+    is_ascii_digits(s) && s.parse::<u64>().is_ok_and(|n| n >= 1)
+}
+
+/// Coalesces space-separated `<file> <start_line> [end_line]` arguments (such as
+/// `hyp FILE crates/hyperdrive-linux/src/broker_proto.rs 1 80` or `hyp read foo.rs 25 70`) into
+/// standard `path:start-end` / `path:start` slice specs before validation.
+fn coalesce_positional_line_ranges(raw_specs: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw_specs.len());
+    let mut i = 0usize;
+    while i < raw_specs.len() {
+        let cur = &raw_specs[i];
+        let has_anchor = cur.contains('#')
+            || cur
+                .rfind(':')
+                .is_some_and(|idx| !(idx == 1 && is_windows_drive_head(&cur[..1])));
+        if !has_anchor
+            && !is_pos_line_arg(cur)
+            && let Some(start) = raw_specs.get(i + 1).filter(|s| is_pos_line_arg(s))
+        {
+            if let Some(end) = raw_specs.get(i + 2).filter(|s| is_pos_line_arg(s)) {
+                out.push(format!("{cur}:{start}-{end}"));
+                i += 3;
+                continue;
+            }
+            out.push(format!("{cur}:{start}"));
+            i += 2;
+            continue;
+        }
+        out.push(cur.clone());
+        i += 1;
+    }
+    out
+}
+
 fn is_windows_drive_head(head: &str) -> bool {
     head.len() == 1 && head.as_bytes()[0].is_ascii_alphabetic()
 }
@@ -381,13 +428,161 @@ fn strip_line_prefix(s: &str) -> &str {
     s
 }
 
+fn expand_multi_anchor_specs(raw_specs: &[String], scope_dir: &Path) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw_specs.len());
+    for raw in raw_specs {
+        if raw.contains(',') && !raw_exists_as_file(raw, scope_dir) {
+            if let Some((path_part, anchor_part)) = raw.rsplit_once('#')
+                && !path_part.is_empty()
+                && !anchor_part.contains(['/', '\\'])
+            {
+                let parts: Vec<&str> = anchor_part.split(',').filter(|p| !p.is_empty()).collect();
+                if parts.len() >= 2
+                    && parts.iter().all(|p| {
+                        is_valid_symbol_spec(p)
+                            || parse_line_or_range_anchor(p, raw, path_part)
+                                .is_some_and(|r| r.is_ok())
+                    })
+                {
+                    for p in parts {
+                        out.push(format!("{path_part}#{p}"));
+                    }
+                    continue;
+                }
+            }
+            if let Some((path_part, anchor_part)) = raw.rsplit_once(':')
+                && !path_part.is_empty()
+                && !is_windows_drive_head(path_part)
+                && !anchor_part.contains(['/', '\\'])
+            {
+                let parts: Vec<&str> = anchor_part.split(',').filter(|p| !p.is_empty()).collect();
+                if parts.len() >= 2
+                    && parts.iter().all(|p| {
+                        parse_line_or_range_anchor(p, raw, path_part).is_some_and(|r| r.is_ok())
+                            || parse_tail_anchor(p, raw, path_part).is_some_and(|r| r.is_ok())
+                    })
+                {
+                    for p in parts {
+                        out.push(format!("{path_part}:{p}"));
+                    }
+                    continue;
+                }
+            }
+        }
+        out.push(raw.clone());
+    }
+    out
+}
+
+fn parse_tail_anchor(tail: &str, raw: &str, path: &str) -> Option<Result<SliceSpec, String>> {
+    let low = tail.to_ascii_lowercase();
+    if low == "tail" || low == "eof" {
+        return Some(Ok(SliceSpec::FileRange {
+            raw: raw.to_owned(),
+            path: path.to_owned(),
+            start: TAIL_SENTINEL_BASE + DEFAULT_TAIL_LINES,
+            end: u64::MAX,
+        }));
+    }
+    if let Some(rest) = low.strip_prefix("tail-")
+        && is_ascii_digits(rest)
+    {
+        let n: u64 = match rest.parse::<u64>() {
+            Ok(v) if v >= 1 => v.min(1_000),
+            _ => return Some(Err(format!("invalid tail line count in '{raw}'"))),
+        };
+        return Some(Ok(SliceSpec::FileRange {
+            raw: raw.to_owned(),
+            path: path.to_owned(),
+            start: TAIL_SENTINEL_BASE + n,
+            end: u64::MAX,
+        }));
+    }
+    None
+}
+
+fn split_range_endpoints(tail: &str) -> Option<(&str, &str)> {
+    if let Some((a, b)) = tail.split_once("..=") {
+        return Some((a, b));
+    }
+    if let Some((a, b)) = tail.split_once("..") {
+        return Some((a, b));
+    }
+    tail.split_once('-')
+}
+
+fn is_colon_range_not_col(
+    inner_head: &str,
+    inner_tail: &str,
+    tail: &str,
+    scope_dir: &Path,
+) -> Option<(u64, u64)> {
+    if inner_tail.starts_with(['L', 'l']) || tail.starts_with(['L', 'l']) {
+        return None;
+    }
+    let start: u64 = inner_tail.parse().ok()?;
+    let end: u64 = tail.parse().ok()?;
+    if start == 0 || end < start.saturating_add(10) {
+        return None;
+    }
+    let p = Path::new(inner_head);
+    let candidate = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        scope_dir.join(p)
+    };
+    let meta = fs::metadata(&candidate).ok()?;
+    if !meta.is_file() || meta.len() > MICRO_MAX_FILE {
+        return None;
+    }
+    let bytes = fs::read(&candidate).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let mut line_a_chars: Option<usize> = None;
+    let mut total = 0u64;
+    for (idx, line) in text.split('\n').enumerate() {
+        total = idx as u64 + 1;
+        if total == start {
+            line_a_chars = Some(line.trim_end_matches('\r').chars().count());
+        }
+    }
+    let chars = line_a_chars?;
+    if (chars + 1) < end as usize && start <= total {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
 fn parse_line_or_range_anchor(
     tail: &str,
     raw: &str,
     path: &str,
 ) -> Option<Result<SliceSpec, String>> {
-    if let Some((a_raw, b_raw)) = tail.split_once('-') {
+    if let Some((a_raw, b_raw)) = split_range_endpoints(tail)
+        && !a_raw.eq_ignore_ascii_case("tail")
+    {
         let a = strip_line_prefix(a_raw);
+        if is_ascii_digits(a)
+            && (b_raw.is_empty()
+                || b_raw.eq_ignore_ascii_case("eof")
+                || b_raw.eq_ignore_ascii_case("end"))
+        {
+            let start: u64 = match a.parse() {
+                Ok(v) => v,
+                Err(_) => return Some(Err(format!("invalid start line in '{raw}'"))),
+            };
+            if start == 0 {
+                return Some(Err(format!(
+                    "invalid line range in '{raw}': start line must be >= 1"
+                )));
+            }
+            return Some(Ok(SliceSpec::FileRange {
+                raw: raw.to_owned(),
+                path: path.to_owned(),
+                start,
+                end: u64::MAX,
+            }));
+        }
         let b = strip_line_prefix(b_raw);
         if is_ascii_digits(a) && is_ascii_digits(b) {
             let start: u64 = match a.parse() {
@@ -479,7 +674,7 @@ pub fn parse_spec(raw: &str, scope_dir: &Path) -> Result<SliceSpec, String> {
         && !head.is_empty()
         && !is_windows_drive_head(head)
     {
-        // `path:line:col` / `path:Lline:col` compiler diagnostic
+        // `path:line:col` / `path:Lline:col` compiler diagnostic (or `path:start:end` when `end` exceeds line length by >= 10L)
         if is_ascii_digits(tail)
             && !raw.ends_with(':')
             && !raw_exists_as_file(head, scope_dir)
@@ -491,6 +686,16 @@ pub fn parse_spec(raw: &str, scope_dir: &Path) -> Result<SliceSpec, String> {
                 || looks_like_resolvable_basename(inner_head)
                 || inner_head.contains(['/', '\\']))
         {
+            if let Some((start, end)) =
+                is_colon_range_not_col(inner_head, inner_tail, tail, scope_dir)
+            {
+                return Ok(SliceSpec::FileRange {
+                    raw: raw.to_owned(),
+                    path: inner_head.to_owned(),
+                    start,
+                    end,
+                });
+            }
             let line: u64 = strip_line_prefix(inner_tail)
                 .parse()
                 .map_err(|_| format!("invalid line number in '{raw}'"))?;
@@ -504,6 +709,13 @@ pub fn parse_spec(raw: &str, scope_dir: &Path) -> Result<SliceSpec, String> {
                 path: inner_head.to_owned(),
                 line,
             });
+        }
+
+        // `path:tail`, `path:eof`, `path:tail-N`
+        if !raw.ends_with(':')
+            && let Some(parsed) = parse_tail_anchor(tail, raw, head)
+        {
+            return parsed;
         }
 
         // `path:a-b`, `path:La-Lb`, `path:line`, `path:Lline`
@@ -1366,7 +1578,7 @@ pub(crate) fn extract_file_symbols(lines: &[String], lang: Lang) -> Vec<FileSymb
 }
 
 fn expand_const_item(lines: &[String], start_idx: usize, lang: Lang) -> usize {
-    let limit = (start_idx + 40).min(lines.len().saturating_sub(1));
+    let limit = (start_idx + 120).min(lines.len().saturating_sub(1));
     if lang == Lang::CCpp && lines[start_idx].trim_start().starts_with("#define") {
         let mut i = start_idx;
         while i < limit && lines[i].trim_end().ends_with('\\') {
@@ -2260,6 +2472,7 @@ struct RenderedSlice {
     lang: Lang,
     start_line: u64,
     end_line: u64,
+    total_lines: u64,
     span_hash8: String,
     redacted: bool,
     /// Active raw lines (sanitized & line-redacted, 1-based line numbers `start_line..=end_line`).
@@ -2327,13 +2540,22 @@ impl RenderedSlice {
             format!(" @{}", self.span_hash8)
         };
         let folded = self.folded_line_count();
+        let lines_part = if self.total_lines > 0 {
+            if self.start_line == 1 && self.end_line >= self.total_lines && folded == 0 {
+                format!(" lines={} eof", self.total_lines)
+            } else {
+                format!(" lines={}", self.total_lines)
+            }
+        } else {
+            String::new()
+        };
         let fold_part = if folded > 0 {
             format!(" (folded {folded}L)")
         } else {
             String::new()
         };
         format!(
-            "## {safe_path}{sym_part} L{}-L{}{hash_part}{fold_part}",
+            "## {safe_path}{sym_part} L{}-L{}{hash_part}{lines_part}{fold_part}",
             self.start_line, self.end_line
         )
     }
@@ -2897,51 +3119,129 @@ pub fn run_slice_with_client(
                         let total_lines = cache.files[file_idx].lines.len() as u64;
                         match spec {
                             SliceSpec::FileSymbol { symbol, .. } => {
-                                let file = &cache.files[file_idx];
-                                if let Some(sym) = match_symbol(&file.symbols, symbol) {
+                                let direct_or_fb = {
+                                    let file = &cache.files[file_idx];
+                                    if let Some(sym) = match_symbol(&file.symbols, symbol) {
+                                        Some(PendingInterval {
+                                            start: sym.line,
+                                            end: sym.end_line,
+                                            labels: vec![symbol.clone()],
+                                            notes: Vec::new(),
+                                        })
+                                    } else {
+                                        fallback_file_symbol(file, symbol)
+                                    }
+                                };
+                                if let Some(iv) = direct_or_fb {
+                                    push_interval(&mut groups, &mut group_by_file, file_idx, iv);
+                                } else {
+                                    let (req_rel, req_lang) = {
+                                        let f = &cache.files[file_idx];
+                                        (f.rel.clone(), f.lang)
+                                    };
+                                    match rescue_sibling_module_symbol(
+                                        &file_path, file_idx, &req_rel, req_lang, symbol,
+                                        &mut cache,
+                                    ) {
+                                        SiblingRescue::Unique {
+                                            file_idx: sib_idx,
+                                            interval,
+                                        } => {
+                                            push_interval(
+                                                &mut groups,
+                                                &mut group_by_file,
+                                                sib_idx,
+                                                interval,
+                                            );
+                                        }
+                                        sib_other => {
+                                            let near = nearest_symbols(
+                                                &cache.files[file_idx].symbols,
+                                                symbol,
+                                            );
+                                            let mut near_strs: Vec<String> = near
+                                                .iter()
+                                                .map(|(n, l)| format!("{n}@L{l}"))
+                                                .collect();
+                                            if let SiblingRescue::Ambiguous(sibs) = sib_other {
+                                                for s in sibs {
+                                                    if !near_strs.contains(&s) {
+                                                        near_strs.push(s);
+                                                    }
+                                                }
+                                            }
+                                            let msg = if near_strs.is_empty() {
+                                                format!("# not_found {raw}")
+                                            } else {
+                                                format!(
+                                                    "# not_found {raw}; nearest: {}",
+                                                    near_strs.join(", ")
+                                                )
+                                            };
+                                            misses.push(SliceMiss {
+                                                spec: raw.clone(),
+                                                kind: "not_found",
+                                                message: msg,
+                                                nearest: near_strs,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            SliceSpec::FileRange { start, end, .. } => {
+                                if total_lines == 0 {
+                                    misses.push(SliceMiss {
+                                        spec: raw.clone(),
+                                        kind: "eof",
+                                        message: format!("# eof {raw}; file has 0 lines"),
+                                        nearest: Vec::new(),
+                                    });
+                                } else if *start >= TAIL_SENTINEL_BASE && *end == u64::MAX {
+                                    let tail_n = (*start - TAIL_SENTINEL_BASE).max(1);
+                                    let actual_start =
+                                        total_lines.saturating_sub(tail_n - 1).max(1);
                                     push_interval(
                                         &mut groups,
                                         &mut group_by_file,
                                         file_idx,
                                         PendingInterval {
-                                            start: sym.line,
-                                            end: sym.end_line,
-                                            labels: vec![symbol.clone()],
+                                            start: actual_start,
+                                            end: total_lines,
+                                            labels: Vec::new(),
                                             notes: Vec::new(),
                                         },
                                     );
-                                } else if let Some(iv) = fallback_file_symbol(file, symbol) {
-                                    push_interval(&mut groups, &mut group_by_file, file_idx, iv);
-                                } else {
-                                    let near = nearest_symbols(&file.symbols, symbol);
-                                    let near_strs: Vec<String> =
-                                        near.iter().map(|(n, l)| format!("{n}@L{l}")).collect();
-                                    let msg = if near_strs.is_empty() {
-                                        format!("# not_found {raw}")
+                                } else if *start > total_lines {
+                                    if total_lines > LARGE_FILE_EOF_CLAMP_MIN_LINES {
+                                        let span = end
+                                            .saturating_sub(*start)
+                                            .saturating_add(1)
+                                            .clamp(40, 120);
+                                        let tail_start =
+                                            total_lines.saturating_sub(span - 1).max(1);
+                                        push_interval(
+                                            &mut groups,
+                                            &mut group_by_file,
+                                            file_idx,
+                                            PendingInterval {
+                                                start: tail_start,
+                                                end: total_lines,
+                                                labels: Vec::new(),
+                                                notes: vec![format!(
+                                                    "clamped_eof:{raw}->L{tail_start}-L{total_lines} (file has {total_lines} lines)"
+                                                )],
+                                            },
+                                        );
                                     } else {
-                                        format!(
-                                            "# not_found {raw}; nearest: {}",
-                                            near_strs.join(", ")
-                                        )
-                                    };
-                                    misses.push(SliceMiss {
-                                        spec: raw.clone(),
-                                        kind: "not_found",
-                                        message: msg,
-                                        nearest: near_strs,
-                                    });
-                                }
-                            }
-                            SliceSpec::FileRange { start, end, .. } => {
-                                if total_lines == 0 || *start > total_lines {
-                                    misses.push(SliceMiss {
-                                        spec: raw.clone(),
-                                        kind: "eof",
-                                        message: format!(
-                                            "# eof {raw}; file has {total_lines} lines"
-                                        ),
-                                        nearest: Vec::new(),
-                                    });
+                                        misses.push(SliceMiss {
+                                            spec: raw.clone(),
+                                            kind: "eof",
+                                            message: format!(
+                                                "# eof {raw}; file has {total_lines} lines"
+                                            ),
+                                            nearest: Vec::new(),
+                                        });
+                                    }
                                 } else {
                                     push_interval(
                                         &mut groups,
@@ -3025,6 +3325,7 @@ pub fn run_slice_with_client(
                     lang: Lang::Plain,
                     start_line: 0,
                     end_line: 0,
+                    total_lines: 0,
                     span_hash8: String::new(),
                     redacted: true,
                     raw_lines: Vec::new(),
@@ -3055,6 +3356,7 @@ pub fn run_slice_with_client(
                             redact_secret_line(&safe).into_owned()
                         })
                         .collect();
+                    let file_total_lines = file.lines.len() as u64;
                     rendered.push(RenderedSlice {
                         rel: file.rel.clone(),
                         labels,
@@ -3062,6 +3364,7 @@ pub fn run_slice_with_client(
                         lang: file.lang,
                         start_line: start,
                         end_line: start + raw_lines.len().saturating_sub(1) as u64,
+                        total_lines: file_total_lines,
                         span_hash8,
                         redacted: false,
                         raw_lines,
@@ -3107,10 +3410,16 @@ pub fn run_slice_with_client(
                 if !s.redacted && !s.span_hash8.is_empty() {
                     obj["hash"] = s.span_hash8.clone().into();
                 }
+                let folded = s.folded_line_count();
+                if !s.redacted && s.total_lines > 0 {
+                    obj["lines"] = s.total_lines.into();
+                    if s.start_line == 1 && s.end_line >= s.total_lines && folded == 0 {
+                        obj["eof"] = true.into();
+                    }
+                }
                 if s.redacted {
                     obj["redacted"] = true.into();
                 }
-                let folded = s.folded_line_count();
                 if folded > 0 {
                     obj["folded"] = (folded as u64).into();
                 }
@@ -3178,6 +3487,94 @@ pub fn run_slice_with_client(
     }
 
     if rendered.is_empty() { Ok(1) } else { Ok(0) }
+}
+
+enum SiblingRescue {
+    Unique {
+        file_idx: usize,
+        interval: PendingInterval,
+    },
+    Ambiguous(Vec<String>),
+    None,
+}
+
+fn rescue_sibling_module_symbol(
+    req_file_path: &Path,
+    req_file_idx: usize,
+    req_rel: &str,
+    req_lang: Lang,
+    symbol: &str,
+    cache: &mut FileCache,
+) -> SiblingRescue {
+    if !req_lang.is_code() {
+        return SiblingRescue::None;
+    }
+    let Some(parent) = req_file_path.parent() else {
+        return SiblingRescue::None;
+    };
+    let Ok(rd) = fs::read_dir(parent) else {
+        return SiblingRescue::None;
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    let mut hits: Vec<(usize, FileSymbol)> = Vec::new();
+    let mut scanned = 0usize;
+    for ent in entries {
+        if scanned >= MAX_SIBLING_MODULE_FILES {
+            break;
+        }
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        let fname = ent.file_name().to_string_lossy().into_owned();
+        if fname.starts_with('.') || Lang::from_rel_path(&fname) != req_lang {
+            continue;
+        }
+        let sib_path = ent.path();
+        if classify_sensitive_file(&sib_path) {
+            continue;
+        }
+        scanned += 1;
+        if let FileLoadOutcome::Ready(sib_idx) = cache.load(&sib_path) {
+            if sib_idx == req_file_idx {
+                continue;
+            }
+            if let Some(sym) = match_symbol(&cache.files[sib_idx].symbols, symbol)
+                && !sym.is_impl
+            {
+                hits.push((sib_idx, sym.clone()));
+            }
+        }
+    }
+    match hits.len() {
+        1 => {
+            let (sib_idx, sym) = hits.into_iter().next().unwrap();
+            let sib_rel = cache.files[sib_idx].rel.clone();
+            SiblingRescue::Unique {
+                file_idx: sib_idx,
+                interval: PendingInterval {
+                    start: sym.line,
+                    end: sym.end_line,
+                    labels: vec![symbol.to_owned()],
+                    notes: vec![format!(
+                        "defined_in:{sib_rel} (requested {req_rel}#{symbol})"
+                    )],
+                },
+            }
+        }
+        n if n > 1 => {
+            let cands = hits
+                .into_iter()
+                .take(MAX_NEAREST_CANDIDATES)
+                .map(|(idx, sym)| format!("{}#{}@L{}", cache.files[idx].rel, sym.name, sym.line))
+                .collect();
+            SiblingRescue::Ambiguous(cands)
+        }
+        _ => SiblingRescue::None,
+    }
 }
 
 fn push_interval(

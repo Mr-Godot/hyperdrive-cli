@@ -29,13 +29,14 @@ const DEFAULT_PER_FILE: u64 = 10;
 const DEFAULT_LINE_CHARS: u64 = 200;
 const AGENT_MAX_FILES: u64 = 25;
 const AGENT_PER_FILE: u64 = 3;
+const AGENT_SINGLE_FILE_PER_FILE: u64 = 25;
 const AGENT_LINE_CHARS: u64 = 160;
 const AGENT_TOKEN_BUDGET: u64 = 1_500;
 /// The agent line of a credential file (same text as the helper).
 pub const REDACTED: &str = "<redacted-secret-file>";
 
 /// Build, cache and VCS folders the helper skips below a search root.
-const ARTIFACT_FOLDERS: &[&str] = &[
+pub(crate) const ARTIFACT_FOLDERS: &[&str] = &[
     "target",
     "dist",
     "build",
@@ -501,6 +502,7 @@ struct Plan<'a> {
     scope: &'a Path,
     show_hidden: bool,
     hidden_only: bool,
+    include_artifacts: bool,
     max_size: u64,
     max_files: u64,
     per_file: u64,
@@ -510,6 +512,43 @@ struct Plan<'a> {
     redact: bool,
     names_named: bool,
     lower_exts: Vec<String>,
+}
+
+fn scope_is_inside_artifact_dir(scope: &Path) -> bool {
+    if scope
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .is_some_and(|name| {
+            ARTIFACT_FOLDERS
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(&name))
+        })
+    {
+        return true;
+    }
+    let mut cur = scope;
+    for depth in 0..=4 {
+        if cur.join("CACHEDIR.TAG").is_file() {
+            return true;
+        }
+        if depth > 0
+            && cur
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .is_some_and(|name| {
+                    name.eq_ignore_ascii_case("target")
+                        || name.eq_ignore_ascii_case("node_modules")
+                        || name.eq_ignore_ascii_case("DerivedData")
+                })
+        {
+            return true;
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    false
 }
 
 #[derive(Default)]
@@ -544,6 +583,8 @@ pub(crate) fn search_hidden_only(o: &GrepOpts, scope: &Path) -> Result<Value, St
 fn search_with(o: &GrepOpts, scope: &Path, hidden_only: bool) -> Result<Value, String> {
     let started = Instant::now();
     let matcher = Matcher::new(o)?;
+    let meta = fs::symlink_metadata(scope)
+        .map_err(|e| format!("cannot read '{}': {e}", scope.display()))?;
     let (before, after) = context_pair(o);
     let plan = Plan {
         o,
@@ -551,6 +592,7 @@ fn search_with(o: &GrepOpts, scope: &Path, hidden_only: bool) -> Result<Value, S
         scope,
         show_hidden: hidden_only || o.hidden || crate::path_contains_dot_component(scope),
         hidden_only,
+        include_artifacts: o.include_artifacts || scope_is_inside_artifact_dir(scope),
         max_size: o
             .size_max
             .unwrap_or(DEFAULT_MAX_FILESIZE)
@@ -565,7 +607,11 @@ fn search_with(o: &GrepOpts, scope: &Path, hidden_only: bool) -> Result<Value, S
             })
         },
         per_file: o.per_file.unwrap_or(if o.agent {
-            AGENT_PER_FILE
+            if meta.is_file() && !o.quiet {
+                AGENT_SINGLE_FILE_PER_FILE
+            } else {
+                AGENT_PER_FILE
+            }
         } else {
             DEFAULT_PER_FILE
         }),
@@ -587,8 +633,6 @@ fn search_with(o: &GrepOpts, scope: &Path, hidden_only: bool) -> Result<Value, S
     };
     let deadline = started + budget;
     let mut c = Counters::default();
-    let meta = fs::symlink_metadata(scope)
-        .map_err(|e| format!("cannot read '{}': {e}", scope.display()))?;
     if meta.is_file() {
         // A file named on the command line is searched whatever its name.
         if !hidden_only {
@@ -623,6 +667,15 @@ fn walk(
         .filter_map(Result::ok)
         .filter_map(|e| e.file_type().ok().map(|t| (e.file_name(), t)))
         .collect();
+    if depth > 0
+        && !plan.include_artifacts
+        && entries
+            .iter()
+            .any(|(name, kind)| kind.is_file() && name.eq_ignore_ascii_case("CACHEDIR.TAG"))
+    {
+        c.skipped_artifact_dirs += 1;
+        return;
+    }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, kind) in entries {
         if c.stopped {
@@ -657,7 +710,7 @@ fn walk(
 
 /// Whether to descend into `path` (a folder below the scope).
 fn keep_dir(plan: &Plan<'_>, c: &mut Counters, name: &str, path: &Path) -> bool {
-    if !plan.o.include_artifacts && ARTIFACT_FOLDERS.contains(&name) {
+    if !plan.include_artifacts && ARTIFACT_FOLDERS.contains(&name) {
         c.skipped_artifact_dirs += 1;
         return false;
     }

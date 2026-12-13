@@ -20,13 +20,14 @@ pub const COUNT_COLLAPSE_FILE_THRESHOLD: u64 = 8;
 pub const COUNT_EXTS_MIN_FILES: u64 = 5;
 const COUNT_EXTS_TOP_K: usize = 3;
 
-pub const SUBCOMMAND_HEADS: [&str; 25] = [
+pub const SUBCOMMAND_HEADS: [&str; 29] = [
     "g",
     "grep",
     "sizes",
     "du",
     "recent",
     "find",
+    "files",
     "status",
     "info",
     "roots",
@@ -36,6 +37,9 @@ pub const SUBCOMMAND_HEADS: [&str; 25] = [
     "patch",
     "pack",
     "slice",
+    "FILE",
+    "file",
+    "read",
     "dedup",
     "savings",
     "trace",
@@ -349,10 +353,10 @@ fn clause_can_end_before_plus(cur: &[String]) -> bool {
     };
     match head {
         "g" | "grep" => grep_clause_can_end(body),
-        "find" | "recent" => find_clause_can_end(body),
+        "find" | "files" | "recent" => find_clause_can_end(body),
         "blast" => blast_clause_can_end(body),
         "patch" => crate::patch_check::clause_can_end_before_plus(body),
-        "slice" => slice_clause_can_end(body),
+        "slice" | "FILE" | "file" | "read" => slice_clause_can_end(body),
         "trace" | "diag" => crate::trace_diag::clause_can_end_before_plus(body),
         "impact" | "diff-blast" => crate::impact::clause_can_end_before_plus(body),
         "run" => crate::run_compress::clause_can_end_before_plus(body),
@@ -1059,16 +1063,16 @@ fn parse_grep_file_header(line: &str) -> Option<(&str, bool)> {
         return None;
     }
     let body = line.strip_suffix(':')?.trim_end();
-    let no_count = if let Some(pos) = body.rfind(" (").filter(|_| body.ends_with(')')) {
+    let no_count = if let Some(pos) = body.rfind(" (")
+        && let Some(num_str) = body[pos + 2..].strip_suffix(')')
+        && num_str.parse::<u64>().is_ok()
+    {
         body[..pos].trim_end()
     } else {
         body
     };
-    if let Some(rel) = no_count.strip_suffix(" [def]") {
-        Some((rel.trim_end(), true))
-    } else {
-        Some((no_count, false))
-    }
+    let (rel, has_def) = crate::toon_sigil::strip_toon_file_badge(no_count);
+    Some((rel.trim_end(), has_def))
 }
 
 fn resolve_prefix_alias(rel: &str, prefixes: &HashMap<String, String>) -> String {

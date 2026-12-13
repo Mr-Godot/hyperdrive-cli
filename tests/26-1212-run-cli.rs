@@ -337,3 +337,101 @@ fn headless_eval_allows_run_by_default_and_blocks_under_no_exec() {
     );
     assert!(blocked.unwrap_err().contains("HYP_MCP_NO_EXEC=1"));
 }
+
+#[test]
+fn multi_package_cargo_test_strips_compiling_finished_running_and_filtered_out_boilerplate() {
+    let f = Fixture::new("multi-pkg-cargo");
+    let rt = f.0.join("rt");
+    fs::create_dir_all(&rt).unwrap();
+    f.write(
+        "src/lib.rs",
+        "pub fn compute(x: u32) -> u32 {\n    assert_eq!(x, 42);\n    x\n}\n",
+    );
+    f.write(
+        "multi_pass.sh",
+        "#!/bin/sh\n\
+         echo '   Compiling hyperdrive-core v0.1.0 (/repo/crates/hyperdrive-core)' >&2\n\
+         echo '   Compiling hd v0.1.0 (/repo/apps/hd)' >&2\n\
+         echo '    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.24s' >&2\n\
+         echo '     Running unittests src/lib.rs (target/debug/deps/hyperdrive_core-aaaa)' >&2\n\
+         echo 'running 18 tests'\n\
+         echo 'test core::a ... ok'\n\
+         echo 'test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'\n\
+         echo '     Running tests/26-1212-run-cli.rs (target/debug/deps/run_cli-bbbb)' >&2\n\
+         echo 'running 4 tests'\n\
+         echo 'test cli::b ... ok'\n\
+         echo 'test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s'\n\
+         echo '   Doc-tests hd' >&2\n\
+         echo 'running 0 tests'\n\
+         echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'\n",
+    );
+    f.write(
+        "multi_fail.sh",
+        "#!/bin/sh\n\
+         echo '   Compiling hyperdrive-core v0.1.0 (/repo/crates/hyperdrive-core)' >&2\n\
+         echo '   Compiling hd v0.1.0 (/repo/apps/hd)' >&2\n\
+         echo '    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.88s' >&2\n\
+         echo '     Running unittests src/lib.rs (target/debug/deps/hyperdrive_core-aaaa)' >&2\n\
+         echo 'running 18 tests'\n\
+         echo 'test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'\n\
+         echo '     Running unittests src/lib.rs (target/debug/deps/hd-cccc)' >&2\n\
+         echo 'running 2 tests'\n\
+         echo \"thread 'tests::bad_compute' panicked at src/lib.rs:2:5:\" >&2\n\
+         echo 'assertion `left == right` failed: left: 7, right: 42' >&2\n\
+         echo 'test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'\n\
+         exit 101\n",
+    );
+
+    let sock = f.0.join("missing/hyperdrive.sock");
+    let pass_sh = f.path("multi_pass.sh");
+    let pass_out = hyp_cmd(
+        &sock,
+        true,
+        &rt,
+        &[],
+        &["run", "-d", &f.path(""), "--no-spill", "--", &pass_sh],
+    );
+    assert_eq!(pass_out.status.code(), Some(0), "{pass_out:?}");
+    let pass_txt = stdout_str(&pass_out);
+    assert!(
+        pass_txt.starts_with("# run rc=0 ") && pass_txt.contains(" passed=22 failed=0 warnings=0"),
+        "{pass_txt}"
+    );
+    for noise in [
+        "Compiling ",
+        "Finished `test`",
+        "Running unittests",
+        "Running tests/",
+        "Doc-tests",
+        "0 filtered out",
+        "\nout: ",
+    ] {
+        assert!(!pass_txt.contains(noise), "leaked '{noise}':\n{pass_txt}");
+    }
+
+    let fail_sh = f.path("multi_fail.sh");
+    let fail_out = hyp_cmd(
+        &sock,
+        true,
+        &rt,
+        &[],
+        &["run", "-d", &f.path(""), "--no-spill", "--", &fail_sh],
+    );
+    assert_eq!(fail_out.status.code(), Some(101), "{fail_out:?}");
+    let fail_txt = stdout_str(&fail_out);
+    assert!(fail_txt.starts_with("# run rc=101 "), "{fail_txt}");
+    assert!(fail_txt.contains("passed=19 failed=1"), "{fail_txt}");
+    assert!(fail_txt.contains("## src/lib.rs L"), "{fail_txt}");
+    assert!(
+        fail_txt.contains("2:") && fail_txt.contains("assert_eq!(x, 42);"),
+        "{fail_txt}"
+    );
+    for noise in [
+        "Compiling ",
+        "Finished `test`",
+        "Running unittests",
+        "0 filtered out",
+    ] {
+        assert!(!fail_txt.contains(noise), "leaked '{noise}':\n{fail_txt}");
+    }
+}
