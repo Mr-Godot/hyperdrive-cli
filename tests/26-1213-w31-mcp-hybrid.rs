@@ -343,12 +343,12 @@ fn w31_mcp_hybrid_eager_mcp_sets_tool_search_false_with_zero_denied_tools_and_pa
         .collect();
     assert_eq!(inner.len(), 3, "{inner:?}");
     assert!(
-        inner[0].starts_with("1) Turn 1 ONLY (no rg/find/du/slice/patch): hyp g"),
+        inner[0].starts_with("1) Turn 1 (no rg/find/du/python3/wc/list_dir): hyp g"),
         "expected Grok Turn-1 single-hyp lead: {grok_txt}"
     );
     assert!(
-        grok_txt.contains("if editing: 0 hyp Turn 2+, 1 parallel Read")
-            && grok_txt.contains("1 parallel search_replace on target files ONLY + 1 test")
+        grok_txt.contains("exact/eof=full (Q&A: 0 Read); 1 follow-up hyp g ONLY if missed")
+            && grok_txt.contains("1 parallel Read + search_replace on target files ONLY + 1 test")
     );
 
     let printed = run_setup(&home.0, &["--print-rules"]);

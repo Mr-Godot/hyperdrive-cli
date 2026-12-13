@@ -690,8 +690,8 @@ fn slice_validation_binary_basename_and_format_switches() {
     assert_eq!(v["slices"][0]["s"], 1);
     assert_eq!(v["slices"][0]["e"], 3);
 
-    // Bare 0-arg `hyp slice` prints compact 2-line usage on stdout and exits 0; invalid args exit 2.
-    let bare_slice = run_hyp(&f.0, None, None, None, &["slice"]);
+    // 0-arg `hyp --slice` prints compact 2-line usage on stdout and exits 0; invalid args exit 2.
+    let bare_slice = run_hyp(&f.0, None, None, None, &["--slice"]);
     assert_eq!(bare_slice.status.code(), Some(0));
     assert!(stdout(&bare_slice).contains("usage: hyp slice"));
     assert_eq!(

@@ -148,9 +148,9 @@ fn w30_grok_rules_block_is_isolated_to_grok_and_preserves_claude_and_agy_byte_fo
     assert_eq!(inner.len(), 3, "expected 3 inner lines: {inner:?}");
 
     for needle in [
-        "1) Turn 1 ONLY (no rg/find/du/slice/patch): hyp g 'A|B|C' DIR.. (add -. if hidden; hyp sizes or hyp g -c ONLY if counting)",
-        "2) exact/eof=full (Q&A: 0 Read); if editing: 0 hyp Turn 2+, 1 parallel Read",
-        "3) 1 parallel search_replace on target files ONLY + 1 test",
+        "1) Turn 1 (no rg/find/du/python3/wc/list_dir): hyp g 'A|B|C' DIR.. (add -. if hidden; hyp sizes or hyp g -c ONLY to count)",
+        "2) exact/eof=full (Q&A: 0 Read); 1 follow-up hyp g ONLY if missed",
+        "3) 1 parallel Read + search_replace on target files ONLY + 1 test",
     ] {
         assert!(
             grok_block.contains(needle),
@@ -181,8 +181,8 @@ fn w30_grok_rules_block_is_isolated_to_grok_and_preserves_claude_and_agy_byte_fo
 fn w30_agent_patch_help_is_concise_and_full_patch_help_leads_with_old_new_and_append() {
     let tmp = TempHome::new("patch-help");
 
-    // 1. Agent CLI `hyp patch --help`, `hyp patch -h`, and `hyp patch` emit concise <=200B card.
-    for argv in [&["patch", "--help"][..], &["patch", "-h"], &["patch"]] {
+    // 1. Agent CLI `hyp patch --help`, `hyp patch -h`, and `hyp --patch` emit concise <=200B card.
+    for argv in [&["patch", "--help"][..], &["patch", "-h"], &["--patch"]] {
         let out = run_hyp_cli(&tmp.0, Some(("GROK_CLI", "1")), argv);
         assert_eq!(out.status.code(), Some(0), "{argv:?}");
         let txt = String::from_utf8(out.stdout).unwrap();

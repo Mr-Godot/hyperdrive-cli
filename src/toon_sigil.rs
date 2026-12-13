@@ -28,6 +28,34 @@ pub enum AgentFormat {
     Toon,
 }
 
+/// Output mode override from `HYP_OUTPUT=auto|grep|toon`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HypOutputPref {
+    Auto,
+    Grep,
+    Toon,
+}
+
+/// Parses `HYP_OUTPUT` (`auto`, `grep`, `toon`). Empty or unknown returns `None`.
+pub fn parse_hyp_output(raw: Option<&str>) -> Option<HypOutputPref> {
+    let val = raw?.trim();
+    if val.eq_ignore_ascii_case("auto") {
+        Some(HypOutputPref::Auto)
+    } else if val.eq_ignore_ascii_case("grep") {
+        Some(HypOutputPref::Grep)
+    } else if val.eq_ignore_ascii_case("toon") {
+        Some(HypOutputPref::Toon)
+    } else {
+        None
+    }
+}
+
+/// Reads `HYP_OUTPUT` from the current process environment.
+pub fn env_hyp_output() -> Option<HypOutputPref> {
+    let raw = std::env::var("HYP_OUTPUT").ok();
+    parse_hyp_output(raw.as_deref())
+}
+
 /// Parses `HYP_AGENT_FORMAT` (`toon`/`text`/`plain` vs `json`). Empty or unknown returns `None`.
 pub fn parse_env_format(raw: Option<&str>) -> Option<AgentFormat> {
     let val = raw?.trim();

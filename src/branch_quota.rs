@@ -21,7 +21,7 @@ use std::time::Instant;
 
 const MIN_BRANCHES: usize = 2;
 const MAX_BRANCHES: usize = 16;
-const MAX_PROBE_BRANCHES: usize = 8;
+const MAX_PROBE_BRANCHES: usize = 16;
 const AGENT_MAX_FILES: usize = 25;
 const AGENT_PER_FILE: usize = 3;
 const AGENT_SINGLE_FILE_PER_FILE: usize = 25;
@@ -226,7 +226,7 @@ struct BranchSpec {
 }
 
 impl BranchPlan {
-    /// Extracts simple top-level alternation branches (`2..=8`) from `opts` in eligible agent
+    /// Extracts simple top-level alternation branches (`2..=16`) from `opts` in eligible agent
     /// searches (`!count`, `!invert`, `!files_without_match`, `!quiet`, `offset == 0`).
     pub fn from_opts(opts: &GrepOpts) -> Option<Self> {
         if !opts.agent
@@ -1848,5 +1848,55 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert!(lines.contains(&json!("50:SYM_B 50")), "{lines:?}");
         assert!(primary.get("unmatched_branches").is_none());
+    }
+
+    #[test]
+    fn probes_all_12_branches_when_noisy_branch_1_dominates_primary_reply() {
+        let dir = PathBuf::from("/repo");
+        let branches: Vec<String> = (1..=12).map(|i| format!("BR_SYM_{i:02}")).collect();
+        let joined = branches.join("|");
+        let opts = agent_opts(&[&joined, "."]);
+        let mut primary = json!({
+            "b": "/repo",
+            "m": 41,
+            "total_matching_files": 36,
+            "us": 50,
+            "trunc": true,
+            "f": (0..25)
+                .map(|i| json!([format!("noisy/n_{i:02}.rs"), 1, ["1:BR_SYM_01();"]]))
+                .collect::<Vec<_>>()
+        });
+
+        apply(&opts, &dir, &mut primary, |sub| {
+            let pat = sub.pattern.as_deref().unwrap_or("");
+            if let Some(num_s) = pat.strip_prefix("BR_SYM_")
+                && let Ok(idx) = num_s.parse::<usize>()
+                && (2..=12).contains(&idx)
+                && !sub.hidden
+            {
+                return Ok(json!({
+                    "b": "/repo",
+                    "m": 1,
+                    "total_matching_files": 1,
+                    "us": 10,
+                    "f": [[format!("rare/b_{idx:02}.rs"), 1, [format!("{idx}:BR_SYM_{idx:02}();")]]]
+                }));
+            }
+            Ok(json!({"b": "/repo", "m": 0, "total_matching_files": 0, "us": 5, "f": []}))
+        })
+        .unwrap();
+
+        assert!(
+            primary.get("unmatched_branches").is_none(),
+            "unexpected unmatched_branches: {primary}"
+        );
+        let rendered = serde_json::to_string(&primary["f"]).unwrap();
+        for idx in 1..=12 {
+            let needle = format!("BR_SYM_{idx:02}");
+            assert!(
+                rendered.contains(&needle),
+                "missing branch {needle} in scheduled files: {rendered}"
+            );
+        }
     }
 }

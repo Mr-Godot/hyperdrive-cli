@@ -46,7 +46,7 @@ const RESTART_HINT: &str =
 const RESTART_HINT: &str = "  fix: restart hyperdrive-helper";
 
 pub const GREP_HELP: &str = "\
-{PROG} grep - search file contents (aliases: {PROG} g, {PROG} --grep)
+{PROG} grep - search file contents (aliases: {PROG} g, {PROG} --grep, hgrep)
 The index picks candidate files first; binary, cloud-only and huge files are skipped.
 Paths outside the index (for example /tmp), or with no helper running, are searched
 directly with the same rules.
@@ -54,6 +54,7 @@ directly with the same rules.
 USAGE:
   {PROG} grep [FLAGS] <PATTERN> [PATH...]          PATH defaults to the current dir
   {PROG} grep [FLAGS] -P <PAT> [-P <PAT>] [PATH...]  several literals, any may match
+  hgrep [FLAGS] <PATTERN> [PATH...]                drop-in grep/rg symlink (= {PROG} g)
 
 EXAMPLES:
   {PROG} g TODO                          literal text under the current dir
@@ -123,12 +124,13 @@ OUTPUT:
   -h, --no-filename        no 'path:' prefix ('{PROG} g -h' alone prints this help)
       --stats              files searched, files matched, matching lines and time on stderr
   -0, --print0             NUL-separated paths (implies --files)
+      --classic            force classic 'path:line:text' grep output (aliases: --grep-output, --grep)
       --pipe               force 'path:line:text' output
       --vimgrep            force 'path:line:col:text' output
   -q, --quiet              suppress output; exit 0 on match, 1 on no match
   -j, --json               full JSON reply (with total_matching_files)
   -a, --agent              compact JSON for LLMs (secret files redacted; total_matching_files)
-      --toon               column-0 plain factored text for LLMs (default in auto-agent mode)
+      --toon               column-0 plain factored text (even on TTY; default in auto-agent)
       --token-budget <N>   agent reply cap in tokens (200 to 8000, default 1500)
       --no-fold            disable repetitive call-site template folding in agent mode
       --no-xref            disable import folding and callee fusion in agent mode
@@ -148,11 +150,17 @@ COMPATIBILITY (accepted from grep/rg):
 ENVIRONMENT:
   HYPERDRIVE_TIER0=1       skip the helper and search files directly
   HYPERDRIVE_NO_TIER0=1    fail instead of searching directly when no helper runs
+  HYP_OUTPUT               output mode: auto (default), grep, or toon
   HYP_AGENT_FORMAT         auto-agent format: toon (default) or json
   HYP_FORCE_HUMAN=1        never switch to agent mode automatically";
 
 pub fn grep_help_text(prog: &str) -> String {
-    GREP_HELP.replace("{PROG}", prog)
+    let base = if matches!(prog, "hgrep" | "hfind") {
+        "hyp"
+    } else {
+        prog
+    };
+    GREP_HELP.replace("{PROG}", base)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -192,6 +200,8 @@ pub struct GrepOpts {
     pub include_artifacts: bool,
     pub binary: bool,
     pub agent: bool,
+    /// True when `-a` / `--agent` was explicitly passed on the CLI.
+    pub explicit_agent: bool,
     /// Agent mode was turned on by the environment (an AI agent runs `hyp`), not by `-a`:
     /// exit codes stay as in grep (1 on no match).
     pub auto_agent: bool,
@@ -199,6 +209,8 @@ pub struct GrepOpts {
     pub json: bool,
     pub print0: bool,
     pub pipe: bool,
+    /// True when `--grep` (or `HYP_OUTPUT=grep`) explicitly forced classic `path:line:text`.
+    pub force_grep_output: bool,
     pub vimgrep: bool,
     pub quiet: bool,
     pub no_trigram: bool,
@@ -259,6 +271,11 @@ fn parse_context(raw: &str, flag: &str) -> Result<u64, String> {
 
 fn canonical_scope_at(cwd: &Path, raw: &str) -> Result<PathBuf, String> {
     let path = crate::resolve_at(cwd, raw);
+    if !path.exists()
+        && let Some(ws_dir) = crate::resolve_workspace_subdir_checked_at(cwd, raw)?
+    {
+        return Ok(ws_dir);
+    }
     let resolved = client::strip_verbatim_prefix(
         fs::canonicalize(&path)
             .map_err(|e| format!("cannot resolve path '{}': {e}", path.display()))?,
@@ -331,7 +348,7 @@ fn try_coalesce_unquoted_pattern(o: &mut GrepOpts, cwd: &Path, positionals: &[St
     let mut split = 0usize;
     while split < positionals.len()
         && is_coalesce_ident_token(&positionals[split])
-        && !crate::resolve_at(cwd, &positionals[split]).exists()
+        && !crate::scope_exists_at(cwd, &positionals[split])
     {
         split += 1;
     }
@@ -380,11 +397,11 @@ fn try_coalesce_unquoted_pattern(o: &mut GrepOpts, cwd: &Path, positionals: &[St
 }
 
 fn push_scope_arg_at(o: &mut GrepOpts, cwd: &Path, raw: &str) -> Result<(), String> {
-    if crate::resolve_at(cwd, raw).exists() {
+    if crate::scope_exists_at(cwd, raw) {
         return push_scope(&mut o.scopes, canonical_scope_at(cwd, raw)?);
     }
     let (base, range) = crate::idiom_absorb::split_path_and_range(raw)?;
-    if crate::resolve_at(cwd, base).exists() {
+    if crate::scope_exists_at(cwd, base) {
         let canon = canonical_scope_at(cwd, base)?;
         if let Some(r) = range {
             if !canon.is_file() {
@@ -647,7 +664,7 @@ fn has_pattern_after(rest_args: &[String], cwd: &Path) -> bool {
     }
 
     after_positionals.len() >= 2
-        || (after_positionals.len() == 1 && !crate::resolve_at(cwd, after_positionals[0]).exists())
+        || (after_positionals.len() == 1 && !crate::scope_exists_at(cwd, after_positionals[0]))
         || after_e_vals.iter().any(|v| !looks_like_ext(v))
 }
 
@@ -803,7 +820,14 @@ pub fn parse_grep_args_at(args: &[String], cwd: &Path) -> Result<Option<GrepOpts
             "--ignore-case" => o.case = "insensitive",
             "--case-sensitive" => o.case = "sensitive",
             "--smart-case" => o.case = "smart",
-            "--agent" => o.agent = true,
+            "--agent" => {
+                o.agent = true;
+                o.explicit_agent = true;
+            }
+            "--classic" | "--grep-output" | "--grep" => {
+                o.pipe = true;
+                o.force_grep_output = true;
+            }
             "--toon" => {
                 o.agent = true;
                 o.toon = true;
@@ -944,7 +968,10 @@ pub fn parse_grep_args_at(args: &[String], cwd: &Path) -> Result<Option<GrepOpts
                         'q' => o.quiet = true,
                         '0' => o.print0 = true,
                         '.' => o.hidden = true,
-                        'a' => o.agent = true,
+                        'a' => {
+                            o.agent = true;
+                            o.explicit_agent = true;
+                        }
                         'j' => o.json = true,
                         'P' => {
                             o.patterns.push(take_val(&mut i, ch)?);
@@ -1031,7 +1058,7 @@ pub fn parse_grep_args_at(args: &[String], cwd: &Path) -> Result<Option<GrepOpts
     if !e_vals.is_empty() {
         let pattern_elsewhere = !o.patterns.is_empty()
             || positionals.len() >= 2
-            || (positionals.len() == 1 && !crate::resolve_at(cwd, &positionals[0]).exists());
+            || (positionals.len() == 1 && !crate::scope_exists_at(cwd, &positionals[0]));
         if pattern_elsewhere && e_vals.iter().all(|v| looks_like_ext(v)) {
             for val in &e_vals {
                 o.exts.push(parse_ext(val)?);
@@ -1121,8 +1148,9 @@ pub fn parse_grep_args_at(args: &[String], cwd: &Path) -> Result<Option<GrepOpts
                             Err(e) => {
                                 let (base, _) = crate::idiom_absorb::split_path_and_range(raw)
                                     .unwrap_or((raw.as_str(), None));
-                                if !crate::resolve_at(cwd, raw).exists()
-                                    && !crate::resolve_at(cwd, base).exists()
+                                if !crate::scope_exists_at(cwd, raw)
+                                    && !crate::scope_exists_at(cwd, base)
+                                    && !e.starts_with("ambiguous workspace path")
                                     && !e.starts_with("invalid line")
                                     && !e.starts_with("line range in")
                                     && !e.starts_with("too many")

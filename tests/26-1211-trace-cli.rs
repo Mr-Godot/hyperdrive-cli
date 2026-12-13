@@ -226,7 +226,7 @@ Caused by:
         None,
         Some(("CLAUDECODE", "1")),
         None,
-        &["trace"],
+        &["--trace"],
         Some(&raw_log),
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
@@ -269,13 +269,13 @@ Caused by:
     assert!(s.contains("9:     assert_eq!(code, expected);"), "{s}");
     assert!(s.trim_end().ends_with("# end"), "{s}");
 
-    // `hyp diag` alias works identically.
+    // `hyp --diag` alias works identically.
     let diag = run_hyp_pipe(
         &f.0,
         None,
         Some(("CLAUDECODE", "1")),
         None,
-        &["diag", "--no-spill"],
+        &["--diag", "--no-spill"],
         Some(&raw_log),
     );
     assert_eq!(diag.status.code(), Some(0));

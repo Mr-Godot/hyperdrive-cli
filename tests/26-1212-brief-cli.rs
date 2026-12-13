@@ -372,8 +372,8 @@ fn brief_fuses_defs_blast_tests_config_and_redacts_secrets_strictly() {
         txt.len()
     );
 
-    // 6. Alias `hyp context` produces identical output; `-j` emits structured JSON.
-    let alias_out = run_hyp(None, &[("CLAUDECODE", "1")], &["context", ticket, &root]);
+    // 6. Alias `hyp --context` produces identical output; `-j` emits structured JSON.
+    let alias_out = run_hyp(None, &[("CLAUDECODE", "1")], &["--context", ticket, &root]);
     assert_eq!(alias_out.status.code(), Some(0));
     assert_eq!(alias_out.stdout, out.stdout);
 

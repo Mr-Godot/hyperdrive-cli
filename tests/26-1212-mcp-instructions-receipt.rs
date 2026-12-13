@@ -51,13 +51,7 @@ fn eval_headless(cwd: &std::path::Path, argv: &[&str], fmt: EvalFormat) -> (i32,
 fn headless_help_and_subcmd_help_stay_compact_while_preserving_cli_and_help_full() {
     let f = Fixture::new("help");
 
-    for argv in [
-        &["help"][..],
-        &["-h"],
-        &["--help"],
-        &["g", "--help"],
-        &["g", "-h"],
-    ] {
+    for argv in [&["-h"][..], &["--help"], &["g", "--help"], &["g", "-h"]] {
         let (rc, txt) = eval_headless(&f.0, argv, EvalFormat::AgentToon);
         assert_eq!(rc, 0, "{argv:?}: {txt}");
         assert!(

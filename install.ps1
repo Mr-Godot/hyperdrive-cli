@@ -3,9 +3,10 @@
 Installs the Hyperdrive command line tools on Windows and registers Hyperdrive with AI coding agents.
 
 .DESCRIPTION
-Copies hyp.exe, hd.exe, hyperdrive-helper.exe and hyperdrive-mcp.exe into the install
-directory (default: %LOCALAPPDATA%\FastFinder\bin), adds that directory to the User PATH and
-runs `hyp.exe setup --agents`.
+Copies hyp.exe, hyperdrive-helper.exe and hyperdrive-mcp.exe into the install
+directory (default: %LOCALAPPDATA%\FastFinder\bin), creates hd.exe, hgrep.exe
+and hfind.exe NTFS hardlinks, adds that directory to the User PATH and runs
+`hyp.exe --setup --agents`.
 
 .PARAMETER From
 Directory holding the built binaries. Default: this script's directory, else
@@ -15,7 +16,7 @@ Directory holding the built binaries. Default: this script's directory, else
 Install directory. Default: %LOCALAPPDATA%\FastFinder\bin.
 
 .PARAMETER NoSetup
-Do not run `hyp.exe setup --agents`.
+Do not run `hyp.exe --setup --agents`.
 
 .PARAMETER DryRun
 Print what would happen; nothing is copied or changed.
@@ -123,15 +124,43 @@ if (-not $sameDir) {
     }
 }
 
-# hd.exe and hyp.exe are the same program: if only one was built, copy it to the other name.
+# hd.exe, hgrep.exe, and hfind.exe share the hyp.exe binary via NTFS hardlinks (copy fallback across volumes).
 $srcHyp = Join-Path $src 'hyp.exe'
 $srcHd = Join-Path $src 'hd.exe'
 $hasHyp = Test-Path -LiteralPath $srcHyp -PathType Leaf
 $hasHd = Test-Path -LiteralPath $srcHd -PathType Leaf
-if ($hasHyp -and -not $hasHd) {
-    Install-Bin $srcHyp 'hd.exe'
-} elseif ($hasHd -and -not $hasHyp) {
+if ($hasHd -and -not $hasHyp) {
     Install-Bin $srcHd 'hyp.exe'
+}
+
+$cliTarget = Join-Path $Prefix 'hyp.exe'
+if (-not (Test-Path -LiteralPath $cliTarget -PathType Leaf)) {
+    $cliTarget = if ($hasHyp) { $srcHyp } else { $srcHd }
+}
+
+function Install-AliasLink([string]$AliasName, [bool]$OverwriteExisting) {
+    $aliasDst = Join-Path $Prefix $AliasName
+    if (-not $OverwriteExisting -and (Test-Path -LiteralPath $aliasDst)) {
+        return
+    }
+    if ($DryRun) {
+        Write-Host "[dry-run] hardlink $aliasDst -> $cliTarget"
+        return
+    }
+    try {
+        New-Item -ItemType HardLink -Path $aliasDst -Target $cliTarget -Force -ErrorAction Stop | Out-Null
+    } catch {
+        Copy-Item -LiteralPath $cliTarget -Destination $aliasDst -Force
+    }
+    Unblock-File -LiteralPath $aliasDst -ErrorAction SilentlyContinue
+    Write-Host "  linked $aliasDst -> $cliTarget"
+}
+
+if ($hasHyp -and -not $hasHd) {
+    Install-AliasLink 'hd.exe' $true
+}
+foreach ($aliasExe in @('hgrep.exe', 'hfind.exe')) {
+    Install-AliasLink $aliasExe $false
 }
 
 if ($missing.Count -gt 0) {
@@ -166,7 +195,7 @@ if ($sessionParts -notcontains $Prefix) {
 }
 
 if ($NoSetup) {
-    Write-Host "Skipping agent setup (-NoSetup). Run 'hyp setup --agents' later."
+    Write-Host "Skipping agent setup (-NoSetup). Run 'hyp --setup --agents' later."
     exit 0
 }
 
@@ -187,11 +216,11 @@ if (-not $setupBin) {
     throw "cannot find hyp.exe in $setupDir to run setup"
 }
 
-Write-Host "Configuring AI coding agents: $setupBin setup --agents"
+Write-Host "Configuring AI coding agents: $setupBin --setup --agents"
 if ($DryRun) {
-    & $setupBin setup --agents --dry-run
+    & $setupBin --setup --agents --dry-run
 } else {
-    & $setupBin setup --agents
+    & $setupBin --setup --agents
 }
 if ($LASTEXITCODE -ne 0) {
     throw "hyp setup failed with exit code $LASTEXITCODE"

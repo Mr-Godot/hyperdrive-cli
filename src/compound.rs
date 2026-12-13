@@ -20,7 +20,7 @@ pub const COUNT_COLLAPSE_FILE_THRESHOLD: u64 = 8;
 pub const COUNT_EXTS_MIN_FILES: u64 = 5;
 const COUNT_EXTS_TOP_K: usize = 3;
 
-pub const SUBCOMMAND_HEADS: [&str; 29] = [
+pub const SUBCOMMAND_HEADS: [&str; 30] = [
     "g",
     "grep",
     "sizes",
@@ -50,6 +50,7 @@ pub const SUBCOMMAND_HEADS: [&str; 29] = [
     "brief",
     "context",
     "rename",
+    "revert",
 ];
 
 const GREP_VALUE_LONG_FLAGS: [&str; 24] = [
@@ -166,15 +167,25 @@ fn skip_leading_output_flags(args: &[String]) -> &[String] {
     &args[i..]
 }
 
+fn is_compound_head(tok: &str) -> bool {
+    if tok == "-G" || SUBCOMMAND_HEADS.contains(&tok) {
+        return true;
+    }
+    tok.strip_prefix("--")
+        .is_some_and(|bare| SUBCOMMAND_HEADS.contains(&bare) || matches!(bare, "setup" | "doctor"))
+}
+
 fn starts_with_subcommand_head(args: &[String]) -> bool {
     let body = skip_leading_output_flags(args);
     let Some(first) = body.first().map(String::as_str) else {
         return false;
     };
-    if SUBCOMMAND_HEADS.contains(&first) {
+    if is_compound_head(first) {
         return true;
     }
-    if let Some(k) = body.iter().position(|a| a == "sizes")
+    if let Some(k) = body
+        .iter()
+        .position(|a| matches!(a.as_str(), "sizes" | "--sizes" | "--du"))
         && k > 0
         && body[..k].iter().all(|a| crate::is_sizes_flag(a))
     {
@@ -348,8 +359,13 @@ fn slice_clause_can_end(body: &[String]) -> bool {
 
 fn clause_can_end_before_plus(cur: &[String]) -> bool {
     let body = skip_leading_output_flags(cur);
-    let Some(head) = body.first().map(String::as_str) else {
+    let Some(raw_head) = body.first().map(String::as_str) else {
         return false;
+    };
+    let head = if raw_head == "-G" {
+        "grep"
+    } else {
+        raw_head.strip_prefix("--").unwrap_or(raw_head)
     };
     match head {
         "g" | "grep" => grep_clause_can_end(body),
@@ -415,7 +431,7 @@ fn is_quoted_subcommand(raw: &str) -> bool {
     let Some(first) = trimmed.split_whitespace().next() else {
         return false;
     };
-    SUBCOMMAND_HEADS.contains(&first) || crate::is_sizes_flag(first)
+    is_compound_head(first) || crate::is_sizes_flag(first)
 }
 
 /// Minimal shell-style word splitter for `hyp q "g -c PAT d1" "sizes d1"`.
@@ -501,7 +517,7 @@ pub fn detect_compound(raw: &[String]) -> Result<Option<CompoundPlan>, String> {
     if rest.is_empty() {
         return Ok(None);
     }
-    if rest[0] == "q" {
+    if rest[0] == "--q" || (rest[0] == "q" && rest.len() >= 2) {
         let q_args = &rest[1..];
         if q_args.is_empty()
             || matches!(
@@ -574,6 +590,7 @@ pub(crate) struct CompoundRunCtx<'a> {
     pub cwd: &'a Path,
     pub in_agent_env: bool,
     pub env_fmt: Option<crate::toon_sigil::AgentFormat>,
+    pub hyp_output: Option<crate::toon_sigil::HypOutputPref>,
     pub default_human: bool,
     pub force_json: bool,
     pub raw_json: bool,
@@ -597,6 +614,7 @@ pub fn run_compound(
         cwd: Path::new("."),
         in_agent_env,
         env_fmt: crate::toon_sigil::env_agent_format(),
+        hyp_output: crate::toon_sigil::env_hyp_output(),
         default_human: false,
         force_json: false,
         raw_json: false,
@@ -658,6 +676,13 @@ pub(crate) fn run_compound_with_writer(
                 if ctx.headless {
                     crate::guard_headless_mode(&mode).map_err(|e| (err_code, e))?;
                 }
+                crate::apply_hyp_output_pref(
+                    &mut mode,
+                    global_toon || clause_toon,
+                    human,
+                    ctx.in_agent_env,
+                    ctx.hyp_output,
+                );
                 if !human && ctx.in_agent_env {
                     crate::apply_auto_agent_at(&mut mode, ctx.cwd);
                 }
@@ -1372,11 +1397,27 @@ fn emit_merged_clauses(
 
 fn clause_label(args: &[String]) -> String {
     let body = skip_leading_output_flags(args);
-    match body.first().map(String::as_str) {
-        Some("grep") => "g".to_owned(),
-        Some("du") => "sizes".to_owned(),
-        Some(head) if SUBCOMMAND_HEADS.contains(&head) => head.to_owned(),
-        _ if body.iter().any(|a| a == "sizes") => "sizes".to_owned(),
+    let raw = body.first().map(String::as_str).unwrap_or("");
+    if raw == "-G" {
+        return "g".to_owned();
+    }
+    let norm = raw.strip_prefix("--").unwrap_or(raw);
+    match norm {
+        "grep" | "g" => "g".to_owned(),
+        "du" | "sizes" => "sizes".to_owned(),
+        "FILE" | "file" | "read" => "slice".to_owned(),
+        "diag" => "trace".to_owned(),
+        "diff-blast" => "impact".to_owned(),
+        "context" => "brief".to_owned(),
+        head if SUBCOMMAND_HEADS.contains(&head) || matches!(head, "setup" | "doctor") => {
+            head.to_owned()
+        }
+        _ if body
+            .iter()
+            .any(|a| matches!(a.as_str(), "sizes" | "--sizes" | "--du")) =>
+        {
+            "sizes".to_owned()
+        }
         _ => "find".to_owned(),
     }
 }
@@ -1407,11 +1448,45 @@ fn parse_clause(args: &[String]) -> Result<crate::CommandMode, String> {
 }
 
 fn parse_clause_at(args: &[String], cwd: &Path) -> Result<crate::CommandMode, String> {
-    if args.first().map(String::as_str) == Some("find") {
+    let Some(first) = args.first().map(String::as_str) else {
+        return crate::parse_args_at(args, cwd);
+    };
+    if matches!(first, "find" | "--find") {
         return Ok(match crate::parse_search_opts_at(&args[1..], false, cwd)? {
             None => crate::CommandMode::Help,
             Some(opts) => crate::CommandMode::Find(opts),
         });
+    }
+    let mapped = match first {
+        "g" | "grep" | "--g" => Some("--grep"),
+        "sizes" | "du" => Some("--sizes"),
+        "recent" => Some("--recent"),
+        "files" => Some("--files"),
+        "status" | "info" => Some("--status"),
+        "roots" => Some("--roots"),
+        "root" => Some("--root"),
+        "map" => Some("--map"),
+        "blast" => Some("--blast"),
+        "patch" => Some("--patch"),
+        "pack" => Some("--pack"),
+        "slice" | "FILE" | "file" | "read" => Some("--slice"),
+        "dedup" => Some("--dedup"),
+        "savings" => Some("--savings"),
+        "trace" | "diag" => Some("--trace"),
+        "impact" | "diff-blast" => Some("--impact"),
+        "run" => Some("--run"),
+        "brief" | "context" => Some("--brief"),
+        "rename" => Some("--rename"),
+        "revert" => Some("--revert"),
+        "setup" => Some("--setup"),
+        "doctor" => Some("--doctor"),
+        _ => None,
+    };
+    if let Some(flag_head) = mapped {
+        let mut rewritten = Vec::with_capacity(args.len());
+        rewritten.push(flag_head.to_owned());
+        rewritten.extend_from_slice(&args[1..]);
+        return crate::parse_args_at(&rewritten, cwd);
     }
     crate::parse_args_at(args, cwd)
 }

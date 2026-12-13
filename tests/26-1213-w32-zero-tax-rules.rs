@@ -219,13 +219,11 @@ fn w32_zero_tax_rules_setup_isolates_grok_and_claude_cards_and_upserts_claude_2_
             && !grok_inner[2].contains("patch"),
         "GROK_RULES_BLOCK must omit slice/patch usage:\n{grok}"
     );
-    assert!(grok.contains("Turn 1 ONLY"));
-    assert!(
-        grok.contains("exact/eof=full (Q&A: 0 Read); if editing: 0 hyp Turn 2+, 1 parallel Read")
-    );
-    assert!(grok.contains("1 parallel search_replace on target files ONLY + 1 test"));
+    assert!(grok.contains("1) Turn 1 (no rg/find/du/python3/wc/list_dir):"));
+    assert!(grok.contains("exact/eof=full (Q&A: 0 Read); 1 follow-up hyp g ONLY if missed"));
+    assert!(grok.contains("1 parallel Read + search_replace on target files ONLY + 1 test"));
 
-    // 3. Claude (`CLAUDE_RULES_BLOCK`) is <= 296 B, 3 inner lines, banning `|head`, `|tail`, `sed`, and `py` edits.
+    // 3. Claude (`CLAUDE_RULES_BLOCK`) is <= 296 B, 3 inner lines, banning `|head`, `|tail`, `python3`/`sed`/`heredoc` edits.
     let claude = fs::read_to_string(home.0.join(".claude/CLAUDE.md")).unwrap();
     assert!(claude.len() <= 296, "claude len={}: {claude}", claude.len());
     let claude_inner: Vec<&str> = claude.lines().filter(|l| !l.starts_with("<!--")).collect();
@@ -235,7 +233,7 @@ fn w32_zero_tax_rules_setup_isolates_grok_and_claude_cards_and_upserts_claude_2_
         "`|head`",
         "`|tail`",
         "no 2nd hyp g",
-        "Parallel Edit(no py)",
+        "Use native Read + parallel Edit (NEVER python3/sed/heredoc to read or edit)",
     ] {
         assert!(claude.contains(needle), "missing {needle}: {claude}");
     }
@@ -275,10 +273,10 @@ fn w32_zero_tax_rules_setup_isolates_grok_and_claude_cards_and_upserts_claude_2_
         let hook_txt = String::from_utf8(hook_out.stdout).unwrap();
         assert_eq!(
             hook_txt.trim_end(),
-            "Use hyp for search (no grep/rg/find/sed/|head/|tail): put ALL symbols in 1 Turn-1 hyp g 'A|B|C|D' (no 2nd hyp g); 1 slice f1:a-b f2:c-d or Read; Edit; hyp run -- cargo test.",
+            "Use hyp for search (no grep/rg/find/|head/|tail): put ALL symbols in 1 Turn-1 hyp g 'A|B|C|D' (no 2nd hyp g); use native Read + parallel Edit (NEVER python3/sed/heredoc to read or edit); hyp run -- cargo test.",
             "{hook_txt}"
         );
-        assert!(hook_txt.len() <= 175, "hook_txt={}", hook_txt.len());
+        assert!(hook_txt.len() <= 220, "hook_txt={}", hook_txt.len());
     }
 
     // 5. Repeat `--rules` run is strictly idempotent (`already_configured`, zero byte diff).

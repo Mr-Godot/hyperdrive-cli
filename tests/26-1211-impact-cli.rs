@@ -264,12 +264,12 @@ fn partitions_sig_changed_vs_body_only_and_hunk_unupdated_callers() {
     );
     assert!(toon.ends_with("# end\n"), "{toon}");
 
-    // JSON mode + `diff-blast` alias.
+    // JSON mode + `--diff-blast` alias.
     let jout = hyp_cmd(
         &sock,
         true,
         &[("HYP_AGENT_FORMAT", "json")],
-        &["diff-blast", &root],
+        &["--diff-blast", &root],
     );
     assert_eq!(jout.status.code(), Some(0));
     let v: Value = serde_json::from_str(stdout_str(&jout).trim()).unwrap();

@@ -52,6 +52,8 @@ const SLUG_ALIASES: [&str; 1] = ["oh-my-pi"];
 
 pub const STATUS_UPDATED: &str = "updated";
 pub const STATUS_ALREADY: &str = "already_configured";
+pub const STATUS_REVERTED: &str = "reverted";
+pub const STATUS_CLEAN: &str = "already_clean";
 pub const STATUS_SKIPPED: &str = "skipped_not_installed";
 
 /// Environment variables the setup reads (snapshotted once into [`SetupEnv`]).
@@ -95,6 +97,27 @@ pub struct SetupOpts {
     pub rules: bool,
     /// `--print-rules`: print the idiom card and exit.
     pub print_rules: bool,
+    /// `--revert` / `--uninstall`: remove Hyperdrive MCP entries, rules, hooks, shims, and links.
+    pub revert: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RevertOpts {
+    pub all: bool,
+    pub agents: Vec<String>,
+    pub dry_run: bool,
+    pub json: bool,
+}
+
+impl SetupOpts {
+    pub fn to_revert_opts(&self) -> RevertOpts {
+        RevertOpts {
+            all: self.all,
+            agents: self.agents.clone(),
+            dry_run: self.dry_run,
+            json: self.json,
+        }
+    }
 }
 
 /// Start marker of the managed `hyp` idiom card.
@@ -109,31 +132,31 @@ patch (f.. --old A --new B)+|rename Old New (code-only) [--verify 'CMD'];brief;r
 <!-- hyp:end -->
 ";
 
-/// Dedicated `<= 295` B (`295` B, 3 inner lines) idiom card for `.grok/AGENTS.md` (`EXP-W36`):
-/// enforces 1 Turn-1 `hyp g` shell call (`-.` hidden; `hyp sizes` or `hyp g -c` ONLY if count),
-/// direct Q&A answers on `exact`/`eof` (`0` Read), and 1 parallel `Read` + `search_replace` on
-/// target files ONLY (`0` Turn-2+ `hyp` loops).
+/// Dedicated `<= 295` B (`291` B, 3 inner lines) idiom card for `.grok/AGENTS.md` (`EXP-W37`):
+/// enforces 1 Turn-1 `hyp g` shell call (never `python3`/`wc`/`list_dir`), direct Q&A answers on
+/// `exact`/`eof` (`0` Read), max 1 targeted follow-up `hyp g` ONLY if a symbol was missed, and
+/// 1 parallel `Read` + `search_replace` on target files ONLY + 1 test.
 pub const GROK_RULES_BLOCK: &str = "<!-- hyp:start -->
-1) Turn 1 ONLY (no rg/find/du/slice/patch): hyp g 'A|B|C' DIR.. (add -. if hidden; hyp sizes or hyp g -c ONLY if counting)
-2) exact/eof=full (Q&A: 0 Read); if editing: 0 hyp Turn 2+, 1 parallel Read
-3) 1 parallel search_replace on target files ONLY + 1 test
+1) Turn 1 (no rg/find/du/python3/wc/list_dir): hyp g 'A|B|C' DIR.. (add -. if hidden; hyp sizes or hyp g -c ONLY to count)
+2) exact/eof=full (Q&A: 0 Read); 1 follow-up hyp g ONLY if missed
+3) 1 parallel Read + search_replace on target files ONLY + 1 test
 <!-- hyp:end -->
 ";
 
-/// Dedicated `<= 296` B (`291` B, 3 inner lines) idiom card for `~/.claude/CLAUDE.md` (`EXP-W34`):
+/// Dedicated `<= 296` B (`280` B, 3 inner lines) idiom card for `~/.claude/CLAUDE.md` (`EXP-W37`):
 /// enforces putting ALL prompt symbols into 1 Turn-1 `hyp g` call (no multi-turn `hyp g` trickle),
-/// followed by 1 `hyp slice`/parallel `Read`, parallel `Edit`/`patch`, and `hyp run`.
+/// and native `Read` + parallel `Edit` (NEVER `python3`/`sed`/`heredoc` to read or edit).
 pub const CLAUDE_RULES_BLOCK: &str = "<!-- hyp:start -->
-MUST run hyp FIRST (no rg/grep/find/du/sed/--help/`|head`/`|tail`;exact/eof=full)
-1) Put ALL symbols in 1 Turn-1 hyp g 'A|B|C|D' [DIR..] [-.] (no 2nd hyp g);1 slice/Read
-2) Parallel Edit(no py)|patch|rename(code-only)[--verify 'CMD'];sizes;g -c;blast;run
+MUST run hyp FIRST (no rg/grep/find/du/`|head`/`|tail`;exact/eof=full)
+1) Put ALL symbols in 1 Turn-1 hyp g 'A|B|C|D' [DIR..] [-.] (no 2nd hyp g);sizes;g -c
+2) Use native Read + parallel Edit (NEVER python3/sed/heredoc to read or edit);hyp run
 <!-- hyp:end -->
 ";
 
-/// Zero-tax `174` B (`<= 175` B) `UserPromptSubmit` anchor emitted into `<user-prompt-submit-hook>`
-/// after project `./CLAUDE.md` when `hyp setup --rules` configures Claude Code (`EXP-W34`).
+/// Zero-tax `225` B (`<= 296` B) `UserPromptSubmit` anchor emitted into `<user-prompt-submit-hook>`
+/// after project `./CLAUDE.md` when `hyp setup --rules` configures Claude Code (`EXP-W37`).
 const CLAUDE_RULES_HOOK_MARKER: &str = "Use hyp for search";
-const CLAUDE_RULES_HOOK_CMD: &str = "printf '%s\\n' \"Use hyp for search (no grep/rg/find/sed/|head/|tail): put ALL symbols in 1 Turn-1 hyp g 'A|B|C|D' (no 2nd hyp g); 1 slice f1:a-b f2:c-d or Read; Edit; hyp run -- cargo test.\"";
+const CLAUDE_RULES_HOOK_CMD: &str = "printf '%s\\n' \"Use hyp for search (no grep/rg/find/|head/|tail): put ALL symbols in 1 Turn-1 hyp g 'A|B|C|D' (no 2nd hyp g); use native Read + parallel Edit (NEVER python3/sed/heredoc to read or edit); hyp run -- cargo test.\"";
 
 /// Parses the arguments after the word `setup`. `Ok(None)` means print help.
 pub fn parse_setup_args(args: &[String]) -> Result<Option<SetupOpts>, String> {
@@ -154,6 +177,7 @@ pub fn parse_setup_args(args: &[String]) -> Result<Option<SetupOpts>, String> {
             "--eager-mcp" => opts.eager_mcp = true,
             "--rules" => opts.rules = true,
             "--print-rules" => opts.print_rules = true,
+            "--revert" | "--uninstall" => opts.revert = true,
             "--agent" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
@@ -172,16 +196,57 @@ pub fn parse_setup_args(args: &[String]) -> Result<Option<SetupOpts>, String> {
         }
         i += 1;
     }
+    if opts.revert && opts.print_rules {
+        return Err("setup: --revert cannot be combined with --print-rules".into());
+    }
+    Ok(Some(opts))
+}
+
+/// Parses the arguments after the word `revert`. `Ok(None)` means print help.
+pub fn parse_revert_args(args: &[String]) -> Result<Option<RevertOpts>, String> {
+    let mut opts = RevertOpts::default();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-h" | "--help" => return Ok(None),
+            "--agents" => {}
+            "--all" => opts.all = true,
+            "--dry-run" => opts.dry_run = true,
+            "--json" => opts.json = true,
+            "--agent" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Err("revert: --agent needs a SLUG".into());
+                };
+                opts.agents.push(validate_slug_for("revert", v)?);
+            }
+            _ if a.starts_with("--agent=") => {
+                opts.agents
+                    .push(validate_slug_for("revert", &a["--agent=".len()..])?);
+            }
+            _ => {
+                return Err(format!(
+                    "revert: unknown argument '{a}' (see 'revert --help')"
+                ));
+            }
+        }
+        i += 1;
+    }
     Ok(Some(opts))
 }
 
 fn validate_slug(raw: &str) -> Result<String, String> {
+    validate_slug_for("setup", raw)
+}
+
+fn validate_slug_for(cmd: &str, raw: &str) -> Result<String, String> {
     let slug = raw.trim().to_ascii_lowercase();
     if AGENT_SLUGS.contains(&slug.as_str()) || SLUG_ALIASES.contains(&slug.as_str()) {
         Ok(slug)
     } else {
         Err(format!(
-            "setup: unknown agent '{raw}'; valid: {}, {}",
+            "{cmd}: unknown agent '{raw}'; valid: {}, {}",
             AGENT_SLUGS.join(", "),
             SLUG_ALIASES.join(", ")
         ))
@@ -191,19 +256,22 @@ fn validate_slug(raw: &str) -> Result<String, String> {
 pub fn setup_help_text(prog: &str) -> String {
     format!(
         "\
-{prog} setup: register Hyperdrive with AI coding agents
+{prog} --setup: register (or revert) Hyperdrive across 27 AI coding agents
 
 USAGE:
-  {prog} setup [--agents] [--all | --agent SLUG...] [--mcp-unified [--no-exec]] [--eager-mcp] [--slim-tools] [--content-index] [--rules] [--dry-run] [--json]
-  {prog} setup --print-rules
+  {prog} --setup [--agents] [--all | --agent SLUG...] [--mcp-unified [--no-exec]] [--eager-mcp] [--slim-tools] [--content-index] [--rules] [--dry-run] [--json]
+  {prog} --setup --revert [--all | --agent SLUG...] [--dry-run] [--json]
+  {prog} --setup --print-rules
 
-Adds the hyperdrive MCP server (and native hyp tools for Pi and Oh-My-Pi) to every
-detected agent's config. Idempotent: other settings and MCP servers are preserved.
+Adds the hyperdrive MCP server, CLI links (hd, hgrep, hfind), and native hyp tools for Pi
+and Oh-My-Pi to every detected agent's config. Idempotent: other settings and MCP servers
+are preserved. Pass --revert (or '{prog} --revert') to remove all Hyperdrive additions cleanly.
+Note: bare '{prog} setup' searches filenames for 'setup'; pass --setup (or 'setup --agents').
 
 FLAGS:
   --agents           configure detected agents (the default action)
-  --all              also create configs for agents that are not installed
-  --agent SLUG       configure only this agent (repeatable, also --agent=SLUG)
+  --all              also configure (or revert) agents that are not currently detected
+  --agent SLUG       configure (or revert) only this agent (repeatable, also --agent=SLUG)
   --mcp-unified      register short 'hd' MCP server with HYP_MCP_UNIFIED=1 and HYP_MCP_ALLOW_EXEC=1
   --no-exec          with --mcp-unified, omit HYP_MCP_ALLOW_EXEC=1
   --eager-mcp        set ENABLE_TOOL_SEARCH=false in Claude settings.json without denying built-in tools
@@ -211,6 +279,8 @@ FLAGS:
   --content-index    also ask the helper to turn on the Tier 2 content index
   --rules            also add the managed hyp idiom card to CLAUDE.md, AGENTS.md, GEMINI.md
   --print-rules      print the hyp idiom card and exit
+  --revert           remove Hyperdrive MCP entries, rules, hooks, shims, and links (alias: --uninstall)
+  --uninstall        same as --revert
   --dry-run          report planned changes without writing anything
   --json             print a machine-readable JSON summary
   -h, --help         show this help
@@ -221,6 +291,34 @@ AGENTS:
 ENVIRONMENT:
   HYPERDRIVE_MCP     path to hyperdrive-mcp (default: next to {prog}, then
                      ~/bin, ~/.local/bin, FastFinder.app, /usr/local/bin, PATH)",
+        AGENT_SLUGS.join(", ")
+    )
+}
+
+pub fn revert_help_text(prog: &str) -> String {
+    format!(
+        "\
+{prog} --revert: remove Hyperdrive MCP entries, hooks, rules, shims, and CLI links cleanly
+
+USAGE:
+  {prog} --revert [--all | --agent SLUG...] [--dry-run] [--json]
+  {prog} --setup --revert [--all | --agent SLUG...] [--dry-run] [--json]
+
+Atomically removes Hyperdrive ('hyperdrive' and 'hd') MCP servers from JSON, TOML, and YAML
+configs, strips managed <!-- hyp:start -->..<!-- hyp:end --> blocks from rules files, cleans
+Hyperdrive hooks/permissions from Claude settings.json, deletes Pi/Oh-My-Pi hyp extensions,
+and removes hgrep/hfind symlinks created by '{prog} --setup' while preserving user settings.
+Note: bare '{prog} revert' searches filenames for 'revert'; pass --revert.
+
+FLAGS:
+  --all              inspect all 27 agent config paths even when the agent is not detected
+  --agent SLUG       revert only this agent (repeatable, also --agent=SLUG)
+  --dry-run          report planned removals without modifying any file
+  --json             print a machine-readable JSON summary
+  -h, --help         show this help
+
+AGENTS:
+  {}",
         AGENT_SLUGS.join(", ")
     )
 }
@@ -2727,6 +2825,7 @@ fn dir_writable(dir: &Path) -> bool {
 /// Ensures the `hd` <-> `hyp` sibling of `exe` exists (unix: relative symlink; Windows: hard
 /// link, else copy). Returns `created`, `exists`, `would_create` (dry run), `skipped_...` or
 /// `failed: ...`.
+#[cfg(test)]
 pub fn ensure_sibling_link(exe: &Path, dry_run: bool) -> String {
     let Some(name) = exe.file_name().and_then(|n| n.to_str()) else {
         return "skipped_no_file_name".into();
@@ -2772,18 +2871,1211 @@ pub fn ensure_sibling_link(exe: &Path, dry_run: bool) -> String {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn create_sibling(_exe: &Path, name: &str, sibling: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(name, sibling)
 }
 
-#[cfg(not(unix))]
+#[cfg(all(test, not(unix)))]
 fn create_sibling(exe: &Path, _name: &str, sibling: &Path) -> io::Result<()> {
     match fs::hard_link(exe, sibling) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
         Err(_) => fs::copy(exe, sibling).map(|_| ()),
     }
+}
+
+#[cfg(unix)]
+fn create_link_target(exe: &Path, same_dir_name: Option<&str>, dst: &Path) -> io::Result<()> {
+    match same_dir_name {
+        Some(rel) => std::os::unix::fs::symlink(rel, dst),
+        None => std::os::unix::fs::symlink(exe, dst),
+    }
+}
+
+#[cfg(not(unix))]
+fn create_link_target(exe: &Path, _same_dir_name: Option<&str>, dst: &Path) -> io::Result<()> {
+    match fs::hard_link(exe, dst) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => fs::copy(exe, dst).map(|_| ()),
+    }
+}
+
+#[cfg(unix)]
+fn is_hyperdrive_cli_link(path: &Path, _exe: Option<&Path>) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    fs::read_link(path)
+        .ok()
+        .and_then(|target| {
+            target
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("hyp") || s.eq_ignore_ascii_case("hd"))
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_hyperdrive_cli_link(path: &Path, exe: Option<&Path>) -> bool {
+    let Ok(cand_meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if cand_meta.is_dir() {
+        return false;
+    }
+    let Some(exe) = exe else {
+        return false;
+    };
+    let Ok(exe_meta) = fs::metadata(exe) else {
+        return false;
+    };
+    if cand_meta.len() == 0 || cand_meta.len() != exe_meta.len() {
+        return false;
+    }
+    match (fs::read(path), fs::read(exe)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn is_shared_cargo_target_outside_home(target_dir: &Path, senv: &SetupEnv) -> bool {
+    !target_dir.starts_with(&senv.home)
+        && target_dir.join("deps").is_dir()
+        && senv.home.starts_with(env::temp_dir())
+}
+
+/// Ensures `hd` (or `hyp`), `hgrep`, and `hfind` links pointing to `exe` exist in `exe`'s bin
+/// directory when writable (or `~/.local/bin` when `exe` is inside a `.app` bundle), never
+/// overwriting an existing non-Hyperdrive regular file.
+pub fn ensure_cli_links(
+    senv: &SetupEnv,
+    exe: Option<&Path>,
+    dry_run: bool,
+) -> (String, Vec<(String, String)>) {
+    let Some(exe) = exe else {
+        return ("skipped_no_current_exe".into(), Vec::new());
+    };
+    let Some(name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return ("skipped_no_file_name".into(), Vec::new());
+    };
+    let file = Path::new(name);
+    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let sibling_stem = if stem.eq_ignore_ascii_case("hd") {
+        "hyp"
+    } else if stem.eq_ignore_ascii_case("hyp") {
+        "hd"
+    } else {
+        return ("skipped_not_hd_or_hyp".into(), Vec::new());
+    };
+    let ext = file.extension().and_then(|e| e.to_str());
+    let in_app_bundle = exe
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().ends_with(".app"));
+    let (target_dir, same_dir) = if in_app_bundle {
+        (senv.home.join(".local").join("bin"), false)
+    } else {
+        let Some(dir) = exe.parent().filter(|d| !d.as_os_str().is_empty()) else {
+            return ("skipped_no_parent_dir".into(), Vec::new());
+        };
+        (dir.to_path_buf(), true)
+    };
+
+    if is_shared_cargo_target_outside_home(&target_dir, senv) {
+        return ("skipped_cargo_target_dir".into(), Vec::new());
+    }
+
+    if !target_dir.exists() {
+        if !dry_run && fs::create_dir_all(&target_dir).is_err() {
+            return ("skipped_dir_not_writable".into(), Vec::new());
+        }
+    } else if !dir_writable(&target_dir) {
+        return ("skipped_dir_not_writable".into(), Vec::new());
+    }
+
+    let mut sibling_status = String::from("exists");
+    let mut statuses: Vec<(String, String)> = Vec::new();
+
+    for link_stem in [sibling_stem, "hgrep", "hfind"] {
+        let fname = match ext {
+            Some(e) => format!("{link_stem}.{e}"),
+            None => link_stem.to_owned(),
+        };
+        let dst = target_dir.join(&fname);
+        let st = if fs::symlink_metadata(&dst).is_ok() {
+            if is_hyperdrive_cli_link(&dst, Some(exe)) || link_stem == sibling_stem {
+                "exists".to_owned()
+            } else {
+                "skipped_existing_file".to_owned()
+            }
+        } else if dry_run {
+            "would_create".to_owned()
+        } else {
+            let rel_name = same_dir.then_some(name);
+            match create_link_target(exe, rel_name, &dst) {
+                Ok(()) => "created".to_owned(),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => "exists".to_owned(),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    "skipped_dir_not_writable".to_owned()
+                }
+                Err(e) => format!("failed: {e}"),
+            }
+        };
+        if link_stem == sibling_stem {
+            if in_app_bundle && st == "exists" && same_dir {
+                sibling_status = "skipped_app_bundle".into();
+            } else {
+                sibling_status = st.clone();
+            }
+        }
+        statuses.push((fname, st));
+    }
+
+    (sibling_status, statuses)
+}
+
+/// Removes `hgrep` and `hfind` CLI links created by `hyp setup`, never deleting non-Hyperdrive
+/// regular files.
+pub fn remove_cli_links(senv: &SetupEnv, exe: Option<&Path>, dry_run: bool) -> Vec<String> {
+    let mut scan_dirs = vec![senv.home.join(".local").join("bin"), senv.home.join("bin")];
+    if let Some(e) = exe
+        && let Some(dir) = e.parent()
+        && !e
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().ends_with(".app"))
+        && !is_shared_cargo_target_outside_home(dir, senv)
+        && !scan_dirs.iter().any(|d| d == dir)
+    {
+        scan_dirs.push(dir.to_path_buf());
+    }
+
+    let mut removed = Vec::new();
+    for dir in scan_dirs {
+        for stem in ["hgrep", "hfind"] {
+            let cand = dir.join(exe_name(stem));
+            if !is_hyperdrive_cli_link(&cand, exe) {
+                continue;
+            }
+            let cand_str = pstr(&cand);
+            if dry_run || fs::remove_file(&cand).is_ok() {
+                removed.push(cand_str);
+            }
+        }
+    }
+    removed
+}
+
+// ---------------------------------------------------------------------------------------------
+// Atomic revert across all 27 AI coding agents
+// ---------------------------------------------------------------------------------------------
+
+fn remove_json_mcp_keys(
+    path: &Path,
+    root_key: &str,
+    delete_if_only_empty_root: bool,
+    dry_run: bool,
+) -> Result<&'static str, String> {
+    if !path.is_file() {
+        return Ok(STATUS_CLEAN);
+    }
+    let mut data = load_json_or_jsonc(path)?;
+    let Some(J::Obj(mut servers)) = obj_get(&data, root_key).cloned() else {
+        return Ok(STATUS_CLEAN);
+    };
+    let before_len = servers.len();
+    servers.retain(|(k, v)| {
+        if k == "hyperdrive" {
+            false
+        } else if k == "hd" {
+            !is_hyperdrive_mcp_entry(v)
+        } else {
+            true
+        }
+    });
+    if servers.len() == before_len {
+        return Ok(STATUS_CLEAN);
+    }
+    if delete_if_only_empty_root && servers.is_empty() && data.len() == 1 {
+        if !dry_run {
+            fs::remove_file(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+        }
+        return Ok(STATUS_REVERTED);
+    }
+    obj_set(&mut data, root_key, J::Obj(servers));
+    if !dry_run {
+        atomic_write_text(path, &(py_dumps(&J::Obj(data)) + "\n"), 0o600)?;
+    }
+    Ok(STATUS_REVERTED)
+}
+
+fn tidy_blank_runs_and_eof(raw: &str) -> String {
+    let mut collapsed = String::with_capacity(raw.len());
+    let mut nl_run = 0usize;
+    for ch in raw.chars() {
+        if ch == '\n' {
+            nl_run += 1;
+            if nl_run <= 2 {
+                collapsed.push('\n');
+            }
+        } else {
+            nl_run = 0;
+            collapsed.push(ch);
+        }
+    }
+    let trimmed = collapsed.trim_matches('\n');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed}\n")
+    }
+}
+
+fn remove_toml_mcp(path: &Path, dry_run: bool) -> Result<&'static str, String> {
+    if !path.is_file() {
+        return Ok(STATUS_CLEAN);
+    }
+    let existing = read_text(path)?;
+    let mut work = remove_toml_section(&existing, "[mcp_servers.hd.env]", false);
+    work = remove_toml_section(&work, "[mcp_servers.hyperdrive.env]", false);
+    work = remove_toml_section(&work, "[mcp_servers.hd]", true);
+    work = remove_toml_section(&work, "[mcp_servers.hyperdrive]", false);
+    if work == existing {
+        return Ok(STATUS_CLEAN);
+    }
+    let cleaned = tidy_blank_runs_and_eof(&work);
+    if !dry_run {
+        atomic_write_text(path, &cleaned, 0o600)?;
+    }
+    Ok(STATUS_REVERTED)
+}
+
+fn strip_empty_yaml_top_section(raw: &str, top_key_line: &str) -> String {
+    if find_line_pattern(raw, top_key_line).is_none() {
+        return raw.to_owned();
+    }
+    let lines = py_splitlines_keepends(raw);
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].trim_end_matches(['\r', '\n', ' ', '\t']) == top_key_line {
+            let mut j = i + 1;
+            let mut has_children = false;
+            while j < lines.len() {
+                let l = lines[j];
+                let t = l.trim();
+                if t.is_empty() {
+                    j += 1;
+                    continue;
+                }
+                if l.starts_with(' ') || l.starts_with('\t') {
+                    has_children = true;
+                }
+                break;
+            }
+            if !has_children {
+                i = j;
+                continue;
+            }
+        }
+        out.push_str(lines[i]);
+        i += 1;
+    }
+    out
+}
+
+fn remove_yaml_mcp(path: &Path, top_key_line: &str, dry_run: bool) -> Result<&'static str, String> {
+    if !path.is_file() {
+        return Ok(STATUS_CLEAN);
+    }
+    let existing = read_text(path)?;
+    let mut work = remove_yaml_server_block(&existing, "  hd:", true);
+    work = remove_yaml_server_block(&work, "  hyperdrive:", false);
+    if work == existing {
+        return Ok(STATUS_CLEAN);
+    }
+    work = strip_empty_yaml_top_section(&work, top_key_line);
+    let cleaned = tidy_blank_runs_and_eof(&work);
+    if !dry_run {
+        atomic_write_text(path, &cleaned, 0o600)?;
+    }
+    Ok(STATUS_REVERTED)
+}
+
+fn remove_rules_text(raw: &str) -> Option<String> {
+    let s = raw.find(HYP_RULES_START)?;
+    let e_rel = raw[s..].find(HYP_RULES_END)?;
+    let mut end = s + e_rel + HYP_RULES_END.len();
+    if raw[end..].starts_with("\r\n") {
+        end += 2;
+    } else if raw[end..].starts_with('\n') {
+        end += 1;
+    }
+    let before = &raw[..s];
+    let after = &raw[end..];
+    let out = if after.trim().is_empty() {
+        let b = before.trim_end_matches(['\n', '\r', ' ', '\t']);
+        if b.is_empty() {
+            String::new()
+        } else {
+            format!("{b}\n")
+        }
+    } else if before.trim().is_empty() {
+        after.trim_start_matches(['\n', '\r']).to_owned()
+    } else {
+        let b = before.trim_end_matches(['\n', '\r']);
+        let a = after.trim_start_matches(['\n', '\r']);
+        let sep = if before.ends_with("\n\n") || after.starts_with('\n') {
+            "\n\n"
+        } else {
+            "\n"
+        };
+        format!("{b}{sep}{a}")
+    };
+    (out != raw).then_some(out)
+}
+
+fn remove_rules_file(path: &Path, dry_run: bool) -> Result<&'static str, String> {
+    if !path.is_file() {
+        return Ok(STATUS_CLEAN);
+    }
+    let raw = read_text(path)?;
+    let Some(cleaned) = remove_rules_text(&raw) else {
+        return Ok(STATUS_CLEAN);
+    };
+    if !dry_run {
+        let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        atomic_write_text(&target, &cleaned, 0o644)?;
+    }
+    Ok(STATUS_REVERTED)
+}
+
+fn remove_claude_hyperdrive_settings(path: &Path, dry_run: bool) -> Result<&'static str, String> {
+    if !path.is_file() {
+        return Ok(STATUS_CLEAN);
+    }
+    let mut data = load_json_or_jsonc(path)?;
+    let mut changed = false;
+
+    // 1. Clean `hooks.UserPromptSubmit` entries carrying `CLAUDE_RULES_HOOK_MARKER`.
+    if let Some(J::Obj(mut hooks_obj)) = obj_get(&data, "hooks").cloned()
+        && let Some(J::Arr(ups_arr)) = obj_get(&hooks_obj, "UserPromptSubmit").cloned()
+    {
+        let mut new_ups = Vec::with_capacity(ups_arr.len());
+        let mut hook_changed = false;
+        for entry in ups_arr {
+            if let J::Obj(mut ep) = entry {
+                if let Some(J::Arr(inners)) = obj_get(&ep, "hooks").cloned() {
+                    let before_n = inners.len();
+                    let kept: Vec<J> = inners
+                        .into_iter()
+                        .filter(|h| {
+                            let J::Obj(hp) = h else {
+                                return true;
+                            };
+                            !matches!(
+                                obj_get(hp, "command"),
+                                Some(J::Str(cmd)) if cmd.contains(CLAUDE_RULES_HOOK_MARKER)
+                            )
+                        })
+                        .collect();
+                    if kept.len() != before_n {
+                        hook_changed = true;
+                    }
+                    if !kept.is_empty() {
+                        obj_set(&mut ep, "hooks", J::Arr(kept));
+                        new_ups.push(J::Obj(ep));
+                    }
+                } else {
+                    new_ups.push(J::Obj(ep));
+                }
+            } else {
+                new_ups.push(entry);
+            }
+        }
+        if hook_changed {
+            changed = true;
+            if new_ups.is_empty() {
+                hooks_obj.retain(|(k, _)| k != "UserPromptSubmit");
+            } else {
+                obj_set(&mut hooks_obj, "UserPromptSubmit", J::Arr(new_ups));
+            }
+            if hooks_obj.is_empty() {
+                data.retain(|(k, _)| k != "hooks");
+            } else {
+                obj_set(&mut data, "hooks", J::Obj(hooks_obj));
+            }
+        }
+    }
+
+    // 2. Clean `permissions.allow` (`mcp__hd__hd`, `mcp__hyperdrive`) and `--slim-tools` deny entries.
+    let mut had_hyp_perm = false;
+    if let Some(J::Obj(mut perms)) = obj_get(&data, "permissions").cloned() {
+        let mut perm_changed = false;
+        if let Some(J::Arr(mut allow)) = obj_get(&perms, "allow").cloned() {
+            let before_n = allow.len();
+            allow.retain(
+                |v| !matches!(v, J::Str(s) if s == "mcp__hd__hd" || s == "mcp__hyperdrive"),
+            );
+            if allow.len() != before_n {
+                perm_changed = true;
+                had_hyp_perm = true;
+                if allow.is_empty() {
+                    perms.retain(|(k, _)| k != "allow");
+                } else {
+                    obj_set(&mut perms, "allow", J::Arr(allow));
+                }
+            }
+        }
+        if let Some(J::Arr(deny)) = obj_get(&perms, "deny").cloned() {
+            let grep_pos = deny
+                .iter()
+                .position(|v| matches!(v, J::Str(s) if s == "Grep"));
+            let has_glob = deny.iter().any(|v| matches!(v, J::Str(s) if s == "Glob"));
+            if let Some(gpos) = grep_pos
+                && has_glob
+            {
+                let mut new_deny = Vec::with_capacity(deny.len());
+                for (idx, item) in deny.into_iter().enumerate() {
+                    let drop_item = idx >= gpos
+                        && matches!(
+                            &item,
+                            J::Str(s) if CLAUDE_SLIM_DENY_UNIFIED_BLOAT.contains(&s.as_str())
+                        );
+                    if drop_item {
+                        perm_changed = true;
+                        had_hyp_perm = true;
+                    } else {
+                        new_deny.push(item);
+                    }
+                }
+                if new_deny.is_empty() {
+                    perms.retain(|(k, _)| k != "deny");
+                } else {
+                    obj_set(&mut perms, "deny", J::Arr(new_deny));
+                }
+            }
+        }
+        if perm_changed {
+            changed = true;
+            if perms.is_empty() {
+                data.retain(|(k, _)| k != "permissions");
+            } else {
+                obj_set(&mut data, "permissions", J::Obj(perms));
+            }
+        }
+    }
+
+    // 3. Clean `env.ENABLE_TOOL_SEARCH` inserted by `--slim-tools` / `--eager-mcp`.
+    if let Some(J::Obj(mut env_pairs)) = obj_get(&data, "env").cloned()
+        && had_hyp_perm
+        && obj_get(&env_pairs, "ENABLE_TOOL_SEARCH") == Some(&js("false"))
+    {
+        env_pairs.retain(|(k, _)| k != "ENABLE_TOOL_SEARCH");
+        changed = true;
+        if env_pairs.is_empty() {
+            data.retain(|(k, _)| k != "env");
+        } else {
+            obj_set(&mut data, "env", J::Obj(env_pairs));
+        }
+    }
+
+    if !changed {
+        return Ok(STATUS_CLEAN);
+    }
+    if !dry_run {
+        atomic_write_text(path, &(py_dumps(&J::Obj(data)) + "\n"), 0o600)?;
+    }
+    Ok(STATUS_REVERTED)
+}
+
+#[derive(Debug, Clone)]
+pub struct RevertSummary {
+    pub dry_run: bool,
+    pub results: Vec<AgentResult>,
+    pub rules: Vec<AgentResult>,
+    pub removed_links: Vec<String>,
+}
+
+impl RevertSummary {
+    pub fn reverted_count(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|r| r.status == STATUS_REVERTED)
+            .count()
+    }
+
+    pub fn clean_count(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|r| r.status == STATUS_CLEAN)
+            .count()
+    }
+
+    fn to_json(&self) -> J {
+        let as_json = |list: &[AgentResult]| -> Vec<J> {
+            list.iter()
+                .map(|r| {
+                    jobj(vec![
+                        ("agent", js(&r.agent)),
+                        ("detected", J::Bool(r.detected)),
+                        ("status", js(r.status)),
+                        ("targets", J::Arr(r.targets.iter().map(|t| js(t)).collect())),
+                    ])
+                })
+                .collect()
+        };
+        let mut pairs = vec![
+            ("dry_run", J::Bool(self.dry_run)),
+            (
+                "supported_agents_total",
+                J::Num(self.results.len().to_string()),
+            ),
+            (
+                "reverted_agents_count",
+                J::Num(self.reverted_count().to_string()),
+            ),
+            (
+                "already_clean_agents_count",
+                J::Num(self.clean_count().to_string()),
+            ),
+            ("results", J::Arr(as_json(&self.results))),
+        ];
+        if !self.rules.is_empty() {
+            pairs.push(("rules", J::Arr(as_json(&self.rules))));
+        }
+        if !self.removed_links.is_empty() {
+            pairs.push((
+                "removed_cli_links",
+                J::Arr(self.removed_links.iter().map(|s| js(s)).collect()),
+            ));
+        }
+        jobj(pairs)
+    }
+}
+
+/// Atomically reverses every `hyp setup` touchpoint across all 27 agents.
+pub fn revert_with_env(env: &SetupEnv, opts: &RevertOpts) -> Result<RevertSummary, String> {
+    let home = env.home.as_path();
+    let xdg = env.xdg_config.as_path();
+    let selected: HashSet<String> = opts.agents.iter().map(|a| a.to_ascii_lowercase()).collect();
+    let should_run = |slug: &str, detected: bool| -> bool {
+        if !selected.is_empty() {
+            selected.contains(slug)
+        } else {
+            opts.all || detected
+        }
+    };
+    let mut results: Vec<AgentResult> = Vec::with_capacity(27);
+    let mut rules: Vec<AgentResult> = Vec::new();
+    let mut seen_rules: HashSet<PathBuf> = HashSet::new();
+
+    let mut clean_rule_for =
+        |rule_name: &str, detected: bool, path: &Path| -> Result<bool, String> {
+            let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            if !seen_rules.insert(key) {
+                return Ok(false);
+            }
+            let st = remove_rules_file(path, opts.dry_run)?;
+            if st == STATUS_REVERTED || path.is_file() {
+                rules.push(AgentResult {
+                    agent: rule_name.to_owned(),
+                    detected,
+                    status: st,
+                    targets: vec![pstr(path)],
+                });
+            }
+            Ok(st == STATUS_REVERTED)
+        };
+
+    // 1. Claude Code (.claude.json + .claude/settings.json + .claude/CLAUDE.md)
+    let c_dir = env.dir_var("CLAUDE_CONFIG_DIR", home.join(".claude"));
+    let c_json = home.join(".claude.json");
+    let c_settings = c_dir.join("settings.json");
+    let c_md = c_dir.join("CLAUDE.md");
+    let det = env.has_bin("claude") || c_dir.is_dir() || c_json.is_file();
+    if should_run("claude", det) {
+        let mut rev =
+            remove_json_mcp_keys(&c_json, "mcpServers", false, opts.dry_run)? == STATUS_REVERTED;
+        let mut targets = vec![pstr(&c_json)];
+        if remove_claude_hyperdrive_settings(&c_settings, opts.dry_run)? == STATUS_REVERTED {
+            rev = true;
+            targets.push(pstr(&c_settings));
+        } else if c_settings.is_file() {
+            targets.push(pstr(&c_settings));
+        }
+        if clean_rule_for("claude", det, &c_md)? {
+            rev = true;
+            targets.push(pstr(&c_md));
+        }
+        results.push(AgentResult {
+            agent: "claude".into(),
+            detected: det,
+            status: if rev { STATUS_REVERTED } else { STATUS_CLEAN },
+            targets,
+        });
+    } else {
+        results.push(AgentResult {
+            agent: "claude".into(),
+            detected: false,
+            status: STATUS_SKIPPED,
+            targets: vec![pstr(&c_json)],
+        });
+    }
+
+    // 2. Claude Desktop
+    let cd_path = claude_desktop_config_path(env);
+    let det = cd_path.parent().is_some_and(Path::is_dir) || cd_path.is_file();
+    if should_run("claude-desktop", det) {
+        let st = remove_json_mcp_keys(&cd_path, "mcpServers", false, opts.dry_run)?;
+        results.push(AgentResult {
+            agent: "claude-desktop".into(),
+            detected: det,
+            status: st,
+            targets: vec![pstr(&cd_path)],
+        });
+    } else {
+        results.push(AgentResult {
+            agent: "claude-desktop".into(),
+            detected: false,
+            status: STATUS_SKIPPED,
+            targets: vec![pstr(&cd_path)],
+        });
+    }
+
+    // 3. Antigravity
+    let agy_dir = env.dir_var(
+        "ANTIGRAVITY_CLI_CONFIG_DIR",
+        home.join(".gemini").join("config"),
+    );
+    let agy_mcp = agy_dir.join("mcp_config.json");
+    let gem_md = home.join(".gemini").join("GEMINI.md");
+    let det_agy = env.has_bin("agy")
+        || home.join(".gemini").join("antigravity-cli").is_dir()
+        || agy_dir.is_dir()
+        || agy_mcp.is_file();
+    if should_run("agy", det_agy) {
+        let mut rev =
+            remove_json_mcp_keys(&agy_mcp, "mcpServers", false, opts.dry_run)? == STATUS_REVERTED;
+        let mut targets = vec![pstr(&agy_mcp)];
+        // If `gemini` is not also selected, let `agy` clean shared `~/.gemini/GEMINI.md`.
+        if !selected.is_empty()
+            && !selected.contains("gemini")
+            && clean_rule_for("gemini", det_agy, &gem_md)?
+        {
+            rev = true;
+            targets.push(pstr(&gem_md));
+        }
+        results.push(AgentResult {
+            agent: "agy".into(),
+            detected: det_agy,
+            status: if rev { STATUS_REVERTED } else { STATUS_CLEAN },
+            targets,
+        });
+    } else {
+        results.push(AgentResult {
+            agent: "agy".into(),
+            detected: false,
+            status: STATUS_SKIPPED,
+            targets: vec![pstr(&agy_mcp)],
+        });
+    }
+
+    // 4. Gemini CLI
+    let gem_cfg = home.join(".gemini").join("settings.json");
+    let det_gem = env.has_bin("gemini") || gem_cfg.is_file() || gem_md.is_file();
+    if should_run("gemini", det_gem) {
+        let mut rev =
+            remove_json_mcp_keys(&gem_cfg, "mcpServers", false, opts.dry_run)? == STATUS_REVERTED;
+        let mut targets = vec![pstr(&gem_cfg)];
+        if clean_rule_for("gemini", det_gem, &gem_md)? {
+            rev = true;
+            targets.push(pstr(&gem_md));
+        }
+        results.push(AgentResult {
+            agent: "gemini".into(),
+            detected: det_gem,
+            status: if rev { STATUS_REVERTED } else { STATUS_CLEAN },
+            targets,
+        });
+    } else {
+        if det_agy && should_run("agy", det_agy) {
+            let _ = clean_rule_for("gemini", det_agy, &gem_md)?;
+        }
+        results.push(AgentResult {
+            agent: "gemini".into(),
+            detected: false,
+            status: STATUS_SKIPPED,
+            targets: vec![pstr(&gem_cfg)],
+        });
+    }
+
+    // 5. Grok Build CLI
+    let grok_dir = env.dir_var("GROK_HOME", home.join(".grok"));
+    let grok_toml = grok_dir.join("config.toml");
+    let grok_md = grok_dir.join("AGENTS.md");
+    let det = env.has_bin("grok") || grok_dir.is_dir();
+    if should_run("grok", det) {
+        let mut rev = remove_toml_mcp(&grok_toml, opts.dry_run)? == STATUS_REVERTED;
+        let mut targets = vec![pstr(&grok_toml)];
+        if clean_rule_for("grok", det, &grok_md)? {
+            rev = true;
+            targets.push(pstr(&grok_md));
+        }
+        results.push(AgentResult {
+            agent: "grok".into(),
+            detected: det,
+            status: if rev { STATUS_REVERTED } else { STATUS_CLEAN },
+            targets,
+        });
+    } else {
+        results.push(AgentResult {
+            agent: "grok".into(),
+            detected: false,
+            status: STATUS_SKIPPED,
+            targets: vec![pstr(&grok_toml)],
+        });
+    }
+
+    // 6. Hermes
+    let hermes_dir = env.dir_var("HERMES_HOME", home.join(".hermes"));
+    let hermes_yaml = hermes_dir.join("config.yaml");
+    let det = env.has_bin("hermes") || hermes_dir.is_dir();
+    if should_run("hermes", det) {
+        let st = remove_yaml_mcp(&hermes_yaml, "mcp_servers:", opts.dry_run)?;
+        results.push(AgentResult {
+            agent: "hermes".into(),
+            detected: det,
+            status: st,
+            targets: vec![pstr(&hermes_yaml)],
+        });
+    } else {
+        results.push(AgentResult {
+            agent: "hermes".into(),
+            detected: false,
+            status: STATUS_SKIPPED,
+            targets: vec![pstr(&hermes_yaml)],
+        });
+    }
+
+    // 7. OpenClaw
+    let oclaw_dir = home.join(".openclaw");
+    let oclaw_xdg = xdg.join("openclaw");
+    let det = env.has_bin("openclaw") || oclaw_dir.is_dir() || oclaw_xdg.is_dir();
+    let oclaw_cfg = if oclaw_xdg.is_dir() {
+        oclaw_xdg.join("mcp.json")
+    } else {
+        oclaw_dir.join("mcp.json")
+    };
+    if should_run("openclaw", det) {
+        let mut rev = false;
+        let mut targets = Vec::new();
+        for p in [
+            oclaw_xdg.join("mcp.json"),
+            oclaw_dir.join("mcp.json"),
+            oclaw_dir.join("openclaw.json"),
+        ] {
+            if p.is_file() {
+                if remove_json_mcp_keys(&p, "mcpServers", false, opts.dry_run)? == STATUS_REVERTED {
+                    rev = true;
+                }
+                let ps = pstr(&p);
+                if !targets.contains(&ps) {
+                    targets.push(ps);
+                }
+            }
+        }
+        if targets.is_empty() {
+            targets.push(pstr(&oclaw_cfg));
+        }
+        results.push(AgentResult {
+            agent: "openclaw".into(),
+            detected: det,
+            status: if rev { STATUS_REVERTED } else { STATUS_CLEAN },
+            targets,
+        });
+    } else {
+        results.push(AgentResult {
+            agent: "openclaw".into(),
+            detected: false,
+            status: STATUS_SKIPPED,
+            targets: vec![pstr(&oclaw_cfg)],
+        });
+    }
+
+    // 8 & 9. Oh-My-Pi (`omp`) and Pi (`pi`)
+    let omp_base = home
+        .join(env.var("PI_CONFIG_DIR").unwrap_or(".omp"))
+        .join("agent");
+    let det_omp = env.has_bin("omp")
+        || env.has_bin("oh-my-pi")
+        || omp_base.is_dir()
+        || home.join(".omp").is_dir();
+    let run_omp = should_run("omp", det_omp) || should_run("oh-my-pi", det_omp);
+    let pi_base = env.dir_var("PI_CODING_AGENT_DIR", home.join(".pi").join("agent"));
+    let det_pi = env.has_bin("pi") || pi_base.is_dir() || home.join(".pi").is_dir();
+    let run_pi = should_run("pi", det_pi);
+
+    for (disp_name, do_run, det_flag, mcp_p, ext_p) in [
+        (
+            "oh-my-pi (omp)",
+            run_omp,
+            det_omp,
+            omp_base.join("mcp.json"),
+            omp_base.join("extensions").join("hyperdrive-omp.ts"),
+        ),
+        (
+            "pi",
+            run_pi,
+            det_pi,
+            pi_base.join("mcp.json"),
+            pi_base.join("extensions").join("hyperdrive-pi.ts"),
+        ),
+    ] {
+        if !do_run {
+            results.push(AgentResult {
+                agent: disp_name.into(),
+                detected: false,
+                status: STATUS_SKIPPED,
+                targets: vec![pstr(&mcp_p)],
+            });
+            continue;
+        }
+        let mut rev =
+            remove_json_mcp_keys(&mcp_p, "mcpServers", false, opts.dry_run)? == STATUS_REVERTED;
+        let mut targets = vec![pstr(&mcp_p)];
+        if ext_p.is_file() {
+            if !opts.dry_run {
+                fs::remove_file(&ext_p)
+                    .map_err(|e| format!("cannot remove {}: {e}", ext_p.display()))?;
+            }
+            rev = true;
+            targets.push(pstr(&ext_p));
+        }
+        results.push(AgentResult {
+            agent: disp_name.into(),
+            detected: det_flag,
+            status: if rev { STATUS_REVERTED } else { STATUS_CLEAN },
+            targets,
+        });
+    }
+
+    // 10. OpenCode
+    let oc_dir = xdg.join("opencode");
+    let oc_cfg = if oc_dir.join("opencode.jsonc").is_file() {
+        oc_dir.join("opencode.jsonc")
+    } else {
+        oc_dir.join("opencode.json")
+    };
+    let oc_md = oc_dir.join("AGENTS.md");
+    let det = env.has_bin("opencode") || oc_dir.is_dir();
+    if should_run("opencode", det) {
+        let mut rev = false;
+        let mut targets = Vec::new();
+        for cand in [oc_dir.join("opencode.jsonc"), oc_dir.join("opencode.json")] {
+            if cand.is_file() {
+                if remove_json_mcp_keys(&cand, "mcp", false, opts.dry_run)? == STATUS_REVERTED {
+                    rev = true;
+                }
+                targets.push(pstr(&cand));
+            }
+        }
+        if targets.is_empty() {
+            targets.push(pstr(&oc_cfg));
+        }
+        if clean_rule_for("opencode", det, &oc_md)? {
+            rev = true;
+            targets.push(pstr(&oc_md));
+        }
+        results.push(AgentResult {
+            agent: "opencode".into(),
+            detected: det,
+            status: if rev { STATUS_REVERTED } else { STATUS_CLEAN },
+            targets,
+        });
+    } else {
+        results.push(AgentResult {
+            agent: "opencode".into(),
+            detected: false,
+            status: STATUS_SKIPPED,
+            targets: vec![pstr(&oc_cfg)],
+        });
+    }
+
+    // 11. OpenAI Codex CLI
+    let codex_dir = env.dir_var("CODEX_HOME", home.join(".codex"));
+    let codex_toml = codex_dir.join("config.toml");
+    let codex_md = codex_dir.join("AGENTS.md");
+    let det = env.has_bin("codex") || codex_dir.is_dir();
+    if should_run("codex", det) {
+        let mut rev = remove_toml_mcp(&codex_toml, opts.dry_run)? == STATUS_REVERTED;
+        let mut targets = vec![pstr(&codex_toml)];
+        if clean_rule_for("codex", det, &codex_md)? {
+            rev = true;
+            targets.push(pstr(&codex_md));
+        }
+        results.push(AgentResult {
+            agent: "codex".into(),
+            detected: det,
+            status: if rev { STATUS_REVERTED } else { STATUS_CLEAN },
+            targets,
+        });
+    } else {
+        results.push(AgentResult {
+            agent: "codex".into(),
+            detected: false,
+            status: STATUS_SKIPPED,
+            targets: vec![pstr(&codex_toml)],
+        });
+    }
+
+    // 12-15. Cursor, Windsurf, Zed, GitHub Copilot CLI
+    let cur_dir = env.dir_var("CURSOR_CONFIG_DIR", home.join(".cursor"));
+    let ws_dir = home.join(".codeium").join("windsurf");
+    let zed_dir = xdg.join("zed");
+    let cop_dir = env.dir_var("COPILOT_HOME", home.join(".copilot"));
+    for (slug, det_flag, cfg_p, root_k) in [
+        (
+            "cursor",
+            env.has_bin("cursor") || cur_dir.is_dir(),
+            cur_dir.join("mcp.json"),
+            "mcpServers",
+        ),
+        (
+            "windsurf",
+            env.has_bin("windsurf") || ws_dir.is_dir(),
+            ws_dir.join("mcp_config.json"),
+            "mcpServers",
+        ),
+        (
+            "zed",
+            env.has_bin("zed") || zed_dir.is_dir(),
+            zed_dir.join("settings.json"),
+            "context_servers",
+        ),
+        (
+            "copilot",
+            env.has_bin("copilot") || cop_dir.is_dir(),
+            cop_dir.join("mcp-config.json"),
+            "mcpServers",
+        ),
+    ] {
+        if should_run(slug, det_flag) {
+            let st = remove_json_mcp_keys(&cfg_p, root_k, false, opts.dry_run)?;
+            results.push(AgentResult {
+                agent: slug.into(),
+                detected: det_flag,
+                status: st,
+                targets: vec![pstr(&cfg_p)],
+            });
+        } else {
+            results.push(AgentResult {
+                agent: slug.into(),
+                detected: false,
+                status: STATUS_SKIPPED,
+                targets: vec![pstr(&cfg_p)],
+            });
+        }
+    }
+
+    // 16-18. VS Code globalStorage agents: Cline, Roo Code, Kilo Code
+    let gs_roots = vscode_global_storage_roots(env);
+    let kilo_standalone = xdg.join("kilo").join("mcp.json");
+    let gs_agents: [(&str, &str, &str, Option<&Path>); 3] = [
+        (
+            "cline",
+            "saoudrizwan.claude-dev",
+            "cline_mcp_settings.json",
+            None,
+        ),
+        (
+            "roo-code",
+            "rooveterinaryinc.roo-cline",
+            "mcp_settings.json",
+            None,
+        ),
+        (
+            "kilo",
+            "kilocode.kilo-code",
+            "mcp_settings.json",
+            Some(&kilo_standalone),
+        ),
+    ];
+    for (slug, ext_id, fname, standalone) in gs_agents {
+        let mut targets: Vec<PathBuf> = gs_roots
+            .iter()
+            .map(|gr| gr.join(ext_id))
+            .filter(|d| d.is_dir())
+            .map(|d| d.join("settings").join(fname))
+            .collect();
+        if let Some(sa) = standalone
+            && (sa.parent().is_some_and(Path::is_dir) || sa.is_file() || env.has_bin(slug))
+        {
+            targets.push(sa.to_path_buf());
+        }
+        let dot_fallback = home.join(format!(".{slug}")).join(fname);
+        if (dot_fallback.is_file() || dot_fallback.parent().is_some_and(Path::is_dir))
+            && !targets.contains(&dot_fallback)
+        {
+            targets.push(dot_fallback.clone());
+        }
+        let det = !targets.is_empty() || env.has_bin(slug);
+        if should_run(slug, det) {
+            if targets.is_empty() {
+                targets.push(match standalone {
+                    Some(sa) => sa.to_path_buf(),
+                    None => dot_fallback,
+                });
+            }
+            let mut rev = false;
+            for t in &targets {
+                if remove_json_mcp_keys(t, "mcpServers", false, opts.dry_run)? == STATUS_REVERTED {
+                    rev = true;
+                }
+            }
+            results.push(AgentResult {
+                agent: slug.into(),
+                detected: det,
+                status: if rev { STATUS_REVERTED } else { STATUS_CLEAN },
+                targets: targets.iter().map(|p| pstr(p.as_path())).collect(),
+            });
+        } else {
+            results.push(AgentResult {
+                agent: slug.into(),
+                detected: false,
+                status: STATUS_SKIPPED,
+                targets: Vec::new(),
+            });
+        }
+    }
+
+    // 19. Continue
+    let cont_dir = home.join(".continue");
+    let cont_file = cont_dir.join("mcpServers").join("hyperdrive.json");
+    let det = cont_dir.is_dir() || cont_file.is_file();
+    if should_run("continue", det) {
+        let st = remove_json_mcp_keys(&cont_file, "mcpServers", true, opts.dry_run)?;
+        results.push(AgentResult {
+            agent: "continue".into(),
+            detected: det,
+            status: st,
+            targets: vec![pstr(&cont_file)],
+        });
+    } else {
+        results.push(AgentResult {
+            agent: "continue".into(),
+            detected: false,
+            status: STATUS_SKIPPED,
+            targets: vec![pstr(&cont_file)],
+        });
+    }
+
+    // 20. Goose
+    let goose_dir = xdg.join("goose");
+    let goose_yaml = goose_dir.join("config.yaml");
+    let det = env.has_bin("goose") || goose_dir.is_dir();
+    if should_run("goose", det) {
+        let st = remove_yaml_mcp(&goose_yaml, "extensions:", opts.dry_run)?;
+        results.push(AgentResult {
+            agent: "goose".into(),
+            detected: det,
+            status: st,
+            targets: vec![pstr(&goose_yaml)],
+        });
+    } else {
+        results.push(AgentResult {
+            agent: "goose".into(),
+            detected: false,
+            status: STATUS_SKIPPED,
+            targets: vec![pstr(&goose_yaml)],
+        });
+    }
+
+    // 21-27. Standard JSON MCP agents: Amp, Kiro, Qwen, Droid, Devin, Qoder, Kimi
+    let qwen_dir = env.dir_var("QWEN_HOME", home.join(".qwen"));
+    let qoder_dir = env.dir_var("QODER_CONFIG_DIR", home.join(".qoder"));
+    let kimi_dir = env.dir_var("KIMI_CODE_HOME", home.join(".kimi-code"));
+    let std_agents: [(&str, &str, PathBuf, PathBuf, &str); 7] = [
+        (
+            "amp",
+            "amp",
+            xdg.join("amp"),
+            xdg.join("amp").join("settings.json"),
+            "amp.mcpServers",
+        ),
+        (
+            "kiro",
+            "kiro",
+            home.join(".kiro"),
+            home.join(".kiro").join("settings").join("mcp.json"),
+            "mcpServers",
+        ),
+        (
+            "qwen",
+            "qwen",
+            qwen_dir.clone(),
+            qwen_dir.join("settings.json"),
+            "mcpServers",
+        ),
+        (
+            "droid",
+            "droid",
+            home.join(".factory"),
+            home.join(".factory").join("mcp.json"),
+            "mcpServers",
+        ),
+        (
+            "devin",
+            "devin",
+            xdg.join("devin"),
+            xdg.join("devin").join("mcp.json"),
+            "mcpServers",
+        ),
+        (
+            "qoder",
+            "qodercli",
+            qoder_dir.clone(),
+            qoder_dir.join("mcp.json"),
+            "mcpServers",
+        ),
+        (
+            "kimi",
+            "kimi",
+            kimi_dir.clone(),
+            kimi_dir.join("mcp.json"),
+            "mcpServers",
+        ),
+    ];
+    for (slug, bin_name, cfg_dir, cfg_file, root_key) in &std_agents {
+        let det = env.has_bin(bin_name) || cfg_dir.is_dir() || cfg_file.is_file();
+        if should_run(slug, det) {
+            let st = remove_json_mcp_keys(cfg_file, root_key, false, opts.dry_run)?;
+            results.push(AgentResult {
+                agent: (*slug).into(),
+                detected: det,
+                status: st,
+                targets: vec![pstr(cfg_file)],
+            });
+        } else {
+            results.push(AgentResult {
+                agent: (*slug).into(),
+                detected: false,
+                status: STATUS_SKIPPED,
+                targets: vec![pstr(cfg_file)],
+            });
+        }
+    }
+
+    Ok(RevertSummary {
+        dry_run: opts.dry_run,
+        results,
+        rules,
+        removed_links: Vec::new(),
+    })
 }
 
 /// Best effort: asks the helper to enable the Tier 2 content index. Never fails setup.
@@ -2809,8 +4101,69 @@ fn request_content_index() -> J {
     }
 }
 
+/// `hd revert` / `hyp revert` / `hyp setup --revert` entry point.
+pub fn run_revert(_prog: &str, opts: &RevertOpts) -> Result<i32, String> {
+    let exe = env::current_exe()
+        .ok()
+        .map(crate::client::strip_verbatim_prefix);
+    let mut senv = SetupEnv::from_process()?;
+    senv.hyp_bin = detect_hyp_bin(&senv, exe.as_deref());
+    let override_var = env::var("HYPERDRIVE_MCP").ok();
+    senv.mcp_bin =
+        detect_mcp_bin(&senv, exe.as_deref(), override_var.as_deref()).unwrap_or_default();
+
+    let mut summary = revert_with_env(&senv, opts)?;
+    if opts.agents.is_empty() {
+        summary.removed_links = remove_cli_links(&senv, exe.as_deref(), opts.dry_run);
+    }
+
+    if opts.json {
+        println!("{}", py_dumps(&summary.to_json()));
+        return Ok(0);
+    }
+
+    println!(
+        "Hyperdrive agent revert: {} reverted, {} already clean ({} supported){}",
+        summary.reverted_count(),
+        summary.clean_count(),
+        summary.results.len(),
+        if opts.dry_run {
+            " [dry run, nothing written]"
+        } else {
+            ""
+        }
+    );
+    for r in &summary.results {
+        if r.status == STATUS_REVERTED || (!opts.agents.is_empty() && r.status != STATUS_SKIPPED) {
+            println!(
+                "  [OK] {:<18} -> {:<18} ({})",
+                r.agent,
+                r.status,
+                r.targets.join(", ")
+            );
+        }
+    }
+    for r in &summary.rules {
+        if r.status == STATUS_REVERTED {
+            println!(
+                "  [OK] rules {:<12} -> {:<18} ({})",
+                r.agent,
+                r.status,
+                r.targets.join(", ")
+            );
+        }
+    }
+    if !summary.removed_links.is_empty() {
+        println!("  removed CLI links: {}", summary.removed_links.join(", "));
+    }
+    Ok(0)
+}
+
 /// `hd setup` / `hyp setup` entry point.
 pub fn run_setup(prog: &str, opts: &SetupOpts) -> Result<i32, String> {
+    if opts.revert {
+        return run_revert(prog, &opts.to_revert_opts());
+    }
     if opts.print_rules {
         print!("{HYP_RULES_BLOCK}");
         return Ok(0);
@@ -2839,10 +4192,7 @@ pub fn run_setup(prog: &str, opts: &SetupOpts) -> Result<i32, String> {
     };
 
     let summary = setup_with_env(&senv, opts)?;
-    let sibling = match &exe {
-        Some(e) => ensure_sibling_link(e, opts.dry_run),
-        None => "skipped_no_current_exe".into(),
-    };
+    let (sibling, cli_links) = ensure_cli_links(&senv, exe.as_deref(), opts.dry_run);
     let content = if !opts.content_index {
         None
     } else if opts.dry_run {
@@ -2859,6 +4209,12 @@ pub fn run_setup(prog: &str, opts: &SetupOpts) -> Result<i32, String> {
         if let J::Obj(pairs) = &mut j {
             pairs.push(("hyperdrive_mcp_found".into(), J::Bool(mcp_found)));
             pairs.push(("sibling_link".into(), js(&sibling)));
+            if !cli_links.is_empty() {
+                pairs.push((
+                    "cli_links".into(),
+                    jobj(cli_links.iter().map(|(k, v)| (k.as_str(), js(v))).collect()),
+                ));
+            }
             if let Some(c) = &content {
                 pairs.push(("content_index".into(), c.clone()));
             }
@@ -2889,6 +4245,10 @@ pub fn run_setup(prog: &str, opts: &SetupOpts) -> Result<i32, String> {
         }
     }
     println!("  hd/hyp sibling link: {sibling}");
+    if !cli_links.is_empty() {
+        let desc: Vec<String> = cli_links.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        println!("  cli links: {}", desc.join(", "));
+    }
     for r in &summary.rules {
         println!(
             "  [OK] rules {:<12} -> {:<18} ({})",
@@ -3843,5 +5203,229 @@ mod tests {
         p_opts.mcp_unified = true;
         setup_with_env(&env_plain, &p_opts).unwrap();
         assert!(!tmp_plain.0.join(".claude/settings.json").exists());
+    }
+
+    #[test]
+    fn setup_then_revert_round_trip_across_all_27_agents_rules_hooks_shims_and_links() {
+        let tmp = TempDir::new("revert-27");
+        let home = &tmp.0;
+        let env = test_env(home);
+
+        // Seed user settings across JSON, TOML, YAML, rules, and Claude settings.json to verify
+        // key order and user entries survive setup -> revert unchanged.
+        fs::write(
+            home.join(".claude.json"),
+            r#"{"zeta": 1, "mcpServers": {"other": {"command": "x", "args": []}}, "alpha": true}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(
+            home.join(".claude/settings.json"),
+            "{\n  \"model\": \"opus\",\n  \"env\": {\n    \"EMBEDDED_SEARCH_TOOLS\": \"false\"\n  },\n  \"permissions\": {\n    \"allow\": [\n      \"Read\"\n    ],\n    \"deny\": [\n      \"WebFetch\"\n    ]\n  },\n  \"hooks\": {\n    \"UserPromptSubmit\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"echo keep-me\",\n            \"timeout\": 5\n          }\n        ]\n      }\n    ]\n  }\n}\n",
+        )
+        .unwrap();
+        let claude_settings_before = text(home.join(".claude/settings.json")).unwrap();
+        fs::write(
+            home.join(".claude/CLAUDE.md"),
+            "# My Claude Rules\nKeep this.\n",
+        )
+        .unwrap();
+        fs::create_dir_all(home.join(".grok")).unwrap();
+        fs::write(home.join(".grok/AGENTS.md"), "# Grok User Rules\n").unwrap();
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::write(
+            home.join(".codex/config.toml"),
+            "model = \"o3\"\n\n[mcp_servers.other]\ncommand = \"o\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(home.join(".hermes")).unwrap();
+        fs::write(
+            home.join(".hermes/config.yaml"),
+            "model: h\nmcp_servers:\n  github:\n    command: gh\nother: 1\n",
+        )
+        .unwrap();
+
+        let mut s_opts = opts(true, false, &[]);
+        s_opts.mcp_unified = true;
+        s_opts.slim_tools = true;
+        s_opts.rules = true;
+        let s1 = setup_with_env(&env, &s_opts).unwrap();
+        assert_eq!(s1.configured_count(), 27);
+        assert!(
+            home.join(".omp/agent/extensions/hyperdrive-omp.ts")
+                .is_file()
+        );
+        assert!(home.join(".pi/agent/extensions/hyperdrive-pi.ts").is_file());
+
+        // Dry-run revert reports 27 `reverted` without modifying disk.
+        let before_dry = snapshot(home);
+        let r_dry = revert_with_env(
+            &env,
+            &RevertOpts {
+                all: true,
+                agents: Vec::new(),
+                dry_run: true,
+                json: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(r_dry.reverted_count(), 27);
+        assert_eq!(snapshot(home), before_dry);
+
+        // Real revert cleans all 27 agents, rules, Claude hooks/permissions, and Pi/OMP shims.
+        let r1 = revert_with_env(
+            &env,
+            &RevertOpts {
+                all: true,
+                agents: Vec::new(),
+                dry_run: false,
+                json: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(r1.results.len(), 27);
+        assert_eq!(r1.reverted_count(), 27, "{:?}", r1.results);
+        assert!(
+            !home
+                .join(".omp/agent/extensions/hyperdrive-omp.ts")
+                .exists()
+        );
+        assert!(!home.join(".pi/agent/extensions/hyperdrive-pi.ts").exists());
+        assert!(!home.join(".continue/mcpServers/hyperdrive.json").exists());
+
+        // Verify JSON key order (`zeta`, `mcpServers`, `alpha`) and user `other` server preserved.
+        let claude_after = text(home.join(".claude.json")).unwrap();
+        let pos_z = claude_after.find("\"zeta\"").unwrap();
+        let pos_m = claude_after.find("\"mcpServers\"").unwrap();
+        let pos_a = claude_after.find("\"alpha\"").unwrap();
+        assert!(pos_z < pos_m && pos_m < pos_a, "{claude_after}");
+        let claude_j = read_json(&home.join(".claude.json"));
+        assert!(claude_j["mcpServers"].get("hd").is_none());
+        assert!(claude_j["mcpServers"].get("hyperdrive").is_none());
+        assert_eq!(claude_j["mcpServers"]["other"]["command"], "x");
+
+        // Verify Claude settings.json restored byte-for-byte (`model`, `EMBEDDED_SEARCH_TOOLS`, `WebFetch`, user hook).
+        assert_eq!(
+            text(home.join(".claude/settings.json")).unwrap(),
+            claude_settings_before
+        );
+        assert_eq!(
+            text(home.join(".claude/CLAUDE.md")).unwrap(),
+            "# My Claude Rules\nKeep this.\n"
+        );
+        assert_eq!(
+            text(home.join(".grok/AGENTS.md")).unwrap(),
+            "# Grok User Rules\n"
+        );
+        assert_eq!(
+            text(home.join(".codex/config.toml")).unwrap(),
+            "model = \"o3\"\n\n[mcp_servers.other]\ncommand = \"o\"\n"
+        );
+        assert_eq!(
+            text(home.join(".hermes/config.yaml")).unwrap(),
+            "model: h\nmcp_servers:\n  github:\n    command: gh\nother: 1\n"
+        );
+
+        // Second revert is strictly idempotent (`already_clean` across all 27).
+        let after_first = snapshot(home);
+        let r2 = revert_with_env(
+            &env,
+            &RevertOpts {
+                all: true,
+                agents: Vec::new(),
+                dry_run: false,
+                json: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(r2.reverted_count(), 0);
+        assert_eq!(r2.clean_count(), 27);
+        assert_eq!(snapshot(home), after_first);
+    }
+
+    #[test]
+    fn cli_links_create_hd_hgrep_hfind_protect_regular_files_and_revert_cleanly() {
+        let tmp = TempDir::new("cli-links");
+        let env = test_env(&tmp.0);
+        let bin_dir = tmp.0.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let hyp_exe = bin_dir.join(exe_name("hyp"));
+        fs::write(&hyp_exe, b"hyp-binary").unwrap();
+        make_exec(&hyp_exe);
+
+        // Pre-seed a user-owned regular file at `hfind` to verify setup NEVER overwrites it
+        // and revert NEVER deletes it.
+        let user_hfind = bin_dir.join(exe_name("hfind"));
+        fs::write(&user_hfind, b"user-custom-tool").unwrap();
+
+        let (sib, links) = ensure_cli_links(&env, Some(&hyp_exe), false);
+        assert_eq!(sib, "created");
+        assert!(bin_dir.join(exe_name("hd")).exists());
+        assert!(bin_dir.join(exe_name("hgrep")).exists());
+        assert_eq!(fs::read(&user_hfind).unwrap(), b"user-custom-tool");
+        assert!(
+            links
+                .iter()
+                .any(|(n, st)| n.starts_with("hfind") && st == "skipped_existing_file"),
+            "{links:?}"
+        );
+
+        let removed = remove_cli_links(&env, Some(&hyp_exe), false);
+        assert_eq!(removed, vec![pstr(&bin_dir.join(exe_name("hgrep")))]);
+        assert!(!bin_dir.join(exe_name("hgrep")).exists());
+        assert_eq!(fs::read(&user_hfind).unwrap(), b"user-custom-tool");
+        assert!(bin_dir.join(exe_name("hyp")).exists());
+
+        // App-bundle exe falls back to `~/.local/bin` without writing inside `.app`.
+        let app_dir = tmp.0.join("FastFinder.app/Contents/MacOS");
+        fs::create_dir_all(&app_dir).unwrap();
+        let app_hyp = app_dir.join(exe_name("hyp"));
+        fs::write(&app_hyp, b"app-hyp").unwrap();
+        make_exec(&app_hyp);
+        let (_app_sib, app_links) = ensure_cli_links(&env, Some(&app_hyp), false);
+        assert!(!app_dir.join(exe_name("hgrep")).exists());
+        assert!(
+            tmp.0.join(".local/bin").join(exe_name("hgrep")).exists(),
+            "{app_links:?}"
+        );
+        let removed_app = remove_cli_links(&env, Some(&app_hyp), false);
+        assert_eq!(removed_app.len(), 2, "{removed_app:?}");
+        assert!(!tmp.0.join(".local/bin").join(exe_name("hgrep")).exists());
+        assert!(!tmp.0.join(".local/bin").join(exe_name("hfind")).exists());
+    }
+
+    #[test]
+    fn parse_revert_and_setup_revert_flags() {
+        let s = parse_setup_args(&argv(&["--revert", "--all", "--dry-run", "--json"]))
+            .unwrap()
+            .unwrap();
+        assert!(s.revert && s.all && s.dry_run && s.json);
+        let s2 = parse_setup_args(&argv(&["--uninstall", "--agent=oh-my-pi"]))
+            .unwrap()
+            .unwrap();
+        assert!(s2.revert && s2.agents == vec!["oh-my-pi".to_owned()]);
+        assert!(parse_setup_args(&argv(&["--revert", "--print-rules"])).is_err());
+
+        assert_eq!(parse_revert_args(&argv(&["-h"])).unwrap(), None);
+        let r = parse_revert_args(&argv(&[
+            "--all",
+            "--agent",
+            "Claude",
+            "--dry-run",
+            "--json",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            r,
+            RevertOpts {
+                all: true,
+                agents: vec!["claude".into()],
+                dry_run: true,
+                json: true,
+            }
+        );
+        assert!(parse_revert_args(&argv(&["--agent", "nope"])).is_err());
+        assert!(parse_revert_args(&argv(&["--bogus"])).is_err());
     }
 }

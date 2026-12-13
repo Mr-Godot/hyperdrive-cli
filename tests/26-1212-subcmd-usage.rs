@@ -60,17 +60,17 @@ fn zero_arg_and_bad_arg_errors_return_compact_two_line_usage_for_all_subcommands
     let dir = temp_dir("usage");
     fs::write(dir.join("a.rs"), "pub fn alpha() -> u8 { 1 }\n").unwrap();
 
-    // Bare 0-arg invocations of required-arg subcommands print compact 2-line usage on stdout
-    // with exit 0 (matching `--help` without triggering `tool_cli_error`).
+    // 0-arg flag invocations of required-arg subcommands print compact 2-line usage on stdout
+    // with exit 0 (matching `--help` without triggering `tool_cli_error`), while bare words search filenames.
     let bare_zero_arg_help_cases: &[(&str, &str)] = &[
-        ("patch 0-arg", "patch"),
-        ("slice 0-arg", "slice"),
-        ("blast 0-arg", "blast"),
-        ("pack 0-arg", "pack"),
-        ("brief 0-arg", "brief"),
-        ("context 0-arg", "context"),
-        ("rename 0-arg", "rename"),
-        ("run 0-arg", "run"),
+        ("patch 0-arg", "--patch"),
+        ("slice 0-arg", "--slice"),
+        ("blast 0-arg", "--blast"),
+        ("pack 0-arg", "--pack"),
+        ("brief 0-arg", "--brief"),
+        ("context 0-arg", "--context"),
+        ("rename 0-arg", "--rename"),
+        ("run 0-arg", "--run"),
     ];
     for (label, subcmd) in bare_zero_arg_help_cases {
         let mut client = None;
@@ -89,10 +89,10 @@ fn zero_arg_and_bad_arg_errors_return_compact_two_line_usage_for_all_subcommands
     }
 
     let missing_arg_error_cases: &[(&str, &[&str])] = &[
-        ("patch missing range", &["patch", "a.rs"]),
+        ("patch missing range", &["--patch", "a.rs"]),
         ("rename 1-arg", &["rename", "old_fn"]),
         ("grep missing pattern", &["g", "-c"]),
-        ("trace headless 0-arg", &["trace"]),
+        ("trace headless 0-arg", &["--trace"]),
     ];
     for (label, argv) in missing_arg_error_cases {
         let mut client = None;
@@ -115,14 +115,14 @@ fn zero_arg_and_bad_arg_errors_return_compact_two_line_usage_for_all_subcommands
         ("blast bad flag", &["blast", "--bogus-flag"]),
         ("pack bad flag", &["pack", "--bogus-flag"]),
         ("trace bad flag", &["trace", "--bogus-flag"]),
-        ("diag bad flag", &["diag", "--bogus-flag"]),
+        ("diag bad flag", &["--diag", "--bogus-flag"]),
         ("impact bad flag", &["impact", "--bogus-flag"]),
-        ("diff-blast bad flag", &["diff-blast", "--bogus-flag"]),
+        ("diff-blast bad flag", &["--diff-blast", "--bogus-flag"]),
         ("brief bad flag", &["brief", "--bogus-flag"]),
         ("rename bad flag", &["rename", "--bogus-flag"]),
         ("run bad flag", &["run", "--bogus-flag"]),
         ("sizes bad flag", &["sizes", "--bogus-flag"]),
-        ("du bad flag", &["du", "--bogus-flag"]),
+        ("du bad flag", &["--du", "--bogus-flag"]),
         ("map bad flag", &["map", "--bogus-flag"]),
         ("grep bad flag", &["g", "--bogus-flag"]),
         ("savings bad flag", &["savings", "--bogus-flag"]),
@@ -167,7 +167,7 @@ fn zero_arg_and_bad_arg_errors_return_compact_two_line_usage_for_all_subcommands
     let bare_patch = Command::new(hyp_bin())
         .current_dir(&dir)
         .env("HYP_NO_SAVINGS", "1")
-        .arg("patch")
+        .arg("--patch")
         .output()
         .unwrap();
     assert!(
@@ -758,7 +758,7 @@ fn wave23c_headless_eval_never_blocks_on_stdin() {
             &["patch", "--apply"][..],
             "usage: hyp patch",
         ),
-        ("headless trace", &["trace"][..], "usage: hyp trace"),
+        ("headless trace", &["--trace"][..], "usage: hyp trace"),
         (
             "headless compound + patch --dry-run",
             &["g", "--no-wait", "alpha", "+", "patch", "--dry-run"][..],

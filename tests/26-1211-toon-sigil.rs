@@ -715,14 +715,14 @@ fn live_helper_renders_toon_for_grep_sizes_find_recent_and_status() {
     assert!(find_toon.contains("ledger/lib.rs\t"), "{find_toon}");
     assert!(find_toon.ends_with("\n# end\n"), "{find_toon}");
 
-    let out = hyp_env(&sock, Some(("CLAUDECODE", "1")), None, &["recent", &root]);
+    let out = hyp_env(&sock, Some(("CLAUDECODE", "1")), None, &["--recent", &root]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let recent_toon = stdout(&out);
     assert!(recent_toon.starts_with("# base="), "{recent_toon}");
     assert!(recent_toon.ends_with("\n# end\n"), "{recent_toon}");
 
-    // 5. `hyp status --toon` -> TOON.
-    let out = hyp_env(&sock, None, None, &["status", "--toon"]);
+    // 5. `hyp --status --toon` -> TOON.
+    let out = hyp_env(&sock, None, None, &["--status", "--toon"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let info_toon = stdout(&out);
     assert!(info_toon.starts_with("# root="), "{info_toon}");

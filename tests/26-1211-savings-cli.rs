@@ -222,7 +222,7 @@ fn savings_adds_zero_agent_bytes_persists_no_private_strings_and_resets_cleanly(
         );
     }
 
-    let rep_human = hyp_run(&cache_on, false, false, &["savings"]);
+    let rep_human = hyp_run(&cache_on, false, false, &["--savings"]);
     let h_txt = String::from_utf8_lossy(&rep_human.stdout);
     assert!(h_txt.starts_with("Token Dominance ROI: "), "{h_txt}");
     assert!(h_txt.contains("tokens saved"), "{h_txt}");

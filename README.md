@@ -16,7 +16,7 @@
 3. Check the setup at any time:
 
    ```sh
-   hd doctor
+   hyp --doctor
    ```
 
 On Linux, prefer systemd socket activation (see [systemd setup](#systemd-setup-linux)). Then the helper starts on the first query and restarts if it fails.
@@ -31,14 +31,19 @@ On Linux, prefer systemd socket activation (see [systemd setup](#systemd-setup-l
 
 ## Commands
 
+All non-search commands use flag-first `--<mode>` syntax so bare words (`hyp setup`, `hyp revert`, `hyp status`, `hyp doctor`) always search file names and never collide with commands.
+
 | # | Command | What it does |
 |---|---------|--------------|
-| 1 | `hd [FLAGS] <WORDS...> [DIR]` | Search file and folder names. |
-| 2 | `hd recent [--since 5m] [DIR]` | Files changed or deleted recently (default: last 5 minutes). |
-| 3 | `hd sizes [DIR...]` | Total size, file count and folder count of each folder (default: current folder). `-b`/`--bytes` prints exact `<bytes>\t<path>` like `du -sb`; `-h`, `-s`, `-L`, `-a`, `-j` work before or after `sizes`. Bad flags exit 2. |
-| 4 | `hd status` | Helper pid, root, coverage, entry count, memory. `hd info` is the same. |
-| 5 | `hd doctor` | Checks the socket, the published endpoint, the helper binary and the live index. Never starts anything. Exits 1 when `hd` cannot work. |
-| 6 | `hd root [list\|add DIR\|rm DIR]` | List, add or remove indexed roots. |
+| 1 | `hyp [FLAGS] <WORDS...> [DIR]` | Search file and folder names (default; `hfind` symlink is identical). |
+| 2 | `hgrep [FLAGS] <PATTERN> [PATH]` | Drop-in content search symlink (`= hyp --grep` / `hyp -G` / `hyp g <PAT>`). |
+| 3 | `hyp --setup [--all\|--agent SLUG\|--rules]` | Register `hyp`, `hyperdrive-mcp`, rules, and `hd`/`hgrep`/`hfind` symlinks across 27 AI coding agents. |
+| 4 | `hyp --revert [--all\|--agent SLUG\|--dry-run\|--json]` | Cleanly remove `hyp` MCP entries, hooks, rules, shims, and installed symlinks (alias: `hyp --setup --revert`). |
+| 5 | `hyp --recent [--since 5m] [DIR]` | Files changed or deleted recently (default: last 5 minutes). |
+| 6 | `hyp --sizes [DIR...]` | Total size, file count and folder count of each folder (default: current folder). `-b`/`--bytes` prints exact `<bytes>\t<path>` like `du -sb`. |
+| 7 | `hyp --status` | Helper pid, root, coverage, entry count, memory (`--info` is the same). |
+| 8 | `hyp --doctor` | Checks the socket, the published endpoint, the helper binary and the live index. Never starts anything. Exits 1 when `hyp` cannot work. |
+| 9 | `hyp --root [list\|add DIR\|rm DIR\|content]` | List, add or remove indexed roots and Tier 2 trigram index. |
 
 ## Flags
 
@@ -97,9 +102,11 @@ hd sizes ~/Downloads ~/Videos           # folder totals in milliseconds
 hd -0 -e log --since 7d | xargs -0 ls -lh
 ```
 
-## Content search (`hd g`)
+## Content search (`hgrep` / `hyp g` / `hyp --grep`)
 
-`hd g PATTERN [PATH...]` searches file contents. Highlights:
+`hgrep PATTERN [PATH...]` (drop-in symlink to `hyp`, equivalent to `hyp --grep` or `hyp g PATTERN [PATH...]`) searches file contents. Highlights:
+
+- Output toggle: `--classic` / `--grep-output` (or `--grep` inside `hgrep` / `hyp g`) forces classic `path:line:text` output; `--toon` forces X-Ray TOON output even in a TTY; `HYP_OUTPUT=auto|grep|toon` sets the default when no output flag is passed.
 
 - Patterns with an unescaped `|`, `\b`, `\s`, `\d`, `\w` (and their uppercase forms), `.*`, `.+`, a leading `^` or a trailing `$` switch to regex by themselves. Plain punctuation (`foo.rs`, `Vec<u8>`, `a::b`) stays literal. `-F`, `-E`, `-w` or `-P` turn this off. An automatic regex that does not compile is retried as text.
 - grep flags: `-v` (invert), `-L` (files without a match), `-o` (only the match), `-x` (whole line), `-A N`, `-B N`, `-C N`, `-h`/`--no-filename`, `-c`, `-l`, `-q`, `--stats` (summary on stderr). `hd g -h` alone prints help.
@@ -108,11 +115,13 @@ hd -0 -e log --since 7d | xargs -0 ls -lh
 - Paths the index does not serve (for example `/tmp`, an excluded folder), or no running helper, are searched directly (Tier 0) with the same rules: dotfiles and build folders skipped unless asked for, binary and large files skipped, and credential files redacted in `-a` mode. `HYPERDRIVE_TIER0=1` forces this; `HYPERDRIVE_NO_TIER0=1` turns it off.
 - `-v` and `-L` never use the Tier 2 trigram index, because it can only prove that a file may contain a match.
 
-## Agent setup and install
+## Agent setup, revert, and install
 
-`hd setup` (or `hyp setup --agents`) registers `hyperdrive-mcp` with every detected AI coding agent (27 supported: claude, claude-desktop, agy, gemini, grok, hermes, openclaw, omp, pi, opencode, codex, cursor, windsurf, zed, copilot, cline, roo-code, kilo, continue, goose, amp, kiro, qwen, droid, devin, qoder, kimi). It is idempotent and keeps existing settings. `--all` configures every agent, `--agent SLUG` picks some, `--dry-run` writes nothing, `--json` prints a summary, `--content-index` also turns on the Tier 2 content index in the running helper. It also creates the missing `hd`/`hyp` sibling link next to the binary when it can.
+`hyp --setup` (or `hyp --setup --agents`) registers `hyperdrive-mcp` with every detected AI coding agent (27 supported: claude, claude-desktop, agy, gemini, grok, hermes, openclaw, omp, pi, opencode, codex, cursor, windsurf, zed, copilot, cline, roo-code, kilo, continue, goose, amp, kiro, qwen, droid, devin, qoder, kimi). It is idempotent, preserves existing user settings, and creates `hd`, `hgrep`, and `hfind` symlinks (Windows: NTFS hardlinks) next to `hyp`. `--all` configures every agent, `--agent SLUG` picks specific agents, `--rules` installs compact agent rule cards, `--dry-run` writes nothing, `--json` prints a summary, and `--content-index` enables the Tier 2 content index.
 
-`apps/hd/install.sh` (macOS and Linux) and `apps/hd/install.ps1` (Windows) copy `hyp`, `hd`, `hyperdrive-helper` and `hyperdrive-mcp` into `~/.local/bin` (Windows: `%LOCALAPPDATA%\FastFinder\bin`), add it to `PATH`, then run `hyp setup --agents`.
+`hyp --revert` (or `hyp --setup --revert`) atomically reverses every `hyp --setup` change across all 27 agents: removes `hyperdrive` and `hd` MCP entries from JSON/TOML/YAML configs, strips managed `<!-- hyp:start --> ... <!-- hyp:end -->` rules blocks, cleans Hyperdrive hooks/permissions from Claude `settings.json`, removes `pi`/`omp` shims, and cleans `hgrep`/`hfind` links created by setup.
+
+`apps/hd/install.sh` (macOS and Linux) and `apps/hd/install.ps1` (Windows) copy `hyp`, `hyperdrive-helper`, and `hyperdrive-mcp` into `~/.local/bin` (Windows: `%LOCALAPPDATA%\FastFinder\bin`), create `hd`, `hgrep`, and `hfind` symlinks (Windows: NTFS hardlinks), add the install directory to `PATH`, then run `hyp --setup --agents`.
 
 ## Agent mode for LLMs
 

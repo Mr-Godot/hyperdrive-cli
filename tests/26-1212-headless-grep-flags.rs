@@ -69,13 +69,7 @@ fn seed_repo(f: &Fixture) {
 #[test]
 fn headless_help_keeps_budget_and_shows_limit_and_literal_flags() {
     let f = Fixture::new("help");
-    for argv in [
-        &["help"][..],
-        &["-h"],
-        &["--help"],
-        &["g", "-h"],
-        &["g", "--help"],
-    ] {
+    for argv in [&["-h"][..], &["--help"], &["g", "-h"], &["g", "--help"]] {
         let (rc, txt) = eval_headless(&f.0, argv);
         assert_eq!(rc, 0, "{argv:?}: {txt}");
         assert!(

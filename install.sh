@@ -1,7 +1,7 @@
 #!/bin/sh
-# Installs the Hyperdrive command line tools (hyp, hd, hyperdrive-helper, hyperdrive-mcp) on
-# macOS and Linux, puts the install dir on PATH and registers Hyperdrive with AI coding agents
-# via `hyp setup --agents`.
+# Installs the Hyperdrive command line tools (hyp, hd, hgrep, hfind, hyperdrive-helper,
+# hyperdrive-mcp) on macOS and Linux, puts the install dir on PATH and registers Hyperdrive with
+# AI coding agents via `hyp --setup --agents`.
 set -eu
 
 BINS="hyp hd hyperdrive-helper hyperdrive-mcp"
@@ -12,15 +12,15 @@ usage() {
     cat <<'EOF'
 Usage: install.sh [--from DIR] [--prefix DIR] [--no-setup] [--dry-run]
 
-Installs hyp, hd, hyperdrive-helper and hyperdrive-mcp, adds the install dir to
-PATH (via your shell rc file) and runs `hyp setup --agents`.
+Installs hyp, hd, hgrep, hfind, hyperdrive-helper and hyperdrive-mcp, adds the
+install dir to PATH (via your shell rc file) and runs `hyp --setup --agents`.
 
 Options:
   --from DIR     directory holding the built binaries
                  (default: $HYPERDRIVE_BIN_DIR, else this script's directory,
                  else target/release in the repository)
   --prefix DIR   install directory (default: $HYPERDRIVE_PREFIX or ~/.local/bin)
-  --no-setup     do not run `hyp setup --agents`
+  --no-setup     do not run `hyp --setup --agents`
   --dry-run      print what would happen; nothing is copied or written
   -h, --help     show this help
 EOF
@@ -164,6 +164,18 @@ elif [ -f "$src/hd" ] && [ ! -f "$src/hyp" ]; then
     [ "$dry_run" -eq 1 ] || say "  linked $prefix/hyp -> hd"
 fi
 
+# Drop-in grep/find symlinks (never clobber an existing non-symlink file).
+link_target="hyp"
+if [ ! -f "$src/hyp" ] && [ -f "$src/hd" ]; then
+    link_target="hd"
+fi
+for alias_name in hgrep hfind; do
+    if [ ! -e "$prefix/$alias_name" ] && [ ! -L "$prefix/$alias_name" ]; then
+        run ln -s "$link_target" "$prefix/$alias_name"
+        [ "$dry_run" -eq 1 ] || say "  linked $prefix/$alias_name -> $link_target"
+    fi
+done
+
 if [ -n "$missing" ]; then
     say "  warning: not found in $src:$missing (build them or pass --from DIR)" >&2
 fi
@@ -204,7 +216,7 @@ PATH=$prefix:$PATH
 export PATH
 
 if [ "$run_setup" -eq 0 ]; then
-    say "Skipping agent setup (--no-setup). Run 'hyp setup --agents' later."
+    say "Skipping agent setup (--no-setup). Run 'hyp --setup --agents' later."
     exit 0
 fi
 
@@ -221,9 +233,9 @@ for dir in "$prefix" "$src"; do
 done
 [ -n "$setup_bin" ] || die "cannot find an installed hyp to run setup"
 
-say "Configuring AI coding agents: $setup_bin setup --agents"
+say "Configuring AI coding agents: $setup_bin --setup --agents"
 if [ "$dry_run" -eq 1 ]; then
-    "$setup_bin" setup --agents --dry-run
+    "$setup_bin" --setup --agents --dry-run
 else
-    "$setup_bin" setup --agents
+    "$setup_bin" --setup --agents
 fi

@@ -38,17 +38,25 @@ const DEFAULT_LIMIT: u64 = 50;
 const MAX_LIMIT: u64 = 2_000;
 const DEFAULT_AGENT_ARTIFACTS: [&str; 4] = ["target", "dist", ".venv", "__pycache__"];
 
-fn invoked_prog_name() -> &'static str {
-    let raw = env::args().next().unwrap_or_default();
-    let stem = Path::new(&raw)
+pub(crate) fn prog_name_from_arg0(raw: &str) -> &'static str {
+    let stem = Path::new(raw)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("hd");
-    if stem.eq_ignore_ascii_case("hyp") {
+    if stem.eq_ignore_ascii_case("hgrep") {
+        "hgrep"
+    } else if stem.eq_ignore_ascii_case("hfind") {
+        "hfind"
+    } else if stem.eq_ignore_ascii_case("hyp") {
         "hyp"
     } else {
         "hd"
     }
+}
+
+fn invoked_prog_name() -> &'static str {
+    let raw = env::args().next().unwrap_or_default();
+    prog_name_from_arg0(&raw)
 }
 
 pub fn main_entry() {
@@ -70,6 +78,7 @@ pub(crate) struct SearchOpts {
     scope: Option<PathBuf>,
     extra_scopes: Vec<PathBuf>,
     is_files: bool,
+    pure_find: bool,
     use_cwd: bool,
     exts: Vec<String>,
     kind: Option<&'static str>,
@@ -132,6 +141,7 @@ pub(crate) enum CommandMode {
     Doctor,
     GrepHelp,
     SetupHelp,
+    RevertHelp,
     MapHelp,
     BlastHelp,
     PatchHelp,
@@ -146,6 +156,7 @@ pub(crate) enum CommandMode {
     RenameHelp,
     SubcmdUsage(&'static str),
     Setup(setup::SetupOpts),
+    Revert(setup::RevertOpts),
     Map(skeleton_map::MapOpts),
     Blast(blast::BlastOpts),
     Patch(patch_check::PatchOpts),
@@ -204,16 +215,19 @@ const HELP: &str = "\
 {PROG} {VERSION} - instant file search (talks to hyperdrive-helper)
 
 USAGE:
-  {PROG} [FLAGS] <WORDS...> [DIR]    search names (all words must match)
-  {PROG} g [FLAGS] <PATTERN> [PATH]  search file contents (= {PROG} grep; '{PROG} g -h')
-  {PROG} slice <SPEC>... [--budget]  batch slice path:a-b, path:line, path#Sym, #Sym
-  {PROG} recent [--since 5m] [DIR]   files changed or deleted recently
-  {PROG} sizes [-b|-h|-s|-d N|--top K] [DIR...]  folder size, counts, and top subdirs
-  {PROG} savings [--quota|--dollars|--json|--reset]  show Token-ROI & quota multiplier
-  {PROG} status                      index root, coverage, entries
-  {PROG} doctor                      diagnose socket/pipe and helper setup
-  {PROG} setup [--all|--agent SLUG]   register hyp + hyperdrive-mcp with 27 AI coding agents
-  {PROG} root [list|add DIR|rm DIR|content]  manage indexed roots and Tier 2 trigram index
+  {PROG} [FLAGS] <WORDS...> [DIR]    search names (default; bare words never collide; alias: hfind)
+  hgrep [FLAGS] <PATTERN> [PATH]     drop-in content search symlink (= {PROG} --grep / -G / g <PAT>)
+  {PROG} --grep [FLAGS] <PAT> [DIR]  search file contents (-G, or '{PROG} g <PAT>'; '{PROG} --grep -h')
+  {PROG} --setup [--all|--agent SLUG|--rules]  register hyp, MCP, and hgrep/hfind/hd symlinks (27 agents)
+  {PROG} --revert [--all|--agent SLUG|--dry-run|--json]  revert --setup cleanly (also --setup --revert)
+  {PROG} --recent [--since 5m] [DIR] files changed or deleted recently
+  {PROG} --sizes [-b|-h|-s|-d N|--top K] [DIR...]  folder size, counts, and top subdirs
+  {PROG} --savings [--quota|--dollars|--json|--reset]  show Token-ROI & quota multiplier
+  {PROG} --status                    index root, coverage, entries (alias: --info)
+  {PROG} --doctor                    diagnose socket/pipe and helper setup
+  {PROG} --root [list|add DIR|rm DIR|content]  manage indexed roots & trigram index (alias: --roots)
+  {PROG} --slice <SPEC>... [--budget]  batch slice path:a-b, path:line, path#Sym, #Sym
+  {PROG} --patch|--blast|--rename|--run -- CMD|--brief|--trace|--impact|--map|--pack|--dedup
 
 EXAMPLES:
   {PROG} invoice 2024                  names containing 'invoice' and '2024'
@@ -258,7 +272,8 @@ OUTPUT:
   -0, --print0             NUL-separated paths (xargs -0)
   -j, --json               full JSON
   -a, --agent              compact JSON for LLMs (skips target, dist, .venv, __pycache__)
-      --toon               column-0 plain factored text for LLMs (default in auto-agent mode)
+      --toon               column-0 plain factored text (even on TTY; default in auto-agent)
+      --classic            force classic 'path:line:text' output on hgrep / --grep (--grep-output)
       --include-artifacts  keep build folders in --agent mode
       --no-wait            do not wait for the first index build
       --human              plain text even when an AI agent runs {PROG}
@@ -269,6 +284,7 @@ OUTPUT:
 ENVIRONMENT:
   HYPERDRIVE_SOCK          helper socket (Unix) or \\\\.\\pipe\\... (Windows)
   HYPERDRIVE_HELPER        helper binary used for auto-start
+  HYP_OUTPUT               output mode for '{PROG} g' / hgrep: auto (default), grep, or toon
   HYP_AGENT_FORMAT         auto-agent format: toon (default) or json
   HYP_FORCE_HUMAN=1        never switch to agent output (see below)
 
@@ -277,8 +293,16 @@ AI AGENTS:
   ANTIGRAVITY_AGENT, GROK_CLI, CODEX_SANDBOX, ...), g, sizes, recent and find answer in
   agent mode (-a) unless -j, -0, --dmenu, -L or --human is given.";
 
+fn base_prog_name(prog: &str) -> &str {
+    if matches!(prog, "hgrep" | "hfind") {
+        "hyp"
+    } else {
+        prog
+    }
+}
+
 fn help_text(prog: &str) -> String {
-    HELP.replace("{PROG}", prog)
+    HELP.replace("{PROG}", base_prog_name(prog))
         .replace("{VERSION}", env!("CARGO_PKG_VERSION"))
 }
 
@@ -298,7 +322,7 @@ const AGENT_HELP: &str = "\
 --help-full";
 
 pub(crate) fn agent_help(prog: &str) -> String {
-    AGENT_HELP.replace("{PROG}", prog)
+    AGENT_HELP.replace("{PROG}", base_prog_name(prog))
 }
 
 /// Compact `<= 295` B syntax card printed for `help` / `-h` / `--help` in headless (MCP `hd`)
@@ -311,7 +335,7 @@ const HEADLESS_HELP: &str = "\
 chain '+'. rc=0 = written+verified. --help-full";
 
 pub(crate) fn headless_help(prog: &str) -> String {
-    HEADLESS_HELP.replace("{PROG}", prog)
+    HEADLESS_HELP.replace("{PROG}", base_prog_name(prog))
 }
 
 fn headless_subcmd_help(mode: &CommandMode) -> Option<&'static str> {
@@ -407,13 +431,23 @@ pub(crate) fn take_toon_flag(args: &mut Vec<String>) -> bool {
 }
 
 /// Removes `--full` and `--dedup` before `--`, returning the active session dedup policy.
+/// Keeps a leading `--dedup` mode flag intact when invoking `hyp --dedup [--status|--reset|--json]`.
 pub(crate) fn take_dedup_flags(args: &mut Vec<String>) -> session_dedup::DedupPolicy {
+    let keep_leading_mode = args.first().map(String::as_str) == Some("--dedup")
+        && (args.len() == 1
+            || args.get(1).is_some_and(|a| {
+                matches!(
+                    a.as_str(),
+                    "--reset" | "--status" | "--json" | "-j" | "-h" | "--help" | "reset" | "status"
+                )
+            }));
     let ddash = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let mut policy = session_dedup::DedupPolicy::default();
     let mut idx = 0usize;
     args.retain(|a| {
-        let strip = idx < ddash && matches!(a.as_str(), "--full" | "--dedup");
-        if idx < ddash {
+        let is_mode_head = idx == 0 && keep_leading_mode;
+        let strip = !is_mode_head && idx < ddash && matches!(a.as_str(), "--full" | "--dedup");
+        if idx < ddash && !is_mode_head {
             if a == "--full" {
                 policy.full = true;
             } else if a == "--dedup" {
@@ -589,7 +623,8 @@ fn build_grep_opts_from_find(
 /// Routes bare auto-agent declaration queries (`pub trait Foo`, `fn bar`, `struct Baz`, ...)
 /// directly to `CommandMode::Grep` before filename `Find` runs.
 fn try_decl_grep_from_find(opts: &SearchOpts, cwd: &Path) -> Option<grep::GrepOpts> {
-    if opts.is_files || has_find_only_filters(opts) || opts.positionals.len() < 2 {
+    if opts.is_files || opts.pure_find || has_find_only_filters(opts) || opts.positionals.len() < 2
+    {
         return None;
     }
     let head = opts.positionals[0].as_str();
@@ -618,6 +653,7 @@ fn try_auto_slice_from_find(opts: &SearchOpts, cwd: &Path) -> Option<slice::Slic
 
 fn try_auto_slice_from_find_in(opts: &SearchOpts, scope_dir: &Path) -> Option<slice::SliceOpts> {
     if opts.is_files
+        || opts.pure_find
         || opts.positionals.len() != 1
         || opts.scope.is_some()
         || !opts.extra_scopes.is_empty()
@@ -777,6 +813,51 @@ pub(crate) fn apply_auto_agent_at(mode: &mut CommandMode, cwd: &Path) {
     }
 }
 
+/// Applies `HYP_OUTPUT=auto|grep|toon` to `hyp g` / `hgrep` when neither `--grep`, `--toon`,
+/// `-a`, nor `-j` (nor another explicit grep format flag) was given on the CLI.
+pub(crate) fn apply_hyp_output_pref(
+    mode: &mut CommandMode,
+    explicit_toon: bool,
+    human: bool,
+    in_agent_env: bool,
+    hyp_output: Option<toon_sigil::HypOutputPref>,
+) {
+    let CommandMode::Grep(o) = mode else {
+        return;
+    };
+    if o.force_grep_output
+        || explicit_toon
+        || o.toon
+        || o.explicit_agent
+        || o.json
+        || human
+        || o.pipe
+        || o.vimgrep
+        || o.print0
+        || o.quiet
+        || o.only_matching
+        || o.no_filename
+        || o.output == grep::Output::Files
+    {
+        return;
+    }
+    match hyp_output {
+        Some(toon_sigil::HypOutputPref::Grep) => {
+            o.pipe = true;
+            o.force_grep_output = true;
+            o.agent = false;
+            o.auto_agent = false;
+            o.toon = false;
+        }
+        Some(toon_sigil::HypOutputPref::Toon) => {
+            o.agent = true;
+            o.auto_agent = in_agent_env;
+            o.toon = true;
+        }
+        Some(toon_sigil::HypOutputPref::Auto) | None => {}
+    }
+}
+
 /// Applies Column-0 Plain Factored Text (`toon_sigil`) selection to agent commands:
 /// `--toon` enables it explicitly, `auto_agent` or agent-env `-a` enables it by default unless
 /// `HYP_AGENT_FORMAT=json`, while non-agent `-a` stays JSON unless `HYP_AGENT_FORMAT=toon`.
@@ -789,7 +870,7 @@ pub(crate) fn apply_toon_format(
 ) {
     match mode {
         CommandMode::Grep(o) => {
-            if o.json || human {
+            if o.json || human || (o.force_grep_output && !explicit_toon) {
                 o.toon = false;
             } else if explicit_toon || o.toon {
                 o.agent = true;
@@ -1021,6 +1102,100 @@ fn parse_limit(raw: &str) -> Result<u64, String> {
     Ok(n.min(MAX_LIMIT))
 }
 
+const WORKSPACE_SUBDIR_PARENTS: [&str; 5] = ["crates", "apps", "packages", "libs", "services"];
+
+fn is_workspace_root_candidate(dir: &Path) -> bool {
+    if dir.join(".git").exists() {
+        return true;
+    }
+    let has_manifest = dir.join("Cargo.toml").is_file()
+        || dir.join("pnpm-workspace.yaml").is_file()
+        || dir.join("package.json").is_file();
+    has_manifest
+        && WORKSPACE_SUBDIR_PARENTS
+            .iter()
+            .any(|p| dir.join(p).is_dir())
+}
+
+/// Probes `<base>/{crates,apps,packages,libs,services}/<raw>` across `cwd` and its nearest
+/// workspace-root ancestor when `<cwd>/<raw>` does not exist directly.
+/// Returns `Ok(Some(dir))` iff uniquely 1 canonical directory matches, `Ok(None)` when 0 match,
+/// and `Err(...)` when `>= 2` directories match ambiguously.
+pub(crate) fn resolve_workspace_subdir_checked_at(
+    cwd: &Path,
+    raw: &str,
+) -> Result<Option<PathBuf>, String> {
+    if raw.is_empty()
+        || raw.starts_with('~')
+        || raw.contains(['*', '?', '[', '{', '\0'])
+        || Path::new(raw).is_absolute()
+        || resolve_at(cwd, raw).exists()
+    {
+        return Ok(None);
+    }
+    let mut clean_rel = PathBuf::new();
+    let mut has_normal = false;
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                has_normal = true;
+                clean_rel.push(seg);
+            }
+            _ => return Ok(None),
+        }
+    }
+    if !has_normal {
+        return Ok(None);
+    }
+
+    let canon_cwd = fs::canonicalize(cwd)
+        .map(client::strip_verbatim_prefix)
+        .unwrap_or_else(|_| cwd.to_path_buf());
+    let mut bases = vec![canon_cwd.clone()];
+    for anc in canon_cwd.ancestors().skip(1).take(8) {
+        if is_workspace_root_candidate(anc) {
+            bases.push(anc.to_path_buf());
+            break;
+        }
+    }
+
+    let mut hits: Vec<PathBuf> = Vec::new();
+    for base in &bases {
+        for parent in WORKSPACE_SUBDIR_PARENTS {
+            let cand = base.join(parent).join(&clean_rel);
+            if let Ok(canon) = fs::canonicalize(&cand)
+                && canon.is_dir()
+            {
+                let clean = client::strip_verbatim_prefix(canon);
+                if !hits.contains(&clean) {
+                    hits.push(clean);
+                }
+            }
+        }
+    }
+    match hits.len() {
+        0 => Ok(None),
+        1 => Ok(hits.into_iter().next()),
+        _ => {
+            let list = hits
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!("ambiguous workspace path '{raw}': matches {list}"))
+        }
+    }
+}
+
+pub(crate) fn resolve_workspace_subdir_at(cwd: &Path, raw: &str) -> Option<PathBuf> {
+    resolve_workspace_subdir_checked_at(cwd, raw).ok().flatten()
+}
+
+pub(crate) fn scope_exists_at(cwd: &Path, raw: &str) -> bool {
+    resolve_at(cwd, raw).exists() || resolve_workspace_subdir_at(cwd, raw).is_some()
+}
+
 pub(crate) fn resolve_at(cwd: &Path, raw: &str) -> PathBuf {
     let path = Path::new(raw);
     if path.is_absolute() {
@@ -1032,6 +1207,11 @@ pub(crate) fn resolve_at(cwd: &Path, raw: &str) -> PathBuf {
 
 pub(crate) fn canonical_path_at(cwd: &Path, raw: &str) -> Result<PathBuf, String> {
     let path = resolve_at(cwd, raw);
+    if !path.exists()
+        && let Some(ws_dir) = resolve_workspace_subdir_checked_at(cwd, raw)?
+    {
+        return Ok(ws_dir);
+    }
     let resolved = client::strip_verbatim_prefix(
         fs::canonicalize(&path)
             .map_err(|e| format!("cannot resolve path '{}': {e}", path.display()))?,
@@ -1041,6 +1221,11 @@ pub(crate) fn canonical_path_at(cwd: &Path, raw: &str) -> Result<PathBuf, String
 
 pub(crate) fn canonical_dir_at(cwd: &Path, raw: &str) -> Result<PathBuf, String> {
     let path = resolve_at(cwd, raw);
+    if !path.exists()
+        && let Some(ws_dir) = resolve_workspace_subdir_checked_at(cwd, raw)?
+    {
+        return Ok(ws_dir);
+    }
     let resolved = client::strip_verbatim_prefix(
         fs::canonicalize(&path)
             .map_err(|e| format!("cannot resolve path '{}': {e}", path.display()))?,
@@ -1168,6 +1353,379 @@ fn has_unmistakable_grep_flags(prefix: &[String]) -> bool {
         && !prefix.iter().any(|a| is_find_only_flag(a))
 }
 
+fn is_strict_find_only_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--size-min"
+            | "--size-max"
+            | "--dmenu"
+            | "--exact"
+            | "--prefix"
+            | "--suffix"
+            | "--mtime-min"
+            | "--mtime-max"
+            | "--not-word"
+            | "-p"
+            | "--words-in-path"
+    ) || arg.starts_with("--size-min=")
+        || arg.starts_with("--size-max=")
+        || arg.starts_with("--prefix=")
+        || arg.starts_with("--suffix=")
+        || arg.starts_with("--mtime-min=")
+        || arg.starts_with("--mtime-max=")
+        || arg.starts_with("--not-word=")
+}
+
+fn has_strict_find_only_flags_or_find_type(tail: &[String]) -> bool {
+    let mut i = 0;
+    while i < tail.len() {
+        let a = tail[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if is_strict_find_only_flag(a) {
+            return true;
+        }
+        if matches!(a, "-t" | "--type") {
+            if tail
+                .get(i + 1)
+                .is_some_and(|v| matches!(v.as_str(), "f" | "d" | "l" | "file" | "dir" | "link"))
+            {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = a.strip_prefix("-t").or_else(|| a.strip_prefix("--type="))
+            && matches!(rest, "f" | "d" | "l" | "file" | "dir" | "link")
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_find_flags_for_subcmd(tail: &[String], allow_ext: bool) -> bool {
+    for a in tail {
+        if a == "--" {
+            break;
+        }
+        if is_find_only_flag(a) {
+            return true;
+        }
+        if !allow_ext
+            && (matches!(a.as_str(), "-e" | "--ext" | "--extension")
+                || (a.starts_with("-e") && a.len() > 2)
+                || a.starts_with("--ext="))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_bare_setup_tail(tail: &[String]) -> bool {
+    if tail.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < tail.len() {
+        match tail[i].as_str() {
+            "-h" | "--help" | "--agents" | "--all" | "--content-index" | "--dry-run" | "--json"
+            | "--mcp-unified" | "--unified" | "--no-exec" | "--slim-tools" | "--eager-mcp"
+            | "--rules" | "--print-rules" | "--revert" | "--uninstall" => {}
+            "--agent" => {
+                i += 1;
+                if tail
+                    .get(i)
+                    .is_none_or(|v| v.is_empty() || v.starts_with('-'))
+                {
+                    return false;
+                }
+            }
+            s if s.starts_with("--agent=") && s.len() > "--agent=".len() => {}
+            _ => return false,
+        }
+        i += 1;
+    }
+    true
+}
+
+fn is_bare_status_tail(tail: &[String]) -> bool {
+    !tail.is_empty()
+        && tail.iter().all(|a| {
+            matches!(
+                a.as_str(),
+                "-j" | "--json" | "-a" | "--agent" | "-h" | "--help"
+            )
+        })
+}
+
+fn is_bare_root_tail(tail: &[String]) -> bool {
+    if tail.is_empty() || has_find_flags_for_subcmd(tail, false) {
+        return false;
+    }
+    if tail.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        return true;
+    }
+    let first_pos = tail
+        .iter()
+        .find(|a| !matches!(a.as_str(), "-j" | "--json" | "-a" | "--agent" | "--no-wait"));
+    first_pos.is_some_and(|v| {
+        matches!(
+            v.as_str(),
+            "list" | "ls" | "add" | "rm" | "remove" | "content"
+        )
+    })
+}
+
+fn is_bare_recent_tail(tail: &[String]) -> bool {
+    if tail.is_empty() {
+        return false;
+    }
+    let first = tail[0].as_str();
+    first.starts_with("--since")
+        || first.starts_with("--changed-within")
+        || matches!(
+            first,
+            "-." | "-H" | "--hidden" | "-a" | "--agent" | "-j" | "--json" | "-h" | "--help"
+        )
+}
+
+fn is_bare_sizes_tail(tail: &[String], cwd: &Path) -> bool {
+    if tail.is_empty() || has_find_flags_for_subcmd(tail, false) {
+        return false;
+    }
+    let mut i = 0;
+    while i < tail.len() {
+        let a = tail[i].as_str();
+        if matches!(a, "-d" | "--depth" | "--max-depth" | "--top") {
+            if tail.get(i + 1).is_none() {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if is_sizes_flag(a)
+            || matches!(a, "-c" | "-h" | "--help")
+            || (a.starts_with("-d") && a.len() > 2 && a[2..].bytes().all(|b| b.is_ascii_digit()))
+            || (a.starts_with("--") && !is_strict_find_only_flag(a))
+            || scope_exists_at(cwd, a)
+            || a.contains(['/', '\\'])
+        {
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+fn is_bare_savings_tail(tail: &[String]) -> bool {
+    !tail.is_empty()
+        && !has_find_flags_for_subcmd(tail, false)
+        && tail
+            .iter()
+            .all(|a| a.starts_with("--") || matches!(a.as_str(), "-j" | "-h"))
+}
+
+fn is_bare_run_tail(tail: &[String]) -> bool {
+    if tail.is_empty() {
+        return false;
+    }
+    if tail.iter().any(|a| a == "--") {
+        return true;
+    }
+    !has_find_flags_for_subcmd(tail, false) && tail.iter().all(|a| a.starts_with('-'))
+}
+
+fn looks_like_patch_range_token(tok: &str) -> bool {
+    let base = tok.split('@').next().unwrap_or(tok);
+    let Some((lhs, rhs)) = base.split_once('-') else {
+        return false;
+    };
+    let l = lhs.strip_prefix('L').unwrap_or(lhs);
+    let r = rhs.strip_prefix('L').unwrap_or(rhs);
+    !l.is_empty()
+        && !r.is_empty()
+        && l.bytes().all(|b| b.is_ascii_digit())
+        && r.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_bare_patch_tail(tail: &[String]) -> bool {
+    if tail.is_empty() || has_find_flags_for_subcmd(tail, false) {
+        return false;
+    }
+    if tail.iter().all(|a| a.starts_with('-')) {
+        return true;
+    }
+    if tail.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--old"
+                | "--new"
+                | "--find"
+                | "--with"
+                | "--append"
+                | "--content"
+                | "--spec"
+                | "--verify"
+                | "--stdin"
+                | "--apply"
+                | "--dry-run"
+                | "--all"
+                | "--rollback-on-fail"
+                | "-h"
+                | "--help"
+        ) || a.starts_with("--old=")
+            || a.starts_with("--new=")
+            || a.starts_with("--find=")
+            || a.starts_with("--with=")
+            || a.starts_with("--append=")
+            || a.starts_with("--content=")
+            || a.starts_with("--spec=")
+            || a.starts_with("--verify=")
+            || a.starts_with('@')
+    }) {
+        return true;
+    }
+    tail.len() >= 2 && looks_like_patch_range_token(&tail[1])
+}
+
+fn is_bare_slice_tail(tail: &[String], cwd: &Path) -> bool {
+    if tail.is_empty() || has_find_flags_for_subcmd(tail, false) {
+        return false;
+    }
+    if tail
+        .iter()
+        .any(|a| matches!(a.as_str(), "-h" | "--help" | "--sig" | "--raw"))
+        || tail.iter().all(|a| a.starts_with('-'))
+    {
+        return true;
+    }
+    let mut base_dir = cwd.to_path_buf();
+    let mut first_pos: Option<&str> = None;
+    let mut i = 0;
+    while i < tail.len() {
+        let a = tail[i].as_str();
+        if matches!(a, "-d" | "--dir" | "--scope") {
+            if let Some(d) = tail.get(i + 1) {
+                base_dir = resolve_at(cwd, d);
+                i += 2;
+                continue;
+            }
+            return true;
+        }
+        if matches!(a, "-b" | "--budget" | "--token-budget" | "-C" | "--context") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        first_pos = Some(a);
+        break;
+    }
+    let Some(spec) = first_pos else {
+        return true;
+    };
+    spec.contains(':')
+        || spec.contains('#')
+        || resolve_at(&base_dir, spec).is_file()
+        || resolve_at(cwd, spec).is_file()
+}
+
+fn is_bare_dedup_tail(tail: &[String]) -> bool {
+    !tail.is_empty()
+        && matches!(
+            tail[0].as_str(),
+            "--reset" | "--status" | "--json" | "-j" | "-h" | "--help" | "reset" | "status"
+        )
+}
+
+fn is_bare_map_tail(tail: &[String], cwd: &Path) -> bool {
+    if tail.is_empty() || has_find_flags_for_subcmd(tail, false) {
+        return false;
+    }
+    let mut i = 0;
+    while i < tail.len() {
+        let a = tail[i].as_str();
+        if matches!(a, "-d" | "--depth" | "-n" | "--limit") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') || scope_exists_at(cwd, a) || a.contains(['/', '\\']) {
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+fn is_bare_impact_tail(tail: &[String], cwd: &Path) -> bool {
+    if tail.is_empty() || has_find_flags_for_subcmd(tail, true) {
+        return false;
+    }
+    let first = tail[0].as_str();
+    first.starts_with('-')
+        || first.starts_with("HEAD")
+        || first.starts_with("origin/")
+        || first == "main"
+        || first == "master"
+        || scope_exists_at(cwd, first)
+        || first.contains(['/', '\\', '~', '^'])
+}
+
+fn is_bare_trace_tail(tail: &[String], cwd: &Path) -> bool {
+    if tail.is_empty() || has_find_flags_for_subcmd(tail, false) {
+        return false;
+    }
+    let first = tail[0].as_str();
+    first.starts_with('-')
+        || resolve_at(cwd, first).exists()
+        || first.contains(['\n', '/', '\\', ':'])
+        || first.ends_with(".log")
+        || first.contains("error")
+        || first.contains("panicked")
+        || first.contains("Traceback")
+}
+
+fn parse_info_tail(tail: &[String]) -> Result<CommandMode, String> {
+    let mut json = false;
+    let mut agent = false;
+    for a in tail {
+        match a.as_str() {
+            "-j" | "--json" => json = true,
+            "-a" | "--agent" => agent = true,
+            "-h" | "--help" => return Ok(CommandMode::Help),
+            other => return Err(format!("unknown flag for info: {other}")),
+        }
+    }
+    Ok(CommandMode::Info {
+        json,
+        agent,
+        toon: false,
+    })
+}
+
+fn parse_blast_tail(tail: &[String], cwd: &Path) -> Result<CommandMode, String> {
+    if let Some(res) = blast::try_slice_fallback_from_blast_args(tail, cwd) {
+        return Ok(match res.map_err(|e| with_subcmd_usage("slice", e))? {
+            None => CommandMode::SliceHelp,
+            Some(opts) => CommandMode::Slice(opts),
+        });
+    }
+    Ok(
+        match blast::parse_blast_args_at(tail, cwd).map_err(|e| with_subcmd_usage("blast", e))? {
+            None => CommandMode::BlastHelp,
+            Some(opts) => CommandMode::Blast(opts),
+        },
+    )
+}
+
 #[allow(dead_code)]
 pub(crate) fn parse_args(args: &[String]) -> Result<CommandMode, String> {
     parse_args_at(args, Path::new("."))
@@ -1177,32 +1735,49 @@ pub(crate) fn parse_args_at(args: &[String], cwd: &Path) -> Result<CommandMode, 
     if args.is_empty() {
         return Ok(CommandMode::Help);
     }
-    if args.len() == 1 {
+    if args.len() == 1 && args[0].starts_with("--") {
         let key = match args[0].as_str() {
-            "patch" => Some("patch"),
-            "slice" => Some("slice"),
-            "blast" => Some("blast"),
-            "pack" => Some("pack"),
-            "brief" | "context" => Some("brief"),
-            "rename" => Some("rename"),
-            "run" => Some("run"),
+            "--patch" => Some("patch"),
+            "--slice" => Some("slice"),
+            "--blast" => Some("blast"),
+            "--pack" => Some("pack"),
+            "--brief" | "--context" => Some("brief"),
+            "--rename" => Some("rename"),
+            "--run" => Some("run"),
             _ => None,
         };
         if let Some(usage) = key.and_then(subcmd_usage) {
             return Ok(CommandMode::SubcmdUsage(usage));
         }
     }
+
+    // 1. Canonical flag-first non-search modes (`--<mode>`, `-G`, `-h`, `-V`).
     match args[0].as_str() {
-        "-h" | "--help" | "help" => return Ok(CommandMode::Help),
-        "-V" | "--version" | "version" => return Ok(CommandMode::Version),
-        "doctor" => return Ok(CommandMode::Doctor),
-        "setup" => {
+        "-h" | "--help" => return Ok(CommandMode::Help),
+        "-V" | "--version" => return Ok(CommandMode::Version),
+        "--doctor" => {
+            if args[1..]
+                .iter()
+                .any(|a| matches!(a.as_str(), "-h" | "--help"))
+            {
+                return Ok(CommandMode::Help);
+            }
+            return Ok(CommandMode::Doctor);
+        }
+        "--setup" => {
             return Ok(match setup::parse_setup_args(&args[1..])? {
                 None => CommandMode::SetupHelp,
+                Some(opts) if opts.revert => CommandMode::Revert(opts.to_revert_opts()),
                 Some(opts) => CommandMode::Setup(opts),
             });
         }
-        "map" => {
+        "--revert" => {
+            return Ok(match setup::parse_revert_args(&args[1..])? {
+                None => CommandMode::RevertHelp,
+                Some(opts) => CommandMode::Revert(opts),
+            });
+        }
+        "--map" => {
             return Ok(
                 match skeleton_map::parse_map_args_at(&args[1..], cwd)
                     .map_err(|e| with_subcmd_usage("map", e))?
@@ -1212,23 +1787,8 @@ pub(crate) fn parse_args_at(args: &[String], cwd: &Path) -> Result<CommandMode, 
                 },
             );
         }
-        "blast" => {
-            if let Some(res) = blast::try_slice_fallback_from_blast_args(&args[1..], cwd) {
-                return Ok(match res.map_err(|e| with_subcmd_usage("slice", e))? {
-                    None => CommandMode::SliceHelp,
-                    Some(opts) => CommandMode::Slice(opts),
-                });
-            }
-            return Ok(
-                match blast::parse_blast_args_at(&args[1..], cwd)
-                    .map_err(|e| with_subcmd_usage("blast", e))?
-                {
-                    None => CommandMode::BlastHelp,
-                    Some(opts) => CommandMode::Blast(opts),
-                },
-            );
-        }
-        "patch" => {
+        "--blast" => return parse_blast_tail(&args[1..], cwd),
+        "--patch" => {
             return Ok(
                 match patch_check::parse_patch_args_at(&args[1..], cwd)
                     .map_err(|e| with_subcmd_usage("patch", e))?
@@ -1238,7 +1798,7 @@ pub(crate) fn parse_args_at(args: &[String], cwd: &Path) -> Result<CommandMode, 
                 },
             );
         }
-        "pack" => {
+        "--pack" => {
             return Ok(
                 match pack::parse_pack_args_at(&args[1..], cwd)
                     .map_err(|e| with_subcmd_usage("pack", e))?
@@ -1248,7 +1808,7 @@ pub(crate) fn parse_args_at(args: &[String], cwd: &Path) -> Result<CommandMode, 
                 },
             );
         }
-        "slice" => {
+        "--slice" => {
             return Ok(
                 match slice::parse_slice_args_at(&args[1..], cwd)
                     .map_err(|e| with_subcmd_usage("slice", e))?
@@ -1258,18 +1818,8 @@ pub(crate) fn parse_args_at(args: &[String], cwd: &Path) -> Result<CommandMode, 
                 },
             );
         }
-        "FILE" | "file" | "read" if args.len() >= 2 => {
-            return Ok(
-                match slice::parse_slice_args_at(&args[1..], cwd)
-                    .map_err(|e| with_subcmd_usage("slice", e))?
-                {
-                    None => CommandMode::SliceHelp,
-                    Some(opts) => CommandMode::Slice(opts),
-                },
-            );
-        }
-        "dedup" => return Ok(CommandMode::Dedup(args[1..].to_vec())),
-        "savings" => {
+        "--dedup" => return Ok(CommandMode::Dedup(args[1..].to_vec())),
+        "--savings" => {
             return Ok(
                 match savings::parse_savings_args(&args[1..])
                     .map_err(|e| with_subcmd_usage("savings", e))?
@@ -1279,7 +1829,7 @@ pub(crate) fn parse_args_at(args: &[String], cwd: &Path) -> Result<CommandMode, 
                 },
             );
         }
-        "trace" | "diag" => {
+        "--trace" | "--diag" => {
             return Ok(
                 match trace_diag::parse_trace_args_at(&args[1..], cwd)
                     .map_err(|e| with_subcmd_usage("trace", e))?
@@ -1289,7 +1839,7 @@ pub(crate) fn parse_args_at(args: &[String], cwd: &Path) -> Result<CommandMode, 
                 },
             );
         }
-        "impact" | "diff-blast" => {
+        "--impact" | "--diff-blast" => {
             return Ok(
                 match impact::parse_impact_args_at(&args[1..], cwd)
                     .map_err(|e| with_subcmd_usage("impact", e))?
@@ -1299,7 +1849,7 @@ pub(crate) fn parse_args_at(args: &[String], cwd: &Path) -> Result<CommandMode, 
                 },
             );
         }
-        "run" => {
+        "--run" => {
             return Ok(
                 match run_compress::parse_run_args_at(&args[1..], cwd)
                     .map_err(|e| with_subcmd_usage("run", e))?
@@ -1309,7 +1859,7 @@ pub(crate) fn parse_args_at(args: &[String], cwd: &Path) -> Result<CommandMode, 
                 },
             );
         }
-        "brief" | "context" => {
+        "--brief" | "--context" => {
             return Ok(
                 match brief::parse_brief_args_at(&args[1..], cwd)
                     .map_err(|e| with_subcmd_usage("brief", e))?
@@ -1319,7 +1869,7 @@ pub(crate) fn parse_args_at(args: &[String], cwd: &Path) -> Result<CommandMode, 
                 },
             );
         }
-        "rename" => {
+        "--rename" => {
             return Ok(
                 match rename::parse_rename_args_at(&args[1..], cwd)
                     .map_err(|e| with_subcmd_usage("rename", e))?
@@ -1329,7 +1879,7 @@ pub(crate) fn parse_args_at(args: &[String], cwd: &Path) -> Result<CommandMode, 
                 },
             );
         }
-        "grep" | "g" => {
+        "--grep" | "-G" => {
             return Ok(
                 match grep::parse_grep_args_at(&args[1..], cwd)
                     .map_err(|e| with_subcmd_usage("grep", e))?
@@ -1339,41 +1889,31 @@ pub(crate) fn parse_args_at(args: &[String], cwd: &Path) -> Result<CommandMode, 
                 },
             );
         }
-        "info" | "status" => {
-            let mut json = false;
-            let mut agent = false;
-            for a in &args[1..] {
-                match a.as_str() {
-                    "-j" | "--json" => json = true,
-                    "-a" | "--agent" => agent = true,
-                    "-h" | "--help" => return Ok(CommandMode::Help),
-                    other => return Err(format!("unknown flag for info: {other}")),
-                }
+        "--status" | "--info" => return parse_info_tail(&args[1..]),
+        "--roots" => {
+            if args[1..]
+                .iter()
+                .any(|a| matches!(a.as_str(), "-h" | "--help"))
+            {
+                return Ok(CommandMode::Help);
             }
-            return Ok(CommandMode::Info {
-                json,
-                agent,
-                toon: false,
-            });
-        }
-        "roots" => {
             let json = args[1..]
                 .iter()
                 .any(|a| matches!(a.as_str(), "-j" | "--json" | "-a" | "--agent"));
             return Ok(CommandMode::RootList { json });
         }
-        "root" => return parse_root_subcommand_at(&args[1..], cwd),
-        "sizes" | "du" => {
+        "--root" => return parse_root_subcommand_at(&args[1..], cwd),
+        "--sizes" | "--du" => {
             return parse_sizes_subcommand_at(&args[1..], cwd)
                 .map_err(|e| with_subcmd_usage("sizes", e));
         }
-        "recent" => {
+        "--recent" => {
             return Ok(match parse_search_opts_at(&args[1..], true, cwd)? {
                 None => CommandMode::Help,
                 Some(opts) => CommandMode::Recent(opts),
             });
         }
-        "files" => {
+        "--files" => {
             return Ok(
                 match parse_search_opts_at_mode(&args[1..], false, true, cwd)
                     .map_err(|e| with_subcmd_usage("files", e))?
@@ -1386,8 +1926,152 @@ pub(crate) fn parse_args_at(args: &[String], cwd: &Path) -> Result<CommandMode, 
         _ => {}
     }
 
-    // `hyp -b sizes DIR`, `hyp -a sizes`: sizes flags may come before the subcommand.
-    if let Some(k) = args.iter().position(|a| a == "sizes")
+    // 2. Guarded multi-arg agent verbs (`args.len() >= 2` only; 100% of bare 1-word queries
+    //    fall through to `CommandMode::Find` so bare words never collide with filename search).
+    if args.len() >= 2 && !args[0].starts_with('-') {
+        let tail = &args[1..];
+        match args[0].as_str() {
+            "setup" if is_bare_setup_tail(tail) => {
+                return Ok(match setup::parse_setup_args(tail)? {
+                    None => CommandMode::SetupHelp,
+                    Some(opts) if opts.revert => CommandMode::Revert(opts.to_revert_opts()),
+                    Some(opts) => CommandMode::Setup(opts),
+                });
+            }
+            "g" | "grep" if !has_strict_find_only_flags_or_find_type(tail) => {
+                return Ok(
+                    match grep::parse_grep_args_at(tail, cwd)
+                        .map_err(|e| with_subcmd_usage("grep", e))?
+                    {
+                        None => CommandMode::GrepHelp,
+                        Some(opts) => CommandMode::Grep(opts),
+                    },
+                );
+            }
+            "status" if is_bare_status_tail(tail) => return parse_info_tail(tail),
+            "root" if is_bare_root_tail(tail) => return parse_root_subcommand_at(tail, cwd),
+            "recent" if is_bare_recent_tail(tail) => {
+                return Ok(match parse_search_opts_at(tail, true, cwd)? {
+                    None => CommandMode::Help,
+                    Some(opts) => CommandMode::Recent(opts),
+                });
+            }
+            "sizes" if is_bare_sizes_tail(tail, cwd) => {
+                return parse_sizes_subcommand_at(tail, cwd)
+                    .map_err(|e| with_subcmd_usage("sizes", e));
+            }
+            "savings" if is_bare_savings_tail(tail) => {
+                return Ok(
+                    match savings::parse_savings_args(tail)
+                        .map_err(|e| with_subcmd_usage("savings", e))?
+                    {
+                        None => CommandMode::SavingsHelp,
+                        Some(opts) => CommandMode::Savings(opts),
+                    },
+                );
+            }
+            "run" if is_bare_run_tail(tail) => {
+                return Ok(
+                    match run_compress::parse_run_args_at(tail, cwd)
+                        .map_err(|e| with_subcmd_usage("run", e))?
+                    {
+                        None => CommandMode::RunHelp,
+                        Some(opts) => CommandMode::Run(opts),
+                    },
+                );
+            }
+            "patch" if is_bare_patch_tail(tail) => {
+                return Ok(
+                    match patch_check::parse_patch_args_at(tail, cwd)
+                        .map_err(|e| with_subcmd_usage("patch", e))?
+                    {
+                        None => CommandMode::PatchHelp,
+                        Some(opts) => CommandMode::Patch(opts),
+                    },
+                );
+            }
+            "slice" if is_bare_slice_tail(tail, cwd) => {
+                return Ok(
+                    match slice::parse_slice_args_at(tail, cwd)
+                        .map_err(|e| with_subcmd_usage("slice", e))?
+                    {
+                        None => CommandMode::SliceHelp,
+                        Some(opts) => CommandMode::Slice(opts),
+                    },
+                );
+            }
+            "dedup" if is_bare_dedup_tail(tail) => return Ok(CommandMode::Dedup(tail.to_vec())),
+            "map" if is_bare_map_tail(tail, cwd) => {
+                return Ok(
+                    match skeleton_map::parse_map_args_at(tail, cwd)
+                        .map_err(|e| with_subcmd_usage("map", e))?
+                    {
+                        None => CommandMode::MapHelp,
+                        Some(opts) => CommandMode::Map(opts),
+                    },
+                );
+            }
+            "impact" if is_bare_impact_tail(tail, cwd) => {
+                return Ok(
+                    match impact::parse_impact_args_at(tail, cwd)
+                        .map_err(|e| with_subcmd_usage("impact", e))?
+                    {
+                        None => CommandMode::ImpactHelp,
+                        Some(opts) => CommandMode::Impact(opts),
+                    },
+                );
+            }
+            "trace" if is_bare_trace_tail(tail, cwd) => {
+                return Ok(
+                    match trace_diag::parse_trace_args_at(tail, cwd)
+                        .map_err(|e| with_subcmd_usage("trace", e))?
+                    {
+                        None => CommandMode::TraceHelp,
+                        Some(opts) => CommandMode::Trace(opts),
+                    },
+                );
+            }
+            "blast" if !has_find_flags_for_subcmd(tail, true) => {
+                return parse_blast_tail(tail, cwd);
+            }
+            "pack" if !has_find_flags_for_subcmd(tail, false) => {
+                return Ok(
+                    match pack::parse_pack_args_at(tail, cwd)
+                        .map_err(|e| with_subcmd_usage("pack", e))?
+                    {
+                        None => CommandMode::PackHelp,
+                        Some(opts) => CommandMode::Pack(opts),
+                    },
+                );
+            }
+            "brief" if !has_find_flags_for_subcmd(tail, false) => {
+                return Ok(
+                    match brief::parse_brief_args_at(tail, cwd)
+                        .map_err(|e| with_subcmd_usage("brief", e))?
+                    {
+                        None => CommandMode::BriefHelp,
+                        Some(opts) => CommandMode::Brief(opts),
+                    },
+                );
+            }
+            "rename" if !has_find_flags_for_subcmd(tail, false) => {
+                return Ok(
+                    match rename::parse_rename_args_at(tail, cwd)
+                        .map_err(|e| with_subcmd_usage("rename", e))?
+                    {
+                        None => CommandMode::RenameHelp,
+                        Some(opts) => CommandMode::Rename(opts),
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
+    // `hyp -b --sizes DIR`, `hyp -b sizes DIR`, `hyp -a sizes`: sizes flags before `--sizes`/`sizes`.
+    if let Some(k) = args
+        .iter()
+        .position(|a| matches!(a.as_str(), "--sizes" | "--du" | "sizes"))
         && k > 0
         && args[..k].iter().all(|a| is_sizes_flag(a))
     {
@@ -1397,7 +2081,10 @@ pub(crate) fn parse_args_at(args: &[String], cwd: &Path) -> Result<CommandMode, 
     }
 
     let ddash = args.iter().position(|a| a == "--").unwrap_or(args.len());
-    if let Some(pos) = args[..ddash].iter().position(|a| a == "--grep") {
+    if let Some(pos) = args[..ddash]
+        .iter()
+        .position(|a| matches!(a.as_str(), "--grep" | "-G"))
+    {
         let mut rest = args.to_vec();
         rest.remove(pos);
         return Ok(
@@ -1427,6 +2114,44 @@ pub(crate) fn parse_args_at(args: &[String], cwd: &Path) -> Result<CommandMode, 
     match parse_search_opts_at(args, false, cwd)? {
         None => Ok(CommandMode::Help),
         Some(opts) => Ok(CommandMode::Find(opts)),
+    }
+}
+
+pub(crate) fn parse_args_for_prog_at(
+    prog: &str,
+    args: &[String],
+    cwd: &Path,
+) -> Result<CommandMode, String> {
+    match prog {
+        "hgrep" => {
+            if args.len() == 1 && matches!(args[0].as_str(), "-V" | "--version") {
+                return Ok(CommandMode::Version);
+            }
+            Ok(
+                match grep::parse_grep_args_at(args, cwd)
+                    .map_err(|e| with_subcmd_usage("grep", e))?
+                {
+                    None => CommandMode::GrepHelp,
+                    Some(opts) => CommandMode::Grep(opts),
+                },
+            )
+        }
+        "hfind" => {
+            if args.is_empty() {
+                return Ok(CommandMode::Help);
+            }
+            if args.len() == 1 && matches!(args[0].as_str(), "-V" | "--version") {
+                return Ok(CommandMode::Version);
+            }
+            match parse_search_opts_at(args, false, cwd)? {
+                None => Ok(CommandMode::Help),
+                Some(mut opts) => {
+                    opts.pure_find = true;
+                    Ok(CommandMode::Find(opts))
+                }
+            }
+        }
+        _ => parse_args_at(args, cwd),
     }
 }
 
@@ -1908,11 +2633,21 @@ fn parse_search_opts_at_mode(
             break;
         }
         let last = opts.positionals.last().unwrap();
-        if !resolve_at(cwd, last).is_dir() {
+        if resolve_at(cwd, last).is_dir() {
+            let popped = opts.positionals.pop().unwrap();
+            trailing_dirs.push(canonical_dir_at(cwd, &popped)?);
+        } else if opts.positionals.len() >= 2 || is_recent || is_files {
+            match resolve_workspace_subdir_checked_at(cwd, last) {
+                Ok(Some(ws_dir)) => {
+                    opts.positionals.pop();
+                    trailing_dirs.push(ws_dir);
+                }
+                Err(ambig) if is_recent || is_files => return Err(ambig),
+                _ => break,
+            }
+        } else {
             break;
         }
-        let popped = opts.positionals.pop().unwrap();
-        trailing_dirs.push(canonical_dir_at(cwd, &popped)?);
     }
     trailing_dirs.reverse();
     for dir in trailing_dirs {
@@ -2093,20 +2828,39 @@ fn build_find_or_recent_request(
 }
 
 pub(crate) fn is_grep_invocation(args: &[String]) -> bool {
-    if matches!(args.first().map(String::as_str), Some("grep" | "g")) {
+    if matches!(args.first().map(String::as_str), Some("--grep" | "-G")) {
+        return true;
+    }
+    if args.len() >= 2
+        && matches!(args[0].as_str(), "grep" | "g")
+        && !has_strict_find_only_flags_or_find_type(&args[1..])
+    {
         return true;
     }
     let ddash = args.iter().position(|a| a == "--").unwrap_or(args.len());
-    args[..ddash].iter().any(|a| a == "--grep")
+    args[..ddash]
+        .iter()
+        .any(|a| matches!(a.as_str(), "--grep" | "-G"))
+}
+
+pub(crate) fn is_grep_invocation_for_prog(prog: &str, args: &[String]) -> bool {
+    prog == "hgrep" || is_grep_invocation(args)
 }
 
 /// Exit code of a command line that does not parse: 2 for usage and flag errors, as in grep
 /// and du; 1 when a named path does not exist or is not a folder.
 pub(crate) fn parse_error_code(raw_args: &[String], err: &str) -> i32 {
-    if is_grep_invocation(raw_args) {
+    parse_error_code_for_prog("hyp", raw_args, err)
+}
+
+pub(crate) fn parse_error_code_for_prog(prog: &str, raw_args: &[String], err: &str) -> i32 {
+    if is_grep_invocation_for_prog(prog, raw_args) {
         return 2;
     }
-    if err.starts_with("cannot resolve path") || err.contains("is not a directory") {
+    if err.starts_with("cannot resolve path")
+        || err.starts_with("ambiguous workspace path")
+        || err.contains("is not a directory")
+    {
         1
     } else {
         2
@@ -2243,6 +2997,7 @@ fn headless_exec_disabled() -> bool {
 pub(crate) fn guard_headless_mode(mode: &CommandMode) -> Result<(), String> {
     match mode {
         CommandMode::Setup(_) => Err("setup cannot run in headless mode".into()),
+        CommandMode::Revert(_) => Err("revert cannot run in headless mode".into()),
         CommandMode::Trace(opts) if opts.input.is_none() => Err(with_subcmd_usage(
             "trace",
             "trace requires log text or a file path in headless mode".into(),
@@ -2299,6 +3054,7 @@ struct EvalCtx<'a> {
     cwd: &'a Path,
     in_agent_env: bool,
     env_fmt: Option<toon_sigil::AgentFormat>,
+    hyp_output: Option<toon_sigil::HypOutputPref>,
     default_human: bool,
     force_json: bool,
     raw_json: bool,
@@ -2316,7 +3072,9 @@ fn eval_to_writer(
 ) -> Result<i32, (i32, String)> {
     let _headless_guard = HeadlessEvalGuard::enter(ctx.headless);
     let mut tried_connect = false;
-    if let Some(plan) = compound::detect_compound(raw).map_err(|e| (2, e))? {
+    if !matches!(prog, "hgrep" | "hfind")
+        && let Some(plan) = compound::detect_compound(raw).map_err(|e| (2, e))?
+    {
         return compound::run_compound_with_writer(
             prog,
             plan,
@@ -2327,6 +3085,7 @@ fn eval_to_writer(
                 cwd: ctx.cwd,
                 in_agent_env: ctx.in_agent_env,
                 env_fmt: ctx.env_fmt,
+                hyp_output: ctx.hyp_output,
                 default_human: ctx.default_human,
                 force_json: ctx.force_json,
                 raw_json: ctx.raw_json,
@@ -2341,12 +3100,23 @@ fn eval_to_writer(
     let human = flag_human || ctx.default_human;
     let explicit_toon = take_toon_flag(&mut raw_args);
     let dedup = merge_dedup(take_dedup_flags(&mut raw_args), ctx.dedup_override);
-    let mut mode =
-        parse_args_at(&raw_args, ctx.cwd).map_err(|e| (parse_error_code(&raw_args, &e), e))?;
-    let err_code = if is_grep_invocation(&raw_args) { 2 } else { 1 };
+    let mut mode = parse_args_for_prog_at(prog, &raw_args, ctx.cwd)
+        .map_err(|e| (parse_error_code_for_prog(prog, &raw_args, &e), e))?;
+    let err_code = if is_grep_invocation_for_prog(prog, &raw_args) {
+        2
+    } else {
+        1
+    };
     if ctx.headless {
         guard_headless_mode(&mode).map_err(|e| (err_code, e))?;
     }
+    apply_hyp_output_pref(
+        &mut mode,
+        explicit_toon,
+        human,
+        ctx.in_agent_env,
+        ctx.hyp_output,
+    );
     if !human && !help_full && ctx.headless {
         if matches!(mode, CommandMode::Help | CommandMode::GrepHelp) {
             writeln!(dest, "{}", headless_help(prog)).map_err(|e| (err_code, e.to_string()))?;
@@ -2448,6 +3218,7 @@ pub fn eval_cli_query_with_client(
             cwd,
             in_agent_env,
             env_fmt,
+            hyp_output: None,
             default_human,
             force_json,
             raw_json,
@@ -2475,6 +3246,7 @@ fn run(prog: &str) -> Result<i32, (i32, String)> {
             cwd: Path::new("."),
             in_agent_env: is_agent_env(),
             env_fmt: toon_sigil::env_agent_format(),
+            hyp_output: toon_sigil::env_hyp_output(),
             default_human: false,
             force_json: false,
             raw_json: false,
@@ -2915,6 +3687,11 @@ pub(crate) fn run_mode_with_client(
             out.flush().map_err(|e| e.to_string())?;
             return Ok(0);
         }
+        CommandMode::RevertHelp => {
+            writeln!(out, "{}", setup::revert_help_text(prog)).map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
+            return Ok(0);
+        }
         CommandMode::MapHelp => {
             writeln!(out, "{}", skeleton_map::map_help_text(prog)).map_err(|e| e.to_string())?;
             out.flush().map_err(|e| e.to_string())?;
@@ -2987,6 +3764,10 @@ pub(crate) fn run_mode_with_client(
         CommandMode::Setup(opts) => {
             out.flush().map_err(|e| e.to_string())?;
             return setup::run_setup(prog, &opts);
+        }
+        CommandMode::Revert(opts) => {
+            out.flush().map_err(|e| e.to_string())?;
+            return setup::run_revert(prog, &opts);
         }
         CommandMode::Map(opts) => {
             return skeleton_map::run_map_with_client(
@@ -3118,6 +3899,7 @@ pub(crate) fn run_mode_with_client(
         | CommandMode::Doctor
         | CommandMode::GrepHelp
         | CommandMode::SetupHelp
+        | CommandMode::RevertHelp
         | CommandMode::MapHelp
         | CommandMode::BlastHelp
         | CommandMode::PatchHelp
@@ -3132,6 +3914,7 @@ pub(crate) fn run_mode_with_client(
         | CommandMode::BriefHelp
         | CommandMode::SubcmdUsage(_)
         | CommandMode::Setup(_)
+        | CommandMode::Revert(_)
         | CommandMode::Map(_)
         | CommandMode::Blast(_)
         | CommandMode::Patch(_)
@@ -3588,6 +4371,7 @@ fn run_find_with_client(
     // Bounded Find=0 -> Content/Symbol `g` escalation over the open helper socket (`< 2 ms`).
     if find_hits_empty
         && !opts.is_files
+        && !opts.pure_find
         && opts.auto_agent
         && opts.agent
         && !opts.print0
@@ -3707,8 +4491,12 @@ mod tests {
         let dir = env::temp_dir();
         let dir_s = dir.to_string_lossy().into_owned();
         assert!(matches!(
-            parse_args(&argv(&["root"])).unwrap(),
+            parse_args(&argv(&["--root"])).unwrap(),
             CommandMode::RootList { json: false }
+        ));
+        assert!(matches!(
+            parse_args(&argv(&["root"])).unwrap(),
+            CommandMode::Find(_)
         ));
         assert!(matches!(
             parse_args(&argv(&["root", "ls", "-j"])).unwrap(),
@@ -3725,7 +4513,11 @@ mod tests {
         );
         assert!(parse_args(&argv(&["root", "add"])).is_err());
         assert!(parse_args(&argv(&["root", "add", "/hyperdrive-no-such-dir"])).is_err());
-        assert!(parse_args(&argv(&["root", "bogus"])).is_err());
+        assert!(parse_args(&argv(&["--root", "bogus"])).is_err());
+        assert!(matches!(
+            parse_args(&argv(&["root", "cert"])).unwrap(),
+            CommandMode::Find(_)
+        ));
         // An absent drive cannot be canonicalized; `rm` still sends an absolute path.
         let expected_absent = client::strip_verbatim_prefix(
             std::path::absolute("/hyperdrive-no-such-drive").unwrap(),
@@ -3825,8 +4617,12 @@ mod tests {
         assert!(parse_args(&argv(&["x", "-l", "0"])).is_err());
         assert!(matches!(parse_args(&[]).unwrap(), CommandMode::Help));
         assert!(matches!(
-            parse_args(&argv(&["doctor"])).unwrap(),
+            parse_args(&argv(&["--doctor"])).unwrap(),
             CommandMode::Doctor
+        ));
+        assert!(matches!(
+            parse_args(&argv(&["doctor"])).unwrap(),
+            CommandMode::Find(_)
         ));
     }
 
@@ -3837,12 +4633,16 @@ mod tests {
             CommandMode::GrepHelp
         ));
         assert!(matches!(
-            parse_args(&argv(&["grep"])).unwrap(),
+            parse_args(&argv(&["-G"])).unwrap(),
             CommandMode::GrepHelp
         ));
         assert!(matches!(
+            parse_args(&argv(&["grep"])).unwrap(),
+            CommandMode::Find(_)
+        ));
+        assert!(matches!(
             parse_args(&argv(&["g"])).unwrap(),
-            CommandMode::GrepHelp
+            CommandMode::Find(_)
         ));
         let CommandMode::Grep(opts) =
             parse_args(&argv(&["-e", "rs", "--grep", "fn main", "src"])).unwrap()
@@ -3925,7 +4725,8 @@ mod tests {
         assert_eq!(sizes(&["-b", "sizes", &dir_s]), (false, false, true));
         assert_eq!(sizes(&["-a", "-b", "sizes", &dir_s]), (false, true, true));
         assert_eq!(sizes(&["-j", "sizes"]), (true, false, false));
-        assert_eq!(sizes(&["du", "-sh", &dir_s]), (false, false, false));
+        assert_eq!(sizes(&["--du", "-sh", &dir_s]), (false, false, false));
+        assert_eq!(sizes(&["--sizes", "-sh", &dir_s]), (false, false, false));
         assert!(matches!(
             parse_args(&argv(&["sizes", "--help"])).unwrap(),
             CommandMode::Help
@@ -4032,7 +4833,7 @@ mod tests {
         }
         assert_eq!(grep_agent(&["g", "-h", "needle"]), (false, false));
 
-        let mut sizes = parse_args(&argv(&["sizes"])).unwrap();
+        let mut sizes = parse_args(&argv(&["--sizes"])).unwrap();
         apply_auto_agent(&mut sizes);
         assert!(matches!(
             sizes,
@@ -4082,7 +4883,7 @@ mod tests {
             };
             assert!(!opts.agent, "{opt_out}");
         }
-        let mut recent = parse_args(&argv(&["recent"])).unwrap();
+        let mut recent = parse_args(&argv(&["--recent"])).unwrap();
         apply_auto_agent(&mut recent);
         assert!(matches!(
             recent,
@@ -4222,7 +5023,7 @@ mod tests {
 
         let (im_code, im_bytes) = eval_cli_query_with_client(
             "hyp",
-            &argv(&["impact"]),
+            &argv(&["--impact"]),
             &sub,
             &mut client,
             None,
@@ -4272,7 +5073,7 @@ mod tests {
         assert!(
             eval_cli_query_with_client(
                 "hyp",
-                &argv(&["setup", "--dry-run"]),
+                &argv(&["--setup", "--dry-run"]),
                 &sub,
                 &mut client,
                 None,
@@ -4283,7 +5084,7 @@ mod tests {
         assert!(
             eval_cli_query_with_client(
                 "hyp",
-                &argv(&["trace"]),
+                &argv(&["--trace"]),
                 &sub,
                 &mut client,
                 None,
@@ -4294,6 +5095,113 @@ mod tests {
 
         assert_eq!(std::env::current_dir().unwrap(), proc_cwd_before);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn all_bare_words_and_colliding_multiwords_never_hijack_filename_find() {
+        let dir = env::temp_dir().join(format!(
+            "hd-zero-collision-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let bare_single_words = [
+            "setup",
+            "revert",
+            "doctor",
+            "status",
+            "info",
+            "root",
+            "roots",
+            "sizes",
+            "du",
+            "recent",
+            "savings",
+            "help",
+            "version",
+            "grep",
+            "g",
+            "files",
+            "context",
+            "file",
+            "FILE",
+            "read",
+            "run",
+            "map",
+            "patch",
+            "slice",
+            "blast",
+            "pack",
+            "brief",
+            "rename",
+            "trace",
+            "diag",
+            "impact",
+            "diff-blast",
+            "dedup",
+        ];
+        for word in bare_single_words {
+            let mode = parse_args_at(&argv(&[word]), &dir).unwrap();
+            let CommandMode::Find(opts) = mode else {
+                panic!(
+                    "bare 1-word `hyp {word}` hijacked filename search instead of CommandMode::Find"
+                );
+            };
+            assert_eq!(opts.positionals, vec![word.to_owned()]);
+        }
+
+        let colliding_multiwords: &[&[&str]] = &[
+            &["setup", "wizard"],
+            &["setup", "-e", "py"],
+            &["setup", "src"],
+            &["revert", "all"],
+            &["revert", "-e", "rs"],
+            &["doctor", "check"],
+            &["status", "bar"],
+            &["info", "page"],
+            &["roots", "json"],
+            &["root", "cert"],
+            &["recent", "docs"],
+            &["sizes", "report"],
+            &["du", "report"],
+            &["savings", "plan"],
+            &["help", "me"],
+            &["version", "bump"],
+            &["files", "list"],
+            &["context", "menu"],
+            &["file", "loader"],
+            &["read", "buffer"],
+            &["diag", "bundle"],
+            &["diff-blast", "report"],
+            &["run", "loop"],
+            &["patch", "notes"],
+            &["slice", "helper"],
+            &["dedup", "table"],
+            &["map", "view"],
+            &["trace", "span"],
+        ];
+        for query in colliding_multiwords {
+            let mode = parse_args_at(&argv(query), &dir).unwrap();
+            assert!(
+                matches!(mode, CommandMode::Find(_)),
+                "multi-word query `hyp {}` hijacked filename search",
+                query.join(" ")
+            );
+        }
+        assert!(!matches!(
+            parse_args_at(&argv(&["revert", "--all"]), &dir),
+            Ok(CommandMode::Revert(_))
+        ));
+        assert!(matches!(
+            parse_args_at(&argv(&["--revert", "--all"]), &dir),
+            Ok(CommandMode::Revert(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

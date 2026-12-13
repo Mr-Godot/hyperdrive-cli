@@ -204,8 +204,8 @@ fn files_recent_sizes_slice_and_compound_support_multiple_paths_and_cachedir_hyg
     let f = Fixture::new("mp-files");
     seed_workspace(&f);
 
-    // 1. `hyp files crates apps`: unified deduplicated file list, zero `target/` or `cargo_out/`.
-    let out = run_hyp_tier0(&f.0, &["files", "crates", "apps"]);
+    // 1. `hyp --files crates apps`: unified deduplicated file list, zero `target/` or `cargo_out/`.
+    let out = run_hyp_tier0(&f.0, &["--files", "crates", "apps"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let txt = stdout(&out);
     assert_eq!(
@@ -219,8 +219,8 @@ fn files_recent_sizes_slice_and_compound_support_multiple_paths_and_cachedir_hyg
     assert!(!txt.contains("target/"), "{txt}");
     assert!(!txt.contains("cargo_out/"), "{txt}");
 
-    // 2. `hyp files` at repo root excludes both `target/` and `cargo_out/` (`CACHEDIR.TAG`).
-    let out_root = run_hyp_tier0(&f.0, &["files", "-e", "rs"]);
+    // 2. `hyp --files` at repo root excludes both `target/` and `cargo_out/` (`CACHEDIR.TAG`).
+    let out_root = run_hyp_tier0(&f.0, &["--files", "-e", "rs"]);
     assert_eq!(out_root.status.code(), Some(0), "{}", stderr(&out_root));
     let txt_root = stdout(&out_root);
     assert!(txt_root.contains("crates/ext4/src/ondisk.rs"), "{txt_root}");
@@ -231,8 +231,8 @@ fn files_recent_sizes_slice_and_compound_support_multiple_paths_and_cachedir_hyg
         "CACHEDIR.TAG dir leaked:\n{txt_root}"
     );
 
-    // 3. `hyp files ondisk crates apps` filters by query word across multiple scopes.
-    let out_q = run_hyp_tier0(&f.0, &["files", "ondisk", "crates", "apps"]);
+    // 3. `hyp --files ondisk crates apps` filters by query word across multiple scopes.
+    let out_q = run_hyp_tier0(&f.0, &["--files", "ondisk", "crates", "apps"]);
     assert_eq!(out_q.status.code(), Some(0), "{}", stderr(&out_q));
     let txt_q = stdout(&out_q);
     assert!(txt_q.contains("ondisk.rs"), "{txt_q}");
@@ -487,7 +487,7 @@ fn live_helper_hdtri_excludes_cachedir_tag_allows_explicit_scope_and_survives_ta
     assert!(!txt_mp.contains("target/"), "{txt_mp}");
     assert!(!txt_mp.contains("cargo_out/"), "{txt_mp}");
 
-    let out_files = run_live(&["files", "-e", "rs", "."]);
+    let out_files = run_live(&["--files", "-e", "rs", "."]);
     assert_eq!(out_files.status.code(), Some(0), "{}", stderr(&out_files));
     let txt_files = stdout(&out_files);
     assert!(
@@ -498,7 +498,7 @@ fn live_helper_hdtri_excludes_cachedir_tag_allows_explicit_scope_and_survives_ta
     assert!(!txt_files.contains("gen.rs"), "{txt_files}");
     assert!(!txt_files.contains("gen_custom.rs"), "{txt_files}");
 
-    let out_files_mp = run_live(&["files", "crates", "apps"]);
+    let out_files_mp = run_live(&["--files", "crates", "apps"]);
     assert_eq!(
         out_files_mp.status.code(),
         Some(0),
@@ -582,12 +582,11 @@ fn w27_grok_t23_anti_panic_rescues_file_read_blast_ranges_and_multi_context_enri
     assert!(rules.len() <= 296, "{rules}");
     assert!(!rules.contains("; FILE"), "{rules}");
 
-    // 2. `#08`: `hyp FILE <path> 1 80`, `hyp file <basename> 1 10`, and `hyp read <path>` all
-    // route cleanly to `slice` (`rc=0`).
+    // 2. `#08`: `hyp --slice <path> 1 80` and `hyp --slice <basename> 10 20` route cleanly (`rc=0`).
     let out_file = run_hyp_tier0(
         &f.0,
         &[
-            "FILE",
+            "--slice",
             "crates/hyperdrive-linux/src/broker_proto.rs",
             "1",
             "80",
@@ -599,7 +598,7 @@ fn w27_grok_t23_anti_panic_rescues_file_read_blast_ranges_and_multi_context_enri
     assert!(txt_file.contains("PROTO_LINE_1"), "{txt_file}");
     assert!(txt_file.contains("PROTO_LINE_80"), "{txt_file}");
 
-    let out_read = run_hyp_tier0(&f.0, &["read", "broker_proto.rs", "10", "20"]);
+    let out_read = run_hyp_tier0(&f.0, &["--slice", "broker_proto.rs", "10", "20"]);
     assert_eq!(out_read.status.code(), Some(0), "{}", stderr(&out_read));
     let txt_read = stdout(&out_read);
     assert!(txt_read.contains("L10-L20"), "{txt_read}");
