@@ -1,0 +1,48 @@
+# Maintainer: Godot <godot@virtuel.ca>
+pkgname=hyperdrive-cli
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Instant file and content search CLI (hyp, hgrep, hfind, hd) for the Hyperdrive daemon"
+arch=('x86_64' 'aarch64')
+url="https://runhyperdrive.com"
+license=('MIT')
+depends=('gcc-libs')
+makedepends=('cargo')
+optdepends=(
+  'hyperdrive-helper: persistent filesystem index and Tier 2 trigram daemon'
+  'hyperdrive-mcp: MCP server for AI coding agents'
+)
+provides=('hyp' 'hd' 'hgrep' 'hfind')
+source=("${pkgname}-${pkgver}.tar.gz::https://github.com/Mr-Godot/hyperdrive-cli/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --bin hyp
+}
+
+check() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --release --lib
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  install -Dm755 "target/release/hyp" "${pkgdir}/usr/bin/hyp"
+  ln -sf hyp "${pkgdir}/usr/bin/hd"
+  ln -sf hyp "${pkgdir}/usr/bin/hgrep"
+  ln -sf hyp "${pkgdir}/usr/bin/hfind"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+  printf '%s\n' "Run 'hyp --setup --agents' to register AI coding agents, or 'hyp --revert' to undo."
+}

@@ -1,0 +1,38 @@
+{
+  "version": "0.1.0",
+  "description": "Hyperdrive instant file and content search CLI (hyp, hgrep, hfind, hd) with AI agent setup",
+  "homepage": "https://runhyperdrive.com",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/Mr-Godot/hyperdrive-cli/releases/download/v0.1.0/hyperdrive-cli-v0.1.0-x86_64-pc-windows-msvc.zip",
+      "hash": "REPLACE_WITH_RELEASE_ZIP_SHA256"
+    }
+  },
+  "bin": [
+    "hyp.exe",
+    ["hyp.exe", "hd"],
+    ["hyp.exe", "hgrep"],
+    ["hyp.exe", "hfind"]
+  ],
+  "notes": [
+    "Installed MIT thin-client shims: hyp, hd, hgrep, and hfind (built from Mr-Godot/hyperdrive-cli).",
+    "For the persistent Windows background index daemon (hyperdrive-helper.exe) and hyperdrive-mcp.exe, install FastFinder from https://fastfinder.dev (or run install.ps1 from a combined build).",
+    "Register Hyperdrive across installed AI coding agents (27 harnesses): hyp --setup --agents",
+    "Verify Windows Named Pipe daemon health: hyp --doctor",
+    "Cleanly undo all agent config edits at any time: hyp --revert"
+  ],
+  "checkver": {
+    "github": "https://github.com/Mr-Godot/hyperdrive-cli"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/Mr-Godot/hyperdrive-cli/releases/download/v$version/hyperdrive-cli-v$version-x86_64-pc-windows-msvc.zip"
+      }
+    },
+    "hash": {
+      "url": "$url.sha256"
+    }
+  }
+}
