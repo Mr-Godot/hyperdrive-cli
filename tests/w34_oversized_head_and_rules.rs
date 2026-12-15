@@ -383,12 +383,12 @@ fn w34_grok_turn1_only_card_and_claude_hook_upgrade_idempotently_from_w33() {
     assert!(first.status.success());
 
     let grok = fs::read_to_string(home.0.join(".grok/AGENTS.md")).unwrap();
-    assert!(grok.len() <= 295, "grok len={}: {grok}", grok.len());
-    assert!(grok.contains("1) Turn 1 (no rg/find/du/python3/wc/list_dir): hyp g 'A|B|C' DIR.."));
-    assert!(grok.contains("add -. if hidden; hyp sizes or hyp g -c ONLY to count"));
-    assert!(!grok.contains("-./+sizes") && !grok.contains("+g -c"));
-    assert!(grok.contains("exact/eof=full (Q&A: 0 Read); 1 follow-up hyp g ONLY if missed"));
-    assert!(grok.contains("1 parallel Read + search_replace on target files ONLY + 1 test"));
+    assert!(grok.len() <= 240, "grok len={}: {grok}", grok.len());
+    assert!(grok.contains("hyp g 'A|B' [DIR]"));
+    assert!(grok.contains("hyp QUERY [DIR]"));
+    assert!(grok.contains("Read/Edit directly"));
+    assert!(grok.contains("empty/greenfield"));
+    assert!(!grok.contains("slice") && !grok.contains("patch"));
 
     let st: Value =
         serde_json::from_str(&fs::read_to_string(home.0.join(".claude/settings.json")).unwrap())

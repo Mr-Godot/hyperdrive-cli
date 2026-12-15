@@ -424,7 +424,7 @@ fn slice_budget_folds_deep_inner_blocks_first_and_compacts_flat_files() {
     let mut rs = String::from(
         "pub fn process_batch(items: &[u64]) -> u64 {\n    let mut sum = 0;\n    if !items.is_empty() {\n",
     );
-    for i in 0..40 {
+    for i in 0..65 {
         rs.push_str(&format!(
             "        sum = sum.wrapping_add(items[{i} % items.len()].wrapping_mul({}));\n",
             i + 7
@@ -434,7 +434,7 @@ fn slice_budget_folds_deep_inner_blocks_first_and_compacts_flat_files() {
     f.write("src/big.rs", &rs);
 
     let mut py = String::from("def compute_pipeline(rows):\n    total = 0\n    if rows:\n");
-    for i in 0..35 {
+    for i in 0..60 {
         py.push_str(&format!("        total += len(rows) * {} + {i}\n", i + 3));
     }
     py.push_str("    return total\n");
@@ -455,9 +455,9 @@ fn slice_budget_folds_deep_inner_blocks_first_and_compacts_flat_files() {
     assert_eq!(full.status.code(), Some(0));
     let full_s = stdout(&full);
     assert!(!full_s.contains("lines folded"), "{full_s}");
-    assert!(full_s.contains("wrapping_mul(46)"), "{full_s}");
+    assert!(full_s.contains("wrapping_mul(71)"), "{full_s}");
 
-    // Tight budget (160 tok = 640 B) folds the deep `if` interiors first while preserving signatures!
+    // Tight budget (160 clamps to 400 tok floor = 1600 B per #152) still folds deep `if` interiors first!
     let folded = run_hyp(
         &f.0,
         None,
@@ -480,12 +480,12 @@ fn slice_budget_folds_deep_inner_blocks_first_and_compacts_flat_files() {
     );
     assert!(fold_s.contains("if !items.is_empty() {"), "{fold_s}");
     assert!(
-        fold_s.contains("// ... 40 lines folded (L4-L43)"),
+        fold_s.contains("// ... 65 lines folded (L4-L68)"),
         "{fold_s}"
     );
     assert!(fold_s.contains("def compute_pipeline(rows):"), "{fold_s}");
     assert!(
-        fold_s.contains("# ... 35 lines folded (L4-L38)"),
+        fold_s.contains("# ... 60 lines folded (L4-L63)"),
         "{fold_s}"
     );
     assert!(

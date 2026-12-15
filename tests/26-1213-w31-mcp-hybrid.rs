@@ -334,21 +334,19 @@ fn w31_mcp_hybrid_eager_mcp_sets_tool_search_false_with_zero_denied_tools_and_pa
         "--eager-mcp must never populate permissions.deny: {st}"
     );
 
-    // 2. Grok rules block leads with `Parallel hd MCP:` (`<= 296` B, 3 inner lines), while Claude/AGY stay untouched.
+    // 2. Grok rules block is CLI-first (`<= 240` B, 1 inner line, #152), while Claude/AGY stay untouched.
     let grok_txt = fs::read_to_string(home.0.join(".grok/AGENTS.md")).unwrap();
-    assert!(grok_txt.len() <= 296, "grok_txt={}", grok_txt.len());
+    assert!(grok_txt.len() <= 240, "grok_txt={}", grok_txt.len());
     let inner: Vec<&str> = grok_txt
         .lines()
         .filter(|l| !l.starts_with("<!--"))
         .collect();
-    assert_eq!(inner.len(), 3, "{inner:?}");
+    assert_eq!(inner.len(), 1, "{inner:?}");
     assert!(
-        inner[0].starts_with("1) Turn 1 (no rg/find/du/python3/wc/list_dir): hyp g"),
-        "expected Grok Turn-1 single-hyp lead: {grok_txt}"
-    );
-    assert!(
-        grok_txt.contains("exact/eof=full (Q&A: 0 Read); 1 follow-up hyp g ONLY if missed")
-            && grok_txt.contains("1 parallel Read + search_replace on target files ONLY + 1 test")
+        grok_txt.contains("hyp g 'A|B' [DIR]")
+            && grok_txt.contains("Read/Edit directly")
+            && grok_txt.contains("empty/greenfield"),
+        "expected CLI-first Grok card: {grok_txt}"
     );
 
     let printed = run_setup(&home.0, &["--print-rules"]);

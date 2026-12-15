@@ -57,11 +57,12 @@ pub const STATUS_CLEAN: &str = "already_clean";
 pub const STATUS_SKIPPED: &str = "skipped_not_installed";
 
 /// Environment variables the setup reads (snapshotted once into [`SetupEnv`]).
-const ENV_KEYS: [&str; 16] = [
+const ENV_KEYS: [&str; 17] = [
     "CLAUDE_CONFIG_DIR",
     "XDG_CONFIG_HOME",
     "ANTIGRAVITY_CLI_CONFIG_DIR",
     "GROK_HOME",
+    "HYP_GROK_MCP",
     "HERMES_HOME",
     "PI_CONFIG_DIR",
     "PI_CODING_AGENT_DIR",
@@ -134,14 +135,11 @@ patch (f.. --old A --new B)+|rename Old New (code-only) [--verify 'CMD'];brief;r
 <!-- hyp:end -->
 ";
 
-/// Dedicated `<= 295` B (`291` B, 3 inner lines) idiom card for `.grok/AGENTS.md` (`EXP-W37`):
-/// enforces 1 Turn-1 `hyp g` shell call (never `python3`/`wc`/`list_dir`), direct Q&A answers on
-/// `exact`/`eof` (`0` Read), max 1 targeted follow-up `hyp g` ONLY if a symbol was missed, and
-/// 1 parallel `Read` + `search_replace` on target files ONLY + 1 test.
+/// CLI-first `<= 240` B idiom card for `.grok/AGENTS.md` (`#152`):
+/// directs Grok to run `hyp g 'A|B' [DIR]` (or `hyp QUERY [DIR]`) via shell on existing repos
+/// (`>=10` files), then Read/Edit directly, and skip `hyp` on empty/greenfield dirs or known paths.
 pub const GROK_RULES_BLOCK: &str = "<!-- hyp:start -->
-1) Turn 1 (no rg/find/du/python3/wc/list_dir): hyp g 'A|B|C' DIR.. (add -. if hidden; hyp sizes or hyp g -c ONLY to count)
-2) exact/eof=full (Q&A: 0 Read); 1 follow-up hyp g ONLY if missed
-3) 1 parallel Read + search_replace on target files ONLY + 1 test
+Search existing repos (>=10 files) for unknown paths/symbols via shell: `hyp g 'A|B' [DIR]` (or `hyp QUERY [DIR]`), then Read/Edit directly. Never run hyp on empty/greenfield dirs or known file paths.
 <!-- hyp:end -->
 ";
 
@@ -309,7 +307,7 @@ USAGE:
 Atomically removes Hyperdrive ('hyperdrive' and 'hd') MCP servers from JSON, TOML, and YAML
 configs, strips managed <!-- hyp:start -->..<!-- hyp:end --> blocks from rules files, cleans
 Hyperdrive hooks/permissions from Claude settings.json, deletes Pi/Oh-My-Pi hyp extensions,
-and removes hgrep/hfind symlinks created by '{prog} --setup' while preserving user settings.
+and removes sibling hd/hyp, hgrep, and hfind symlinks created by '{prog} --setup' while preserving user settings.
 Note: bare '{prog} revert' searches filenames for 'revert'; pass --revert.
 
 FLAGS:
@@ -415,6 +413,17 @@ impl SetupEnv {
 
     fn dir_var(&self, key: &str, default: PathBuf) -> PathBuf {
         self.var(key).map(PathBuf::from).unwrap_or(default)
+    }
+
+    /// Opt-in flag (`HYP_GROK_MCP=1`) to register Hyperdrive MCP in Grok's `config.toml`;
+    /// by default Grok is CLI-first to avoid deferred `search_tool` -> `use_tool` turn overhead (`#152`).
+    fn grok_mcp_enabled(&self) -> bool {
+        self.var("HYP_GROK_MCP").is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
     }
 
     /// `has_bin` from the Python script: fixed extra dirs, then a PATH lookup.
@@ -2452,19 +2461,54 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
     let det = env.has_bin("gemini") || gem_cfg.is_file();
     r.json_agent("gemini", det, &gem_cfg, "mcpServers", &stdio_std)?;
 
-    // 5. Grok Build CLI
+    // 5. Grok Build CLI (CLI-first by default per #152; opt-in MCP via HYP_GROK_MCP=1)
     let grok_dir = env.dir_var("GROK_HOME", home.join(".grok"));
+    let grok_toml = grok_dir.join("config.toml");
+    let grok_md = grok_dir.join("AGENTS.md");
     let det = env.has_bin("grok") || grok_dir.is_dir();
-    r.toml_agent(
-        "grok",
-        det,
-        &grok_dir.join("config.toml"),
-        &[
-            format!("command = {}", py_json_str(mcp)),
-            "args = [\"--stdio\"]".to_owned(),
-            "transport = \"stdio\"".to_owned(),
-        ],
-    )?;
+    let grok_use_mcp = env.grok_mcp_enabled();
+    let mut grok_rules_wrote = false;
+    if grok_use_mcp {
+        r.toml_agent(
+            "grok",
+            det,
+            &grok_toml,
+            &[
+                format!("command = {}", py_json_str(mcp)),
+                "args = [\"--stdio\"]".to_owned(),
+                "transport = \"stdio\"".to_owned(),
+            ],
+        )?;
+    } else if r.should_run("grok", det) {
+        let claude_active = r
+            .results
+            .iter()
+            .any(|a| a.agent == "claude" && a.status != STATUS_SKIPPED);
+        let shared_with_claude = claude_active
+            && opts.rules
+            && matches!(
+                (
+                    fs::canonicalize(&grok_md).ok(),
+                    fs::canonicalize(c_dir.join("CLAUDE.md")).ok()
+                ),
+                (Some(g), Some(c)) if g == c
+            );
+        let grok_card = if shared_with_claude {
+            CLAUDE_RULES_BLOCK
+        } else {
+            GROK_RULES_BLOCK
+        };
+        let mut st = upsert_rules_file_with(&grok_md, grok_card, r.dry)?;
+        grok_rules_wrote = st == STATUS_UPDATED;
+        let mut targets = vec![grok_md.as_path()];
+        if remove_toml_mcp(&grok_toml, r.dry)? == STATUS_REVERTED {
+            st = STATUS_UPDATED;
+            targets.push(&grok_toml);
+        }
+        r.record("grok", det, st, &targets);
+    } else {
+        r.record("grok", false, STATUS_SKIPPED, &[&grok_md]);
+    }
 
     // 6. Hermes
     let hermes_dir = env.dir_var("HERMES_HOME", home.join(".hermes"));
@@ -2867,7 +2911,15 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
             if !seen.insert(key) {
                 continue;
             }
-            let mut st = upsert_rules_file_with(&path, block, opts.dry_run)?;
+            let mut st = if name == "grok" && !grok_use_mcp {
+                if grok_rules_wrote {
+                    STATUS_UPDATED
+                } else {
+                    STATUS_ALREADY
+                }
+            } else {
+                upsert_rules_file_with(&path, block, opts.dry_run)?
+            };
             let mut targets = vec![pstr(&path)];
             if name == "claude" {
                 let c_settings = c_dir.join("settings.json");
@@ -3149,8 +3201,8 @@ pub fn ensure_cli_links(
     (sibling_status, statuses)
 }
 
-/// Removes `hgrep` and `hfind` CLI links created by `hyp setup`, never deleting non-Hyperdrive
-/// regular files.
+/// Removes `hd` (or `hyp`) sibling, `hgrep`, and `hfind` CLI links created by `hyp setup`, never
+/// deleting the installed primary binary or non-Hyperdrive regular files (`#150`).
 pub fn remove_cli_links(senv: &SetupEnv, exe: Option<&Path>, dry_run: bool) -> Vec<String> {
     let mut scan_dirs = vec![senv.home.join(".local").join("bin"), senv.home.join("bin")];
     if let Some(e) = exe
@@ -3164,11 +3216,41 @@ pub fn remove_cli_links(senv: &SetupEnv, exe: Option<&Path>, dry_run: bool) -> V
         scan_dirs.push(dir.to_path_buf());
     }
 
+    let exe_stem = exe
+        .and_then(|e| e.file_stem())
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    let sibling_stem = match exe_stem.as_deref() {
+        Some("hd") => Some("hyp"),
+        Some("hyp") => Some("hd"),
+        _ => None,
+    };
+    let mut stems: Vec<&str> = Vec::with_capacity(3);
+    if let Some(sib) = sibling_stem {
+        stems.push(sib);
+    }
+    stems.push("hgrep");
+    stems.push("hfind");
+
+    #[cfg(not(unix))]
+    let exe_canon = exe.and_then(|e| fs::canonicalize(e).ok());
+
     let mut removed = Vec::new();
     for dir in scan_dirs {
-        for stem in ["hgrep", "hfind"] {
+        for &stem in &stems {
             let cand = dir.join(exe_name(stem));
+            if let Some(e) = exe
+                && cand == e
+            {
+                continue;
+            }
             if !is_hyperdrive_cli_link(&cand, exe) {
+                continue;
+            }
+            #[cfg(not(unix))]
+            if let Some(ref ec) = exe_canon
+                && fs::canonicalize(&cand).ok().as_ref() == Some(ec)
+            {
                 continue;
             }
             let cand_str = pstr(&cand);
@@ -4259,11 +4341,28 @@ fn writeln_stdout_checked(line: &str) -> Result<bool, String> {
     write_writer_checked(&mut out, &format!("{line}\n"))
 }
 
-/// `hd revert` / `hyp revert` / `hyp setup --revert` entry point.
-pub fn run_revert(_prog: &str, opts: &RevertOpts) -> Result<i32, String> {
-    let exe = env::current_exe()
+/// Resolves the invoked `hyp`/`hd` binary path, preserving a Unix symlink invocation path
+/// (like `~/.local/bin/hyp -> /path/to/hyp`) whose canonical target matches `current_exe()`.
+fn invoked_exe_path() -> Option<PathBuf> {
+    let real = env::current_exe()
         .ok()
         .map(crate::client::strip_verbatim_prefix);
+    #[cfg(unix)]
+    if let Some(arg0) = env::args_os().next().map(PathBuf::from)
+        && arg0.components().count() > 1
+        && is_hd_or_hyp(&arg0)
+        && fs::symlink_metadata(&arg0).is_ok()
+        && let (Some(r), Ok(a_canon)) = (&real, fs::canonicalize(&arg0))
+        && fs::canonicalize(r).ok().as_ref() == Some(&a_canon)
+    {
+        return Some(crate::client::strip_verbatim_prefix(arg0));
+    }
+    real
+}
+
+/// `hd revert` / `hyp revert` / `hyp setup --revert` entry point.
+pub fn run_revert(_prog: &str, opts: &RevertOpts) -> Result<i32, String> {
+    let exe = invoked_exe_path();
     let mut senv = SetupEnv::from_process()?;
     senv.hyp_bin = detect_hyp_bin(&senv, exe.as_deref());
     let override_var = env::var("HYPERDRIVE_MCP").ok();
@@ -4335,9 +4434,7 @@ pub fn run_setup(prog: &str, opts: &SetupOpts) -> Result<i32, String> {
         let _ = write_stdout_checked(HYP_RULES_BLOCK)?;
         return Ok(0);
     }
-    let exe = env::current_exe()
-        .ok()
-        .map(crate::client::strip_verbatim_prefix);
+    let exe = invoked_exe_path();
     let mut senv = SetupEnv::from_process()?;
     senv.hyp_bin = detect_hyp_bin(&senv, exe.as_deref());
     let override_var = env::var("HYPERDRIVE_MCP").ok();
@@ -4585,6 +4682,10 @@ mod tests {
                         assert!(text.contains("name: \"hyp_grep\""));
                         assert!(text.contains("name: \"hyp_find\""));
                     }
+                    Some("md") => {
+                        assert!(text.contains(HYP_RULES_START), "{t}");
+                        assert!(text.contains("hyp g 'A|B'"), "{t}");
+                    }
                     other => panic!("unexpected target type {other:?} for {t}"),
                 }
             }
@@ -4822,6 +4923,12 @@ mod tests {
         );
         assert_eq!(
             result(&s, "grok").targets,
+            [pstr(&tmp.0.join(".grok/AGENTS.md"))]
+        );
+        env.vars.insert("HYP_GROK_MCP".into(), "1".into());
+        let s_mcp = setup_with_env(&env, &opts(false, true, &["grok"])).unwrap();
+        assert_eq!(
+            result(&s_mcp, "grok").targets,
             [pstr(&tmp.0.join(".grok/config.toml"))]
         );
     }
@@ -5160,7 +5267,8 @@ mod tests {
     fn mcp_unified_writes_short_hd_name_and_env_across_formats_and_toggles_cleanly() {
         let tmp = TempDir::new("unified");
         let home = &tmp.0;
-        let env = test_env(home);
+        let mut env = test_env(home);
+        env.vars.insert("HYP_GROK_MCP".into(), "1".into());
         fs::write(
             home.join(".claude.json"),
             r#"{"mcpServers": {"other": {"command": "x"}, "hyperdrive": {"command": "/opt/hyperdrive/bin/hyperdrive-mcp", "args": ["--stdio"]}}}"#,
@@ -5550,7 +5658,14 @@ mod tests {
         );
 
         let removed = remove_cli_links(&env, Some(&hyp_exe), false);
-        assert_eq!(removed, vec![pstr(&bin_dir.join(exe_name("hgrep")))]);
+        assert_eq!(
+            removed,
+            vec![
+                pstr(&bin_dir.join(exe_name("hd"))),
+                pstr(&bin_dir.join(exe_name("hgrep"))),
+            ]
+        );
+        assert!(!bin_dir.join(exe_name("hd")).exists());
         assert!(!bin_dir.join(exe_name("hgrep")).exists());
         assert_eq!(fs::read(&user_hfind).unwrap(), b"user-custom-tool");
         assert!(bin_dir.join(exe_name("hyp")).exists());
@@ -5564,13 +5679,88 @@ mod tests {
         let (_app_sib, app_links) = ensure_cli_links(&env, Some(&app_hyp), false);
         assert!(!app_dir.join(exe_name("hgrep")).exists());
         assert!(
+            tmp.0.join(".local/bin").join(exe_name("hd")).exists(),
+            "{app_links:?}"
+        );
+        assert!(
             tmp.0.join(".local/bin").join(exe_name("hgrep")).exists(),
             "{app_links:?}"
         );
         let removed_app = remove_cli_links(&env, Some(&app_hyp), false);
-        assert_eq!(removed_app.len(), 2, "{removed_app:?}");
+        assert_eq!(removed_app.len(), 3, "{removed_app:?}");
+        assert!(!tmp.0.join(".local/bin").join(exe_name("hd")).exists());
         assert!(!tmp.0.join(".local/bin").join(exe_name("hgrep")).exists());
         assert!(!tmp.0.join(".local/bin").join(exe_name("hfind")).exists());
+    }
+
+    #[test]
+    fn grok_setup_is_cli_first_prunes_stale_mcp_and_reverts_cleanly() {
+        let tmp = TempDir::new("grok-cli-first");
+        let home = &tmp.0;
+        let env = test_env(home);
+        fs::create_dir_all(home.join(".grok")).unwrap();
+        fs::write(
+            home.join(".grok/config.toml"),
+            "model = \"grok-4.7\"\n\n[mcp_servers.hyperdrive]\ncommand = \"/old/mcp\"\nargs = [\"--stdio\"]\n",
+        )
+        .unwrap();
+
+        let s1 = setup_with_env(&env, &opts(false, false, &["grok"])).unwrap();
+        assert_eq!(result(&s1, "grok").status, STATUS_UPDATED);
+        let toml_after = text(home.join(".grok/config.toml")).unwrap();
+        assert!(toml_after.contains("model = \"grok-4.7\""), "{toml_after}");
+        assert!(
+            !toml_after.contains("mcp_servers.hyperdrive"),
+            "stale MCP block must be pruned: {toml_after}"
+        );
+        let md = text(home.join(".grok/AGENTS.md")).unwrap();
+        assert_eq!(md, GROK_RULES_BLOCK);
+
+        // Second run is strictly idempotent.
+        let s2 = setup_with_env(&env, &opts(false, false, &["grok"])).unwrap();
+        assert_eq!(result(&s2, "grok").status, STATUS_ALREADY);
+
+        // Revert removes managed block cleanly while keeping user TOML settings.
+        let r1 = revert_with_env(
+            &env,
+            &RevertOpts {
+                all: false,
+                agents: vec!["grok".into()],
+                dry_run: false,
+                json: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(r1.reverted_count(), 1);
+        assert_eq!(text(home.join(".grok/AGENTS.md")).unwrap(), "");
+        assert_eq!(text(home.join(".grok/config.toml")).unwrap(), toml_after);
+    }
+
+    #[test]
+    fn setup_then_revert_in_empty_home_leaves_zero_setup_cli_links() {
+        let tmp = TempDir::new("empty-links-150");
+        let env = test_env(&tmp.0);
+        let bin_dir = tmp.0.join(".local/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let hyp_exe = bin_dir.join(exe_name("hyp"));
+        fs::write(&hyp_exe, b"real-hyp-binary").unwrap();
+        make_exec(&hyp_exe);
+
+        let (sib, _) = ensure_cli_links(&env, Some(&hyp_exe), false);
+        assert_eq!(sib, "created");
+        for stem in ["hd", "hgrep", "hfind"] {
+            assert!(bin_dir.join(exe_name(stem)).exists(), "missing {stem}");
+        }
+
+        let removed = remove_cli_links(&env, Some(&hyp_exe), false);
+        assert_eq!(removed.len(), 3, "{removed:?}");
+        for stem in ["hd", "hgrep", "hfind"] {
+            assert!(
+                fs::symlink_metadata(bin_dir.join(exe_name(stem))).is_err(),
+                "leftover link {stem}"
+            );
+        }
+        assert_eq!(fs::read(&hyp_exe).unwrap(), b"real-hyp-binary");
     }
 
     #[test]

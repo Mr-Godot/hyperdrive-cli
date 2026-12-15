@@ -207,21 +207,18 @@ fn w32_zero_tax_rules_setup_isolates_grok_and_claude_cards_and_upserts_claude_2_
         hyp_rules
     );
 
-    // 2. Grok (`GROK_RULES_BLOCK`) is <= 296 B, 3 inner lines, and omits `slice`/`patch` commands.
+    // 2. Grok (`GROK_RULES_BLOCK`) is CLI-first (<= 240 B, 1 inner line, #152) and omits `slice`/`patch`.
     let grok = fs::read_to_string(home.0.join(".grok/AGENTS.md")).unwrap();
-    assert!(grok.len() <= 296, "grok len={}: {grok}", grok.len());
+    assert!(grok.len() <= 240, "grok len={}: {grok}", grok.len());
     let grok_inner: Vec<&str> = grok.lines().filter(|l| !l.starts_with("<!--")).collect();
-    assert_eq!(grok_inner.len(), 3, "{grok_inner:?}");
+    assert_eq!(grok_inner.len(), 1, "{grok_inner:?}");
     assert!(
-        !grok_inner[1].contains("slice")
-            && !grok_inner[1].contains("patch")
-            && !grok_inner[2].contains("slice")
-            && !grok_inner[2].contains("patch"),
+        !grok.contains("slice") && !grok.contains("patch"),
         "GROK_RULES_BLOCK must omit slice/patch usage:\n{grok}"
     );
-    assert!(grok.contains("1) Turn 1 (no rg/find/du/python3/wc/list_dir):"));
-    assert!(grok.contains("exact/eof=full (Q&A: 0 Read); 1 follow-up hyp g ONLY if missed"));
-    assert!(grok.contains("1 parallel Read + search_replace on target files ONLY + 1 test"));
+    assert!(grok.contains("hyp g 'A|B' [DIR]"));
+    assert!(grok.contains("Read/Edit directly"));
+    assert!(grok.contains("empty/greenfield"));
 
     // 3. Claude (`CLAUDE_RULES_BLOCK`) is minimal (<= 190 B, 1 inner line) and skips empty/greenfield dirs (`#143`, `#144`).
     let claude = fs::read_to_string(home.0.join(".claude/CLAUDE.md")).unwrap();

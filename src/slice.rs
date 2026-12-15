@@ -36,8 +36,9 @@ pub const MAX_SPECS: usize = 12;
 pub const DEFAULT_BUDGET_TOKENS: usize = 4_000;
 /// Default token budget for `--sig` zero-body public API contract mode (`800` tokens = `3,200` B).
 pub const DEFAULT_SIG_BUDGET_TOKENS: usize = 800;
-/// Minimum allowed `--budget` in tokens.
-pub const MIN_BUDGET_TOKENS: usize = 32;
+/// Minimum allowed `--budget` in tokens (`#152`: floored at 400 so tiny values like 50/80
+/// never produce 3-line micro-truncations and multi-turn thrashing).
+pub const MIN_BUDGET_TOKENS: usize = 400;
 /// Maximum allowed `--budget` in tokens.
 pub const MAX_BUDGET_TOKENS: usize = 32_000;
 /// Default symmetric line radius for `path:line` specs (`+-15` lines).
@@ -116,7 +117,7 @@ SPECS (1 to 12 per call):
   path                   first 300 lines of path
 
 FLAGS:
-  -b, --budget <N>       estimated token budget (32..=32000, default 4000; 800 with --sig)
+  -b, --budget <N>       estimated token budget (400..=32000, default 4000; 800 with --sig)
   -C, --context <N>      radius for path:line specs (0..=250, default 15)
   -d, --dir <DIR>        base directory for relative paths and #Symbol (default '.')
       --sig, --signatures  zero-body public API contract mode across directories or files
@@ -782,6 +783,19 @@ pub fn parse_spec(raw: &str, scope_dir: &Path) -> Result<SliceSpec, String> {
                 line,
             });
         }
+    }
+
+    // `#152`: bare identifier with no path/anchor punctuation that does not exist as a file on
+    // disk resolves automatically as a bare symbol lookup (`#<raw>`) instead of `not_found`.
+    if !raw.contains(['/', '\\', ':', '#', '.'])
+        && !looks_like_resolvable_basename(raw)
+        && !raw_exists_as_file(raw, scope_dir)
+        && is_valid_symbol_spec(raw)
+    {
+        return Ok(SliceSpec::BareSymbol {
+            raw: raw.to_owned(),
+            symbol: raw.to_owned(),
+        });
     }
 
     Ok(SliceSpec::FileWhole {
@@ -4903,6 +4917,27 @@ mod tests {
         assert!(parse_spec("src/lib.rs#8-4", &dir).is_err());
         assert!(parse_spec("src/lib.rs#L8-L4", &dir).is_err());
         assert!(parse_spec("#", &dir).is_err());
+        // `#152`: bare identifier not on disk resolves as BareSymbol, while file-like names stay FileWhole.
+        assert_eq!(
+            parse_spec("BackendKind", &dir).unwrap(),
+            SliceSpec::BareSymbol {
+                raw: "BackendKind".into(),
+                symbol: "BackendKind".into(),
+            }
+        );
+        assert_eq!(
+            parse_spec("missing.rs", &dir).unwrap(),
+            SliceSpec::FileWhole {
+                raw: "missing.rs".into(),
+                path: "missing.rs".into(),
+            }
+        );
+        // `#152`: tiny explicit budgets floor cleanly to 400 tokens.
+        assert_eq!(parse_budget("50").unwrap(), 400);
+        assert_eq!(parse_budget("80").unwrap(), 400);
+        assert_eq!(parse_budget("399").unwrap(), 400);
+        assert_eq!(parse_budget("400").unwrap(), 400);
+        assert_eq!(parse_budget("1200").unwrap(), 1200);
     }
 
     #[test]

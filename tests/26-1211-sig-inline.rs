@@ -327,9 +327,19 @@ fn hyp_slice_sig_live_helper_sub_5ms_achieves_25x_compression_and_redacts_secret
     seed.write("crates/storage/src/lib.rs", lib_rs);
     total_crate_bytes += lib_rs.len();
 
-    for (idx, name) in ["lease", "quorum", "storage", "wal", "compactor", "snapshot"]
-        .iter()
-        .enumerate()
+    for (idx, name) in [
+        "lease",
+        "quorum",
+        "storage",
+        "wal",
+        "compactor",
+        "snapshot",
+        "index",
+        "repair",
+        "journal",
+    ]
+    .iter()
+    .enumerate()
     {
         let body = format!(
             "pub struct {name}_State {{\n\
@@ -452,7 +462,7 @@ fn hyp_slice_sig_live_helper_sub_5ms_achieves_25x_compression_and_redacts_secret
         "expected < 5 ms live .hdtri slice --sig median, got {median_us} us ({samples_us:?})"
     );
 
-    // 3. Tight `--budget 180` strictly caps TOON output and marks `truncated`.
+    // 3. Tight `--budget 180` clamps to the 400-token floor (#152), caps TOON output, and marks `truncated`.
     let tight = run_hyp(
         Some(&sock),
         &[("CLAUDECODE", "1")],
@@ -462,7 +472,7 @@ fn hyp_slice_sig_live_helper_sub_5ms_achieves_25x_compression_and_redacts_secret
     let tight_text = String::from_utf8_lossy(&tight.stdout);
     assert!(tight_text.contains("truncated"), "{tight_text}");
     assert!(
-        tight_text.len() <= 180 * 4 + 96,
+        tight_text.len() <= 400 * 4 + 96,
         "tight --sig budget exceeded: {}B\n{tight_text}",
         tight_text.len()
     );

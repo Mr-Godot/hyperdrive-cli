@@ -106,7 +106,7 @@ fn all_agents_write_valid_configs_and_second_run_is_idempotent() {
     }
     let files = snapshot(&home.0);
     assert!(files.len() > before_seed + 20, "{} files", files.len());
-    let (mut json_n, mut toml_n, mut yaml_n, mut ts_n) = (0, 0, 0, 0);
+    let (mut json_n, mut toml_n, mut yaml_n, mut ts_n, mut md_n) = (0, 0, 0, 0, 0);
     let mcp_text = mcp.to_string_lossy().into_owned();
     for (path, bytes) in &files {
         if path == &mcp {
@@ -114,7 +114,7 @@ fn all_agents_write_valid_configs_and_second_run_is_idempotent() {
         }
         let text = String::from_utf8(bytes.clone()).unwrap();
         assert!(
-            text.contains(&mcp_text) || path.extension().is_some_and(|e| e == "ts"),
+            text.contains(&mcp_text) || path.extension().is_some_and(|e| e == "ts" || e == "md"),
             "{}",
             path.display()
         );
@@ -148,11 +148,15 @@ fn all_agents_write_valid_configs_and_second_run_is_idempotent() {
                 assert!(text.contains("hyp_grep") && text.contains("hyp_find"));
                 ts_n += 1;
             }
+            Some("md") => {
+                assert!(text.contains("<!-- hyp:start -->") && text.contains("hyp g 'A|B'"));
+                md_n += 1;
+            }
             other => panic!("unexpected file {} ({other:?})", path.display()),
         }
     }
     assert!(json_n >= 21, "json files: {json_n}");
-    assert_eq!((toml_n, yaml_n, ts_n), (2, 2, 2));
+    assert_eq!((toml_n, yaml_n, ts_n, md_n), (1, 2, 2, 1));
 
     let second = summary(&setup(&home.0, Some(&mcp), &["--all", "--json"]));
     for r in second["results"].as_array().unwrap() {

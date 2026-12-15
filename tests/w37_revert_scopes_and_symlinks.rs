@@ -52,11 +52,11 @@ fn w37_cli_setup_and_revert_all_27_agents_symlinks_and_help() {
     let bin_dir = home.0.join(".local/bin");
     fs::create_dir_all(&bin_dir).unwrap();
 
-    // Copy `hyp` into isolated `~/.local/bin/hyp` so symlink creation/removal is tested end-to-end
-    // without touching Cargo's shared `target/debug` directory.
+    // Symlink `hyp` into isolated `~/.local/bin/hyp` (`#151`: read-only symlink avoids Linux
+    // `ETXTBSY` write-FD races during parallel `cargo test` while testing link setup/revert
+    // without touching Cargo's shared target directory).
     let hyp_bin = bin_dir.join("hyp");
-    fs::copy(env!("CARGO_BIN_EXE_hyp"), &hyp_bin).unwrap();
-    fs::set_permissions(&hyp_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(env!("CARGO_BIN_EXE_hyp"), &hyp_bin).unwrap();
 
     let mcp_bin = bin_dir.join("hyperdrive-mcp");
     fs::write(&mcp_bin, "#!/bin/sh\nexit 0\n").unwrap();
@@ -259,6 +259,10 @@ fn w37_cli_setup_and_revert_all_27_agents_symlinks_and_help() {
     assert!(fs::symlink_metadata(&hgrep_link).is_ok());
 
     // 6. Real `hyp --revert --all --json` cleans all 27 agents, rules, Claude settings, and links.
+    assert!(
+        !home.0.join(".grok/config.toml").exists(),
+        "#152: Grok default setup must stay CLI-first without config.toml MCP"
+    );
     let rev_out = run_with_home(&hyp_bin, &["--revert", "--all", "--json"]);
     assert!(
         rev_out.status.success(),
@@ -267,6 +271,7 @@ fn w37_cli_setup_and_revert_all_27_agents_symlinks_and_help() {
     );
     let rev_json: Value = serde_json::from_slice(&rev_out.stdout).unwrap();
     assert_eq!(rev_json["reverted_agents_count"], 27);
+    assert!(fs::symlink_metadata(&hd_link).is_err());
     assert!(fs::symlink_metadata(&hgrep_link).is_err());
     assert!(fs::symlink_metadata(&hfind_link).is_err());
     assert!(hyp_bin.is_file());

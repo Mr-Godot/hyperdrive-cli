@@ -149,12 +149,15 @@ fn w30_grok_rules_block_is_isolated_to_grok_and_preserves_claude_and_agy_byte_fo
         .lines()
         .filter(|l| !l.starts_with("<!--"))
         .collect();
-    assert_eq!(inner.len(), 3, "expected 3 inner lines: {inner:?}");
+    assert_eq!(inner.len(), 1, "expected 1 inner line: {inner:?}");
 
     for needle in [
-        "1) Turn 1 (no rg/find/du/python3/wc/list_dir): hyp g 'A|B|C' DIR.. (add -. if hidden; hyp sizes or hyp g -c ONLY to count)",
-        "2) exact/eof=full (Q&A: 0 Read); 1 follow-up hyp g ONLY if missed",
-        "3) 1 parallel Read + search_replace on target files ONLY + 1 test",
+        ">=10 files",
+        "hyp g 'A|B' [DIR]",
+        "hyp QUERY [DIR]",
+        "Read/Edit directly",
+        "empty/greenfield",
+        "known file paths",
     ] {
         assert!(
             grok_block.contains(needle),
