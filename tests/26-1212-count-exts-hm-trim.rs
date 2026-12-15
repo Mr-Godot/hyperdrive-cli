@@ -223,9 +223,7 @@ fn spawn_mock_hm_helper(
                     stream.set_nonblocking(false).unwrap();
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let mut writer = stream;
-                    let mut line = String::new();
-                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                        let req: Value = serde_json::from_str(line.trim()).unwrap();
+                    while let Ok(Some((bin_op, req))) = hd::wire::mock_read_request(&mut reader) {
                         let id = req["id"].as_u64().unwrap_or(1);
                         let reply = match req["op"].as_str().unwrap_or("") {
                             "hello" => json!({
@@ -253,9 +251,7 @@ fn spawn_mock_hm_helper(
                             }),
                             other => panic!("unexpected mock op: {other}"),
                         };
-                        writeln!(writer, "{reply}").unwrap();
-                        writer.flush().unwrap();
-                        line.clear();
+                        hd::wire::mock_write_reply(&mut writer, bin_op, &reply).unwrap();
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {

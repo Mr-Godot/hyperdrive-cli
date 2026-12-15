@@ -95,6 +95,8 @@ pub struct SetupOpts {
     pub eager_mcp: bool,
     /// `--rules`: also upsert the managed `hyp` idiom card into agent instruction files.
     pub rules: bool,
+    /// `--claude-hook`: wire native `<2ms` `hyp --claude-hook` into Claude `.claude/settings.json` `hooks.PreToolUse` (`Grep|Glob`).
+    pub claude_hook: bool,
     /// `--print-rules`: print the idiom card and exit.
     pub print_rules: bool,
     /// `--revert` / `--uninstall`: remove Hyperdrive MCP entries, rules, hooks, shims, and links.
@@ -143,20 +145,22 @@ pub const GROK_RULES_BLOCK: &str = "<!-- hyp:start -->
 <!-- hyp:end -->
 ";
 
-/// Dedicated `<= 296` B (`280` B, 3 inner lines) idiom card for `~/.claude/CLAUDE.md` (`EXP-W37`):
-/// enforces putting ALL prompt symbols into 1 Turn-1 `hyp g` call (no multi-turn `hyp g` trickle),
-/// and native `Read` + parallel `Edit` (NEVER `python3`/`sed`/`heredoc` to read or edit).
+/// Dedicated `<= 296` B (`289` B, 3 inner lines) idiom card for `~/.claude/CLAUDE.md` (`EXP-W38A`):
+/// pairs with `PreToolUse` `hyp --claude-hook` (`Grep|Glob` -> instant TOON X-Ray), enforcing
+/// 1 Turn-1 multi-symbol `hyp g`, parallel `Read` + `Edit` (never `python3`/`sed`/`heredoc`), and
+/// 1 combined `cargo test` command without baiting unavailable `Grep` tool calls in `-p` mode.
 pub const CLAUDE_RULES_BLOCK: &str = "<!-- hyp:start -->
-MUST run hyp FIRST (no rg/grep/find/du/`|head`/`|tail`;exact/eof=full)
-1) Put ALL symbols in 1 Turn-1 hyp g 'A|B|C|D' [DIR..] [-.] (no 2nd hyp g);sizes;g -c
-2) Use native Read + parallel Edit (NEVER python3/sed/heredoc to read or edit);hyp run
+MUST run hyp FIRST (no grep/rg/find/du/`|head`/`|tail`;exact/eof=full;tests=none=0 tests)
+1) Put ALL symbols in 1 Turn-1 hyp g 'A|B|C|D' (no 2nd hyp g);hyp sizes DIR
+2) Use native Read + parallel Edit (NEVER python3/sed/heredoc to read or edit);1 test
 <!-- hyp:end -->
 ";
 
-/// Zero-tax `225` B (`<= 296` B) `UserPromptSubmit` anchor emitted into `<user-prompt-submit-hook>`
-/// after project `./CLAUDE.md` when `hyp setup --rules` configures Claude Code (`EXP-W37`).
+/// Zero-tax `210` B (`<= 220` B) `UserPromptSubmit` anchor emitted into `<user-prompt-submit-hook>`
+/// after project `./CLAUDE.md` when `hyp setup --rules` configures Claude Code (`EXP-W38A`).
 const CLAUDE_RULES_HOOK_MARKER: &str = "Use hyp for search";
-const CLAUDE_RULES_HOOK_CMD: &str = "printf '%s\\n' \"Use hyp for search (no grep/rg/find/|head/|tail): put ALL symbols in 1 Turn-1 hyp g 'A|B|C|D' (no 2nd hyp g); use native Read + parallel Edit (NEVER python3/sed/heredoc to read or edit); hyp run -- cargo test.\"";
+const CLAUDE_PRETOOLUSE_HOOK_MARKER: &str = "--claude-hook";
+const CLAUDE_RULES_HOOK_CMD: &str = "printf '%s\\n' \"Use hyp for search (no grep/rg/find/|head/|tail; exact/eof=full; tests=none=0 tests): put ALL symbols in 1 Turn-1 hyp g 'A|B|C|D' (no 2nd hyp g); 1 parallel Read+Edit (use [eof] for tests; no python3/sed); 1 test.\"";
 
 /// Parses the arguments after the word `setup`. `Ok(None)` means print help.
 pub fn parse_setup_args(args: &[String]) -> Result<Option<SetupOpts>, String> {
@@ -176,6 +180,7 @@ pub fn parse_setup_args(args: &[String]) -> Result<Option<SetupOpts>, String> {
             "--slim-tools" => opts.slim_tools = true,
             "--eager-mcp" => opts.eager_mcp = true,
             "--rules" => opts.rules = true,
+            "--claude-hook" => opts.claude_hook = true,
             "--print-rules" => opts.print_rules = true,
             "--revert" | "--uninstall" => opts.revert = true,
             "--agent" => {
@@ -277,7 +282,8 @@ FLAGS:
   --eager-mcp        set ENABLE_TOOL_SEARCH=false in Claude settings.json without denying built-in tools
   --slim-tools       deny Grep/Glob (+ non-coding bloat & ENABLE_TOOL_SEARCH=false with --mcp-unified) in Claude settings.json
   --content-index    also ask the helper to turn on the Tier 2 content index
-  --rules            also add the managed hyp idiom card to CLAUDE.md, AGENTS.md, GEMINI.md
+  --rules            also add the managed hyp idiom card + Claude PreToolUse X-Ray hook
+  --claude-hook      wire native <2ms 'hyp --claude-hook' PreToolUse (Grep|Glob) into Claude settings.json
   --print-rules      print the hyp idiom card and exit
   --revert           remove Hyperdrive MCP entries, rules, hooks, shims, and links (alias: --uninstall)
   --uninstall        same as --revert
@@ -1480,6 +1486,82 @@ fn upsert_claude_rules_hook(path: &Path, dry_run: bool) -> Result<&'static str, 
     }
 
     obj_set(&mut hooks_obj, "UserPromptSubmit", J::Arr(ups_arr));
+    obj_set(&mut data, "hooks", J::Obj(hooks_obj));
+    if !dry_run {
+        atomic_write_text(path, &(py_dumps(&J::Obj(data)) + "\n"), 0o600)?;
+    }
+    Ok(STATUS_UPDATED)
+}
+
+fn claude_pretooluse_hook_cmd(hyp_bin: Option<&Path>) -> String {
+    match hyp_bin {
+        Some(p) => {
+            let raw = p.to_string_lossy();
+            if cfg!(windows) || raw.contains('\\') || raw.to_ascii_lowercase().ends_with(".exe") {
+                format!("\"{raw}\" --claude-hook")
+            } else {
+                let esc = raw.replace('\\', "\\\\").replace('"', "\\\"");
+                format!(
+                    "command -v hyp >/dev/null 2>&1 && exec hyp --claude-hook || exec \"{esc}\" --claude-hook"
+                )
+            }
+        }
+        None => "hyp --claude-hook".to_owned(),
+    }
+}
+
+fn upsert_claude_pretooluse_hook(
+    path: &Path,
+    hyp_bin: Option<&Path>,
+    dry_run: bool,
+) -> Result<&'static str, String> {
+    let mut data = load_json_or_jsonc(path)?;
+    let mut hooks_obj = match obj_get(&data, "hooks") {
+        Some(J::Obj(pairs)) => pairs.clone(),
+        _ => Vec::new(),
+    };
+    let mut pre_arr = match obj_get(&hooks_obj, "PreToolUse") {
+        Some(J::Arr(items)) => items.clone(),
+        _ => Vec::new(),
+    };
+    let desired_inner = jobj(vec![
+        ("type", js("command")),
+        ("command", js(&claude_pretooluse_hook_cmd(hyp_bin))),
+        ("timeout", J::Num("10".into())),
+    ]);
+    let desired_entry = jobj(vec![
+        ("matcher", js("Grep|Glob")),
+        ("hooks", J::Arr(vec![desired_inner])),
+    ]);
+
+    let existing_idx = pre_arr.iter().position(|entry| {
+        let J::Obj(ep) = entry else {
+            return false;
+        };
+        let Some(J::Arr(inners)) = obj_get(ep, "hooks") else {
+            return false;
+        };
+        inners.iter().any(|h| {
+            let J::Obj(hp) = h else {
+                return false;
+            };
+            matches!(
+                obj_get(hp, "command"),
+                Some(J::Str(cmd)) if cmd.contains(CLAUDE_PRETOOLUSE_HOOK_MARKER)
+            )
+        })
+    });
+
+    if let Some(idx) = existing_idx {
+        if pre_arr[idx] == desired_entry {
+            return Ok(STATUS_ALREADY);
+        }
+        pre_arr[idx] = desired_entry;
+    } else {
+        pre_arr.push(desired_entry);
+    }
+
+    obj_set(&mut hooks_obj, "PreToolUse", J::Arr(pre_arr));
     obj_set(&mut data, "hooks", J::Obj(hooks_obj));
     if !dry_run {
         atomic_write_text(path, &(py_dumps(&J::Obj(data)) + "\n"), 0o600)?;
@@ -2785,6 +2867,12 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
                 if upsert_claude_rules_hook(&c_settings, opts.dry_run)? == STATUS_UPDATED {
                     st = STATUS_UPDATED;
                 }
+                let hyp_p = (!env.hyp_bin.is_empty()).then(|| Path::new(env.hyp_bin.as_str()));
+                if upsert_claude_pretooluse_hook(&c_settings, hyp_p, opts.dry_run)?
+                    == STATUS_UPDATED
+                {
+                    st = STATUS_UPDATED;
+                }
                 targets.push(pstr(&c_settings));
             }
             rules.push(AgentResult {
@@ -2794,6 +2882,21 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
                 targets,
             });
         }
+    } else if opts.claude_hook
+        && let Some(c_ag) = r
+            .results
+            .iter()
+            .find(|a| a.agent == "claude" && a.status != STATUS_SKIPPED)
+    {
+        let c_settings = c_dir.join("settings.json");
+        let hyp_p = (!env.hyp_bin.is_empty()).then(|| Path::new(env.hyp_bin.as_str()));
+        let st = upsert_claude_pretooluse_hook(&c_settings, hyp_p, opts.dry_run)?;
+        rules.push(AgentResult {
+            agent: "claude".to_owned(),
+            detected: c_ag.detected,
+            status: st,
+            targets: vec![pstr(&c_settings)],
+        });
     }
 
     Ok(SetupSummary {
@@ -3261,49 +3364,59 @@ fn remove_claude_hyperdrive_settings(path: &Path, dry_run: bool) -> Result<&'sta
     let mut data = load_json_or_jsonc(path)?;
     let mut changed = false;
 
-    // 1. Clean `hooks.UserPromptSubmit` entries carrying `CLAUDE_RULES_HOOK_MARKER`.
-    if let Some(J::Obj(mut hooks_obj)) = obj_get(&data, "hooks").cloned()
-        && let Some(J::Arr(ups_arr)) = obj_get(&hooks_obj, "UserPromptSubmit").cloned()
-    {
-        let mut new_ups = Vec::with_capacity(ups_arr.len());
-        let mut hook_changed = false;
-        for entry in ups_arr {
-            if let J::Obj(mut ep) = entry {
-                if let Some(J::Arr(inners)) = obj_get(&ep, "hooks").cloned() {
-                    let before_n = inners.len();
-                    let kept: Vec<J> = inners
-                        .into_iter()
-                        .filter(|h| {
-                            let J::Obj(hp) = h else {
-                                return true;
-                            };
-                            !matches!(
-                                obj_get(hp, "command"),
-                                Some(J::Str(cmd)) if cmd.contains(CLAUDE_RULES_HOOK_MARKER)
-                            )
-                        })
-                        .collect();
-                    if kept.len() != before_n {
-                        hook_changed = true;
+    // 1. Clean `hooks.UserPromptSubmit` (`CLAUDE_RULES_HOOK_MARKER`) and `hooks.PreToolUse`
+    //    (`CLAUDE_PRETOOLUSE_HOOK_MARKER`).
+    if let Some(J::Obj(mut hooks_obj)) = obj_get(&data, "hooks").cloned() {
+        let mut any_hook_changed = false;
+        for (event_key, marker) in [
+            ("UserPromptSubmit", CLAUDE_RULES_HOOK_MARKER),
+            ("PreToolUse", CLAUDE_PRETOOLUSE_HOOK_MARKER),
+        ] {
+            if let Some(J::Arr(arr)) = obj_get(&hooks_obj, event_key).cloned() {
+                let mut new_arr = Vec::with_capacity(arr.len());
+                let mut ev_changed = false;
+                for entry in arr {
+                    if let J::Obj(mut ep) = entry {
+                        if let Some(J::Arr(inners)) = obj_get(&ep, "hooks").cloned() {
+                            let before_n = inners.len();
+                            let kept: Vec<J> = inners
+                                .into_iter()
+                                .filter(|h| {
+                                    let J::Obj(hp) = h else {
+                                        return true;
+                                    };
+                                    !matches!(
+                                        obj_get(hp, "command"),
+                                        Some(J::Str(cmd)) if cmd.contains(marker)
+                                    )
+                                })
+                                .collect();
+                            if kept.len() != before_n {
+                                ev_changed = true;
+                            }
+                            if !kept.is_empty() {
+                                obj_set(&mut ep, "hooks", J::Arr(kept));
+                                new_arr.push(J::Obj(ep));
+                            }
+                        } else {
+                            new_arr.push(J::Obj(ep));
+                        }
+                    } else {
+                        new_arr.push(entry);
                     }
-                    if !kept.is_empty() {
-                        obj_set(&mut ep, "hooks", J::Arr(kept));
-                        new_ups.push(J::Obj(ep));
-                    }
-                } else {
-                    new_ups.push(J::Obj(ep));
                 }
-            } else {
-                new_ups.push(entry);
+                if ev_changed {
+                    any_hook_changed = true;
+                    if new_arr.is_empty() {
+                        hooks_obj.retain(|(k, _)| k != event_key);
+                    } else {
+                        obj_set(&mut hooks_obj, event_key, J::Arr(new_arr));
+                    }
+                }
             }
         }
-        if hook_changed {
+        if any_hook_changed {
             changed = true;
-            if new_ups.is_empty() {
-                hooks_obj.retain(|(k, _)| k != "UserPromptSubmit");
-            } else {
-                obj_set(&mut hooks_obj, "UserPromptSubmit", J::Arr(new_ups));
-            }
             if hooks_obj.is_empty() {
                 data.retain(|(k, _)| k != "hooks");
             } else {

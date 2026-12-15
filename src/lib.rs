@@ -1,6 +1,7 @@
 pub mod blast;
 mod branch_quota;
 pub mod brief;
+pub mod claude_hook;
 pub mod client;
 pub mod compound;
 pub mod context_enrich;
@@ -25,6 +26,7 @@ pub mod template_fold;
 mod tier0;
 pub mod toon_sigil;
 pub mod trace_diag;
+pub mod wire;
 pub mod xray_context;
 mod zero_hit_rescue;
 
@@ -149,6 +151,8 @@ pub(crate) enum CommandMode {
     SliceHelp,
     Dedup(Vec<String>),
     SavingsHelp,
+    ClaudeHookHelp,
+    ClaudeHook(claude_hook::ClaudeHookOpts),
     TraceHelp,
     ImpactHelp,
     RunHelp,
@@ -218,11 +222,12 @@ USAGE:
   {PROG} [FLAGS] <WORDS...> [DIR]    search names (default; bare words never collide; alias: hfind)
   hgrep [FLAGS] <PATTERN> [PATH]     drop-in content search symlink (= {PROG} --grep / -G / g <PAT>)
   {PROG} --grep [FLAGS] <PAT> [DIR]  search file contents (-G, or '{PROG} g <PAT>'; '{PROG} --grep -h')
-  {PROG} --setup [--all|--agent SLUG|--rules]  register hyp, MCP, and hgrep/hfind/hd symlinks (27 agents)
+  {PROG} --setup [--all|--agent SLUG|--rules]  register hyp, MCP, hooks & hgrep/hfind/hd
   {PROG} --revert [--all|--agent SLUG|--dry-run|--json]  revert --setup cleanly (also --setup --revert)
   {PROG} --recent [--since 5m] [DIR] files changed or deleted recently
   {PROG} --sizes [-b|-h|-s|-d N|--top K] [DIR...]  folder size, counts, and top subdirs
-  {PROG} --savings [--quota|--dollars|--json|--reset]  show Token-ROI & quota multiplier
+  {PROG} --savings [--receipt|--quota|--dollars|--model SLUG|--json|--reset]  Token-ROI & post-seat tier
+  {PROG} --claude-hook               native <2ms Claude PreToolUse (Grep|Glob) -> TOON X-Ray hook
   {PROG} --status                    index root, coverage, entries (alias: --info)
   {PROG} --doctor                    diagnose socket/pipe and helper setup
   {PROG} --root [list|add DIR|rm DIR|content]  manage indexed roots & trigram index (alias: --roots)
@@ -1285,7 +1290,7 @@ pub(crate) fn subcmd_usage(subcmd: &str) -> Option<&'static str> {
             "usage: hyp files [QUERY...] [DIR...] [-e EXT] [-g GLOB] [-t f|d|l] [-n LIMIT] [-.]\nex: hyp files -e rs crates apps"
         }
         "savings" => {
-            "usage: hyp savings [--quota|--dollars|--json|--reset]\nex: hyp savings --quota --dollars"
+            "usage: hyp savings [--receipt|--quota|--dollars|--model SLUG|--json|--reset]\nex: hyp --savings --receipt --model sonnet-5.5"
         }
         _ => return None,
     })
@@ -1434,7 +1439,7 @@ fn is_bare_setup_tail(tail: &[String]) -> bool {
         match tail[i].as_str() {
             "-h" | "--help" | "--agents" | "--all" | "--content-index" | "--dry-run" | "--json"
             | "--mcp-unified" | "--unified" | "--no-exec" | "--slim-tools" | "--eager-mcp"
-            | "--rules" | "--print-rules" | "--revert" | "--uninstall" => {}
+            | "--rules" | "--claude-hook" | "--print-rules" | "--revert" | "--uninstall" => {}
             "--agent" => {
                 i += 1;
                 if tail
@@ -1523,11 +1528,26 @@ fn is_bare_sizes_tail(tail: &[String], cwd: &Path) -> bool {
 }
 
 fn is_bare_savings_tail(tail: &[String]) -> bool {
-    !tail.is_empty()
-        && !has_find_flags_for_subcmd(tail, false)
-        && tail
-            .iter()
-            .all(|a| a.starts_with("--") || matches!(a.as_str(), "-j" | "-h"))
+    if tail.is_empty() || has_find_flags_for_subcmd(tail, false) {
+        return false;
+    }
+    let mut i = 0;
+    while i < tail.len() {
+        let a = tail[i].as_str();
+        if matches!(a, "--model" | "-m") {
+            if tail.get(i + 1).is_none() {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--") || matches!(a, "-j" | "-a" | "-h") {
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    true
 }
 
 fn is_bare_run_tail(tail: &[String]) -> bool {
@@ -1828,6 +1848,12 @@ pub(crate) fn parse_args_at(args: &[String], cwd: &Path) -> Result<CommandMode, 
                     Some(opts) => CommandMode::Savings(opts),
                 },
             );
+        }
+        "--claude-hook" => {
+            return Ok(match claude_hook::parse_claude_hook_args(&args[1..])? {
+                None => CommandMode::ClaudeHookHelp,
+                Some(opts) => CommandMode::ClaudeHook(opts),
+            });
         }
         "--trace" | "--diag" => {
             return Ok(
@@ -2998,6 +3024,7 @@ pub(crate) fn guard_headless_mode(mode: &CommandMode) -> Result<(), String> {
     match mode {
         CommandMode::Setup(_) => Err("setup cannot run in headless mode".into()),
         CommandMode::Revert(_) => Err("revert cannot run in headless mode".into()),
+        CommandMode::ClaudeHook(_) => Err("claude-hook cannot run in headless mode".into()),
         CommandMode::Trace(opts) if opts.input.is_none() => Err(with_subcmd_usage(
             "trace",
             "trace requires log text or a file path in headless mode".into(),
@@ -3723,13 +3750,17 @@ pub(crate) fn run_mode_with_client(
             return Ok(code);
         }
         CommandMode::SavingsHelp => {
-            writeln!(
-                out,
-                "{prog} savings [--quota] [--dollars] [--json] [--reset] (aggregate ROI counters only; env HYP_NO_SAVINGS=1)"
-            )
-            .map_err(|e| e.to_string())?;
+            writeln!(out, "{}", savings::SAVINGS_HELP).map_err(|e| e.to_string())?;
             out.flush().map_err(|e| e.to_string())?;
             return Ok(0);
+        }
+        CommandMode::ClaudeHookHelp => {
+            writeln!(out, "{}", claude_hook::CLAUDE_HOOK_HELP).map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
+            return Ok(0);
+        }
+        CommandMode::ClaudeHook(opts) => {
+            return claude_hook::run_claude_hook(opts, out);
         }
         CommandMode::TraceHelp => {
             writeln!(out, "{}", trace_diag::trace_help_text(prog)).map_err(|e| e.to_string())?;
@@ -3908,6 +3939,8 @@ pub(crate) fn run_mode_with_client(
         | CommandMode::SliceHelp
         | CommandMode::Dedup(_)
         | CommandMode::SavingsHelp
+        | CommandMode::ClaudeHookHelp
+        | CommandMode::ClaudeHook(_)
         | CommandMode::TraceHelp
         | CommandMode::ImpactHelp
         | CommandMode::RunHelp

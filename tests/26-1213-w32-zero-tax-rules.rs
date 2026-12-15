@@ -230,6 +230,7 @@ fn w32_zero_tax_rules_setup_isolates_grok_and_claude_cards_and_upserts_claude_2_
     assert_eq!(claude_inner.len(), 3, "{claude_inner:?}");
     for needle in [
         "MUST run hyp FIRST",
+        "tests=none=0 tests",
         "`|head`",
         "`|tail`",
         "no 2nd hyp g",
@@ -238,7 +239,8 @@ fn w32_zero_tax_rules_setup_isolates_grok_and_claude_cards_and_upserts_claude_2_
         assert!(claude.contains(needle), "missing {needle}: {claude}");
     }
 
-    // 4. Claude 2.1.x `settings.json` has `hooks.UserPromptSubmit`, zero `permissions.deny`, zero `ENABLE_TOOL_SEARCH`.
+    // 4. Claude 2.1.x `settings.json` has `hooks.UserPromptSubmit` + `hooks.PreToolUse` (`Grep|Glob` -> `--claude-hook`),
+    //    zero `permissions.deny`, zero `ENABLE_TOOL_SEARCH`, and preserves existing user hooks.
     let settings_raw = fs::read_to_string(home.0.join(".claude/settings.json")).unwrap();
     let st: Value = serde_json::from_str(&settings_raw).unwrap();
     assert_eq!(st["model"], "sonnet");
@@ -250,7 +252,21 @@ fn w32_zero_tax_rules_setup_isolates_grok_and_claude_cards_and_upserts_claude_2_
         st["permissions"].get("deny").is_none(),
         "--rules must never deny built-in tools: {st}"
     );
-    assert_eq!(st["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+    let pre = st["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(
+        pre.len(),
+        2,
+        "expected preserved user PreToolUse hook + managed hyp --claude-hook: {st}"
+    );
+    assert_eq!(pre[0]["hooks"][0]["command"], "true");
+    assert_eq!(pre[1]["matcher"], "Grep|Glob");
+    assert!(
+        pre[1]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("--claude-hook"),
+        "{st}"
+    );
     let ups = st["hooks"]["UserPromptSubmit"].as_array().unwrap();
     assert_eq!(
         ups.len(),
@@ -262,6 +278,7 @@ fn w32_zero_tax_rules_setup_isolates_grok_and_claude_cards_and_upserts_claude_2_
     assert_eq!(managed["type"], "command");
     assert_eq!(managed["timeout"], 5);
     let cmd_str = managed["command"].as_str().unwrap();
+    assert!(cmd_str.contains("Use hyp for search"), "{cmd_str}");
 
     #[cfg(unix)]
     {
@@ -273,7 +290,7 @@ fn w32_zero_tax_rules_setup_isolates_grok_and_claude_cards_and_upserts_claude_2_
         let hook_txt = String::from_utf8(hook_out.stdout).unwrap();
         assert_eq!(
             hook_txt.trim_end(),
-            "Use hyp for search (no grep/rg/find/|head/|tail): put ALL symbols in 1 Turn-1 hyp g 'A|B|C|D' (no 2nd hyp g); use native Read + parallel Edit (NEVER python3/sed/heredoc to read or edit); hyp run -- cargo test.",
+            "Use hyp for search (no grep/rg/find/|head/|tail; exact/eof=full; tests=none=0 tests): put ALL symbols in 1 Turn-1 hyp g 'A|B|C|D' (no 2nd hyp g); 1 parallel Read+Edit (use [eof] for tests; no python3/sed); 1 test.",
             "{hook_txt}"
         );
         assert!(hook_txt.len() <= 220, "hook_txt={}", hook_txt.len());

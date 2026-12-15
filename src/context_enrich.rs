@@ -120,6 +120,14 @@ const CALLSITE_CTX_RADIUS: u64 = 3;
 const CALLSITE_CTX_MAX_SITES: usize = 4;
 /// Maximum total bytes added by `+-3` call-site micro-context across a reply (`EXP-W34`).
 const CALLSITE_CTX_MAX_BYTES: usize = 900;
+/// Minimum source lines before attaching a 6-line `[eof]` edit anchor (`EXP-W38A`).
+const EOF_TAIL_MIN_FILE_LINES: usize = 120;
+/// Number of trailing lines included in an `[eof]` edit anchor (`EXP-W38A`).
+const EOF_TAIL_LINES: usize = 6;
+/// Maximum `[def]` files receiving an `[eof]` edit anchor per reply (`EXP-W38A`).
+const EOF_TAIL_MAX_FILES: usize = 3;
+/// Maximum total bytes added by `[eof]` edit anchors across a reply (`EXP-W38A`).
+const EOF_TAIL_MAX_BYTES: usize = 900;
 /// Maximum additional serialized bytes added by Pass 2 enrichment in broad compact mode.
 const BROAD_EXPAND_MAX_ADDED_BYTES: usize = 3_600;
 /// Maximum compact bodies attached per reply in broad compact mode.
@@ -1269,6 +1277,8 @@ pub fn enrich_agent_reply(reply: &mut Value, opts: &GrepOpts, cap: usize) {
     let mut oversized_preview_bytes = 0usize;
     let mut callsite_ctx_sites = 0usize;
     let mut callsite_ctx_bytes = 0usize;
+    let mut eof_tail_files = 0usize;
+    let mut eof_tail_bytes = 0usize;
     let callsite_ctx_eligible = opts.toon
         && !opts.json
         && tuples_len <= CALLSITE_CTX_MAX_FILES
@@ -1301,6 +1311,7 @@ pub fn enrich_agent_reply(reply: &mut Value, opts: &GrepOpts, cap: usize) {
         let mut had_context = false;
         let mut has_const_candidate = false;
         let mut file_has_def = false;
+        let mut file_has_any_def = false;
         for entry in raw_rows {
             let Some(s) = entry.as_str() else {
                 continue;
@@ -1311,6 +1322,9 @@ pub fn enrich_agent_reply(reply: &mut Value, opts: &GrepOpts, cap: usize) {
                     let text = s.split_once(':').map_or("", |(_, txt)| txt);
                     if is_const_or_static_decl_line(text, lang) {
                         has_const_candidate = true;
+                    }
+                    if is_definition_line(text.trim()) {
+                        file_has_any_def = true;
                     }
                     if is_high_fanout_def_line(text) {
                         file_has_def = true;
@@ -1987,6 +2001,26 @@ pub fn enrich_agent_reply(reply: &mut Value, opts: &GrepOpts, cap: usize) {
             }
         }
 
+        if callsite_ctx_eligible
+            && lang.is_code()
+            && !is_test_rel_path(&rel)
+            && file_has_any_def
+            && total_lines >= EOF_TAIL_MIN_FILE_LINES
+            && eof_tail_files < EOF_TAIL_MAX_FILES
+            && attach_eof_tail_anchor(
+                &lines,
+                cap,
+                &mut rows,
+                &mut range_headers,
+                &mut eof_tail_files,
+                &mut eof_tail_bytes,
+                &mut current_bytes,
+                budget,
+            )
+        {
+            changed = true;
+        }
+
         if changed && let Some(parts_mut) = tuple.as_array_mut() {
             let mut final_rows: Vec<Value> = Vec::with_capacity(rows.len() + range_headers.len());
             for (line_no, (_, s)) in rows {
@@ -2245,6 +2279,54 @@ fn attach_isolated_callsite_context(
     }
     *callsite_ctx_sites += 1;
     *callsite_ctx_bytes += delta;
+    *current_bytes += delta;
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_eof_tail_anchor(
+    lines: &[String],
+    cap: usize,
+    rows: &mut BTreeMap<u64, (bool, String)>,
+    range_headers: &mut BTreeMap<u64, String>,
+    eof_tail_files: &mut usize,
+    eof_tail_bytes: &mut usize,
+    current_bytes: &mut usize,
+    budget: usize,
+) -> bool {
+    let total = lines.len();
+    if total < EOF_TAIL_MIN_FILE_LINES || rows.contains_key(&(total as u64)) {
+        return false;
+    }
+    let start_idx = total.saturating_sub(EOF_TAIL_LINES);
+    let mut tail_entries: Vec<(u64, String)> = Vec::with_capacity(EOF_TAIL_LINES);
+    let mut delta = 0usize;
+    for (idx, raw) in lines.iter().enumerate().skip(start_idx) {
+        let ln = idx as u64 + 1;
+        if rows.contains_key(&ln) {
+            continue;
+        }
+        let formatted = format!("{ln}-{}", preserve_indent_line(raw, cap));
+        delta += formatted.len() + 3;
+        tail_entries.push((ln, formatted));
+    }
+    let Some(&(first_ln, _)) = tail_entries.first() else {
+        return false;
+    };
+    let end_ln = total as u64;
+    let tag = format!("0-[L{first_ln}-L{end_ln} eof]");
+    delta += tag.len() + 3;
+    if *eof_tail_bytes + delta > EOF_TAIL_MAX_BYTES || *current_bytes + delta > budget {
+        return false;
+    }
+    if first_ln > 1 && !rows.contains_key(&(first_ln - 1)) {
+        range_headers.entry(first_ln).or_insert(tag);
+    }
+    for (ln, s) in tail_entries {
+        rows.insert(ln, (false, s));
+    }
+    *eof_tail_files += 1;
+    *eof_tail_bytes += delta;
     *current_bytes += delta;
     true
 }

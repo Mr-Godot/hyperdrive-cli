@@ -490,9 +490,7 @@ fn cold_start_blast_and_grep_wait_for_building_helper_and_fallback_with_no_wait(
                 }
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut writer = stream;
-                let mut line = String::new();
-                while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
-                    let req: Value = serde_json::from_str(&line).unwrap();
+                while let Ok(Some((bin_op, req))) = hd::wire::mock_read_request(&mut reader) {
                     let id = req["id"].as_u64().unwrap();
                     let n = seen.fetch_add(1, Ordering::AcqRel);
                     let reply = if n < building_count {
@@ -527,10 +525,9 @@ fn cold_start_blast_and_grep_wait_for_building_helper_and_fallback_with_no_wait(
                             "f": []
                         })
                     };
-                    if writeln!(writer, "{reply}").is_err() || writer.flush().is_err() {
+                    if hd::wire::mock_write_reply(&mut writer, bin_op, &reply).is_err() {
                         break;
                     }
-                    line.clear();
                 }
             }
             let _ = fs::remove_file(&sock_srv);

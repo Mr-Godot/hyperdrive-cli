@@ -29,7 +29,8 @@ const AGENT_LINE_CHARS: u64 = 160;
 const AGENT_TOKEN_BUDGET: u64 = 1_500;
 const SUBQUERY_MAX_TOKEN_BUDGET: u64 = 8_000;
 const HIDDEN_PROBE_MAX_FILES: u64 = 25;
-const HUB_MAX_FILES: usize = 6;
+const HUB_MAX_FILES: usize = 14;
+const SMALL_SET_MAX_FILES: usize = 6;
 const HUB_BRANCH_CAP_MAX: usize = 12;
 const SMALL_SET_MAX_MATCHES: u64 = 24;
 const SMALL_SET_PER_FILE_CAP: usize = 8;
@@ -693,7 +694,7 @@ fn promote_and_unclip_hub_files(
     let branch_file_cap = (AGENT_PER_FILE + num_branches).min(HUB_BRANCH_CAP_MAX);
     let single_file_unclip = !primary_truncated && files.len() == 1 && target_indices.len() == 1;
     let allow_small_unclip = !primary_truncated
-        && target_indices.len() <= HUB_MAX_FILES
+        && target_indices.len() <= SMALL_SET_MAX_FILES
         && total_matches <= SMALL_SET_MAX_MATCHES;
     let allow_dense_hub_unclip = !primary_truncated
         && opts.per_file.is_none()

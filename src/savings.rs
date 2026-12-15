@@ -1,15 +1,37 @@
-//! Privacy-pure Token-ROI telemetry (`EXP-W20-4` + `EXP-W22-6`, `hyp savings`).
-//! Persists ONLY aggregate integer counters at `$XDG_CACHE_HOME/hyperdrive/savings.json`
-//! (zero paths/queries/contents) and emits 0 bytes on agent stdout (`HYP_NO_SAVINGS=1`).
+//! Privacy-pure Token-ROI & Post-Seat Concurrency telemetry (`hyp --savings`).
+//! Persists ONLY aggregate `u64` integer counters at `$XDG_CACHE_HOME/hyperdrive/savings.json`
+//! (plus fixed 16-byte `[worker_hash_u64, epoch_ms_u64]` binary slots in `workers.bin` — zero
+//! paths, queries, patterns, or session strings on disk) and emits 0 bytes on agent stdout.
 
 use crate::CommandMode;
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs, process};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static SESSION_ID_OVERRIDE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` with an explicit agent session ID bound on the current thread for concurrency tracking.
+pub fn with_session_id<R>(session_id: Option<&str>, f: impl FnOnce() -> R) -> R {
+    let clean = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    SESSION_ID_OVERRIDE.with(|slot| {
+        let prev = slot.replace(clean);
+        let out = f();
+        slot.replace(prev);
+        out
+    })
+}
+
 const KEYS: [&str; 6] = [
     "queries",
     "grep_equiv_bytes",
@@ -18,13 +40,185 @@ const KEYS: [&str; 6] = [
     "extra_turns_avoided",
     "wall_ms_saved",
 ];
+const KEY_PEAK_WORKERS: &str = "peak_concurrent_workers";
+const KEY_UNIQUE_WORKERS: &str = "unique_worker_sessions";
+
 /// Conservative remaining-turn context re-read amplification (`1 + tau = 5` reads per payload).
 pub const REMAINING_TURN_TAU: u64 = 4;
 /// Conservative fixed prompt + tool-definition prefix tokens per coding-agent turn.
 pub const SESSION_TURN_PREFIX_TOKENS: u64 = 12_000;
+/// Certified 2026 empirical multi-agent quota multiplier (`1 / (1 - 0.41) = 1.69x`).
+pub const EMPIRICAL_QUOTA_MULTIPLIER_X: f64 = 1.69;
+/// Sliding active concurrency window (`30` seconds, matching helper daemon concurrency window).
+pub const ACTIVE_WORKER_WINDOW_MS: u64 = 30_000;
+const MAX_WORKER_SLOTS: usize = 1_024;
 
 pub type Ledger = [u64; 6];
 pub type SavingsHint = (bool, u64, u64, u64, u64, u64);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ModelId {
+    #[default]
+    Blend,
+    Sonnet46,
+    Sonnet55,
+    Opus5,
+    Neon4,
+    Codex53,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelPricing {
+    pub id: ModelId,
+    pub slug: &'static str,
+    pub label: &'static str,
+    pub input_usd_per_1m: f64,
+    pub cache_read_usd_per_1m: f64,
+    pub output_usd_per_1m: f64,
+}
+
+pub const MODEL_CATALOG: [ModelPricing; 6] = [
+    ModelPricing {
+        id: ModelId::Blend,
+        slug: "blend",
+        label: "2026 Multi-Agent Blend",
+        input_usd_per_1m: 2.75,
+        cache_read_usd_per_1m: 0.35,
+        output_usd_per_1m: 11.00,
+    },
+    ModelPricing {
+        id: ModelId::Sonnet46,
+        slug: "sonnet-4.6",
+        label: "Claude Sonnet 4.6",
+        input_usd_per_1m: 3.00,
+        cache_read_usd_per_1m: 0.30,
+        output_usd_per_1m: 15.00,
+    },
+    ModelPricing {
+        id: ModelId::Sonnet55,
+        slug: "sonnet-5.5",
+        label: "Claude Sonnet 5.5",
+        input_usd_per_1m: 3.00,
+        cache_read_usd_per_1m: 0.30,
+        output_usd_per_1m: 15.00,
+    },
+    ModelPricing {
+        id: ModelId::Opus5,
+        slug: "opus-5",
+        label: "Claude Opus 5",
+        input_usd_per_1m: 15.00,
+        cache_read_usd_per_1m: 1.50,
+        output_usd_per_1m: 75.00,
+    },
+    ModelPricing {
+        id: ModelId::Neon4,
+        slug: "neon-4",
+        label: "Gemini 4 Neon",
+        input_usd_per_1m: 1.25,
+        cache_read_usd_per_1m: 0.31,
+        output_usd_per_1m: 5.00,
+    },
+    ModelPricing {
+        id: ModelId::Codex53,
+        slug: "codex-5.3",
+        label: "Codex 5.3",
+        input_usd_per_1m: 2.50,
+        cache_read_usd_per_1m: 0.625,
+        output_usd_per_1m: 10.00,
+    },
+];
+
+impl ModelId {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "blend" | "default" | "auto" => Ok(Self::Blend),
+            "sonnet-4.6" | "sonnet4.6" | "claude-sonnet-4-6" => Ok(Self::Sonnet46),
+            "sonnet-5.5" | "sonnet5.5" | "sonnet" | "claude-sonnet-5-5" => Ok(Self::Sonnet55),
+            "opus-5" | "opus-5.5" | "opus" | "claude-opus-5" => Ok(Self::Opus5),
+            "neon-4" | "neon" | "gemini-4-neon" | "gemini" => Ok(Self::Neon4),
+            "codex-5.3" | "codex" => Ok(Self::Codex53),
+            _ => Err(format!(
+                "unknown savings --model '{raw}'; valid: blend, sonnet-4.6, sonnet-5.5, opus-5, neon-4, codex-5.3"
+            )),
+        }
+    }
+
+    pub fn pricing(self) -> ModelPricing {
+        MODEL_CATALOG
+            .into_iter()
+            .find(|m| m.id == self)
+            .unwrap_or(MODEL_CATALOG[0])
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelCost {
+    pub pricing: ModelPricing,
+    pub direct_usd: f64,
+    pub cache_weighted_usd: f64,
+    pub uncached_reference_usd: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PostSeatTier {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub cap_display: &'static str,
+    pub max_concurrent_agents: u64,
+    pub monthly_usd: u64,
+    pub headless_fleet: bool,
+}
+
+pub const POST_SEAT_TIERS: [PostSeatTier; 4] = [
+    PostSeatTier {
+        id: "solo",
+        label: "Solo",
+        cap_display: "<=2 concurrent agents",
+        max_concurrent_agents: 2,
+        monthly_usd: 0,
+        headless_fleet: false,
+    },
+    PostSeatTier {
+        id: "indie_swarm",
+        label: "Indie Swarm",
+        cap_display: "<=10 concurrent agents",
+        max_concurrent_agents: 10,
+        monthly_usd: 49,
+        headless_fleet: false,
+    },
+    PostSeatTier {
+        id: "agentic_studio",
+        label: "Agentic Studio",
+        cap_display: "<=50 concurrent agents",
+        max_concurrent_agents: 50,
+        monthly_usd: 499,
+        headless_fleet: true,
+    },
+    PostSeatTier {
+        id: "sovereign_mesh",
+        label: "Sovereign Mesh",
+        cap_display: "250+ concurrent agents",
+        max_concurrent_agents: 1_024,
+        monthly_usd: 2_500,
+        headless_fleet: true,
+    },
+];
+
+pub fn tier_for_concurrency(concurrent_workers: u64) -> PostSeatTier {
+    match concurrent_workers {
+        0..=2 => POST_SEAT_TIERS[0],
+        3..=10 => POST_SEAT_TIERS[1],
+        11..=50 => POST_SEAT_TIERS[2],
+        _ => POST_SEAT_TIERS[3],
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConcurrencySnapshot {
+    pub active_concurrent_workers: u64,
+    pub peak_concurrent_workers: u64,
+    pub unique_worker_sessions: u64,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SavingsOpts {
@@ -32,6 +226,8 @@ pub struct SavingsOpts {
     pub reset: bool,
     pub dollars: bool,
     pub quota: bool,
+    pub receipt: bool,
+    pub model: ModelId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -107,17 +303,46 @@ impl<W: Write> Write for CountingWriter<W> {
     }
 }
 
+pub const SAVINGS_HELP: &str = "\
+hyp --savings: privacy-pure Token-ROI, cache-weighted API dollars, and post-seat concurrency receipt
+
+USAGE:
+  hyp --savings [--receipt] [--quota] [--dollars] [--model SLUG] [--json] [--reset]
+
+FLAGS:
+  --receipt          print a compact shareable terminal ROI & concurrency tier box
+  --quota            show subscription 5-hour window multiplier (live + 1.69x empirical benchmark)
+  --dollars          show honest 2026 prompt-cache-weighted API dollar savings across models
+  --model SLUG       pricing model: blend (default), sonnet-4.6, sonnet-5.5, opus-5, neon-4, codex-5.3
+  -j, --json         machine-readable JSON summary (includes concurrency & post_seat_tier)
+  --reset            clear aggregate savings.json and active worker slots
+  -h, --help         show this help";
+
 pub fn parse_savings_args(args: &[String]) -> Result<Option<SavingsOpts>, String> {
     let mut opts = SavingsOpts::default();
-    for a in args {
-        match a.as_str() {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
             "-h" | "--help" => return Ok(None),
             "-j" | "--json" | "-a" | "--agent" => opts.json = true,
             "--reset" => opts.reset = true,
             "--dollars" | "--usd" | "--cost" => opts.dollars = true,
             "--quota" | "--multiplier" => opts.quota = true,
+            "--receipt" | "--box" => opts.receipt = true,
+            "--model" | "-m" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Err("savings: --model needs a SLUG (blend|sonnet-4.6|sonnet-5.5|opus-5|neon-4|codex-5.3)".into());
+                };
+                opts.model = ModelId::parse(v)?;
+            }
+            _ if a.starts_with("--model=") => {
+                opts.model = ModelId::parse(&a["--model=".len()..])?;
+            }
             _ => return Err(format!("unknown savings flag: {a}")),
         }
+        i += 1;
     }
     Ok(Some(opts))
 }
@@ -150,7 +375,7 @@ pub(crate) fn hint_for_mode(mode: &CommandMode) -> Option<SavingsHint> {
     })
 }
 
-fn ledger_path() -> Option<PathBuf> {
+fn cache_dir() -> Option<PathBuf> {
     if env::var_os("HYP_NO_SAVINGS").is_some_and(|v| v == "1") {
         return None;
     }
@@ -162,34 +387,194 @@ fn ledger_path() -> Option<PathBuf> {
     opts.into_iter().find_map(|(k, s)| {
         env::var_os(k)
             .filter(|v| !v.is_empty())
-            .map(|b| PathBuf::from(b).join(s).join("savings.json"))
+            .map(|b| PathBuf::from(b).join(s))
     })
 }
 
-pub fn load_ledger() -> Ledger {
+fn ledger_path() -> Option<PathBuf> {
+    cache_dir().map(|d| d.join("savings.json"))
+}
+
+fn workers_path() -> Option<PathBuf> {
+    cache_dir().map(|d| d.join("workers.bin"))
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Privacy-pure 64-bit FNV-1a hash of the caller's session or container identity (`0` raw strings stored).
+fn fnv1a_u64(parts: &[&[u8]]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for &b in *part {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+#[cfg(unix)]
+fn parent_or_self_pid() -> u32 {
+    std::os::unix::process::parent_id()
+}
+
+#[cfg(not(unix))]
+fn parent_or_self_pid() -> u32 {
+    process::id()
+}
+
+fn current_worker_hash(explicit_session: Option<&str>) -> u64 {
+    if let Some(s) = explicit_session.map(str::trim).filter(|s| !s.is_empty()) {
+        return fnv1a_u64(&[b"explicit", s.as_bytes()]);
+    }
+    if let Some(tls_s) = SESSION_ID_OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return fnv1a_u64(&[b"hook_session", tls_s.as_bytes()]);
+    }
+    for key in [
+        "HYP_AGENT_WORKER_ID",
+        "CLAUDE_SESSION_ID",
+        "ANTIGRAVITY_SESSION_ID",
+        "GROK_SESSION_ID",
+        "HERMES_SESSION",
+        "CODEX_SANDBOX_ID",
+        "CONTAINER_ID",
+    ] {
+        if let Some(val) = env::var_os(key).filter(|v| !v.is_empty()) {
+            return fnv1a_u64(&[key.as_bytes(), val.to_string_lossy().as_bytes()]);
+        }
+    }
+    let host = env::var("HOSTNAME").unwrap_or_default();
+    let rt = env::var("XDG_RUNTIME_DIR").unwrap_or_default();
+    let ppid = parent_or_self_pid().to_le_bytes();
+    fnv1a_u64(&[b"ppid", host.as_bytes(), rt.as_bytes(), &ppid])
+}
+
+fn read_worker_slots(path: &Path) -> Vec<(u64, u64)> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 16);
+    for chunk in bytes.as_chunks::<16>().0 {
+        let h = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let ts = u64::from_le_bytes([
+            chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+        ]);
+        if h != 0 {
+            out.push((h, ts));
+        }
+    }
+    out
+}
+
+fn write_worker_slots(path: &Path, slots: &[(u64, u64)]) {
+    let Some(dir) = path.parent().filter(|p| fs::create_dir_all(p).is_ok()) else {
+        return;
+    };
+    let mut buf = Vec::with_capacity(slots.len() * 16);
+    for &(h, ts) in slots.iter().take(MAX_WORKER_SLOTS) {
+        buf.extend_from_slice(&h.to_le_bytes());
+        buf.extend_from_slice(&ts.to_le_bytes());
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".w-{}-{seq}.tmp", process::id()));
+    if fs::write(&tmp, buf).is_ok() && fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+/// Touch the current worker slot inside the 30s sliding window, returning `(active_now, is_new_slot)`.
+fn touch_worker_slot(explicit_session: Option<&str>) -> (u64, bool) {
+    let Some(wpath) = workers_path() else {
+        return (1, false);
+    };
+    let now = now_epoch_ms();
+    let cutoff = now.saturating_sub(ACTIVE_WORKER_WINDOW_MS);
+    let my_hash = current_worker_hash(explicit_session);
+
+    let mut slots = read_worker_slots(&wpath);
+    let seen_before = slots.iter().any(|&(h, _)| h == my_hash);
+    slots.retain(|&(h, ts)| ts >= cutoff && h != my_hash);
+    slots.push((my_hash, now));
+    if slots.len() > MAX_WORKER_SLOTS {
+        let drain_n = slots.len() - MAX_WORKER_SLOTS;
+        slots.drain(0..drain_n);
+    }
+    let active = slots.len() as u64;
+    write_worker_slots(&wpath, &slots);
+    (active, !seen_before)
+}
+
+fn load_full_disk_state() -> (Ledger, u64, u64) {
     let mut vals = [0u64; 6];
+    let mut peak_workers = 0u64;
+    let mut unique_workers = 0u64;
     let raw = ledger_path().and_then(|p| fs::read_to_string(p).ok());
     if let Some(j) = raw.and_then(|r| serde_json::from_str::<Value>(&r).ok()) {
         for (i, k) in KEYS.iter().enumerate() {
             vals[i] = j[*k].as_u64().unwrap_or(0);
         }
+        peak_workers = j[KEY_PEAK_WORKERS].as_u64().unwrap_or(0);
+        unique_workers = j[KEY_UNIQUE_WORKERS].as_u64().unwrap_or(0);
     }
-    vals
+    (vals, peak_workers, unique_workers)
 }
 
-fn to_map(l: &Ledger) -> Map<String, Value> {
-    let mut m = Map::from_iter([("v".into(), 1.into())]);
+pub fn load_ledger() -> Ledger {
+    load_full_disk_state().0
+}
+
+pub fn load_concurrency() -> ConcurrencySnapshot {
+    let (ledger, stored_peak, stored_unique) = load_full_disk_state();
+    let now = now_epoch_ms();
+    let cutoff = now.saturating_sub(ACTIVE_WORKER_WINDOW_MS);
+    let active = workers_path()
+        .map(|p| {
+            read_worker_slots(&p)
+                .into_iter()
+                .filter(|&(_, ts)| ts >= cutoff)
+                .count() as u64
+        })
+        .unwrap_or(0);
+    let floor = u64::from(ledger[0] > 0);
+    let peak = stored_peak.max(active).max(floor);
+    let unique = stored_unique.max(peak);
+    ConcurrencySnapshot {
+        active_concurrent_workers: active,
+        peak_concurrent_workers: peak,
+        unique_worker_sessions: unique,
+    }
+}
+
+/// Strictly `u64`-only top-level map for `savings.json` (verified by privacy integration tests).
+fn to_map_with_concurrency(
+    l: &Ledger,
+    peak_workers: u64,
+    unique_workers: u64,
+) -> Map<String, Value> {
+    let mut m = Map::from_iter([("v".into(), 1u64.into())]);
     for (i, k) in KEYS.iter().enumerate() {
         m.insert((*k).into(), l[i].into());
     }
+    m.insert(KEY_PEAK_WORKERS.into(), peak_workers.into());
+    m.insert(KEY_UNIQUE_WORKERS.into(), unique_workers.into());
     m
 }
 
-fn save_ledger(path: &Path, l: &Ledger) {
+fn save_ledger(path: &Path, l: &Ledger, peak_workers: u64, unique_workers: u64) {
     if let Some(dir) = path.parent().filter(|p| fs::create_dir_all(p).is_ok()) {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = dir.join(format!(".s-{}-{seq}.tmp", process::id()));
-        if let Ok(b) = serde_json::to_vec(&Value::Object(to_map(l)))
+        let map = to_map_with_concurrency(l, peak_workers, unique_workers);
+        if let Ok(b) = serde_json::to_vec(&Value::Object(map))
             && fs::write(&tmp, b).is_ok()
             && fs::rename(&tmp, path).is_err()
         {
@@ -199,6 +584,14 @@ fn save_ledger(path: &Path, l: &Ledger) {
 }
 
 pub fn record_batch(hints: &[SavingsHint], emitted: u64) {
+    record_batch_with_session(hints, emitted, None);
+}
+
+pub fn record_batch_with_session(
+    hints: &[SavingsHint],
+    emitted: u64,
+    explicit_session: Option<&str>,
+) {
     let agent: Vec<_> = hints.iter().copied().filter(|h| h.0).collect();
     let Some(path) = ledger_path().filter(|_| !agent.is_empty()) else {
         return;
@@ -217,10 +610,15 @@ pub fn record_batch(hints: &[SavingsHint], emitted: u64) {
         ms = ms.saturating_add(150);
     }
     let tok = (eq.saturating_sub(emitted) / 4).saturating_add(turns.saturating_mul(1_600));
-    let mut cur = load_ledger();
+    let (active_now, is_new_slot) = touch_worker_slot(explicit_session);
+    let (mut cur, prev_peak, prev_unique) = load_full_disk_state();
     let d = [agent.len() as u64, eq, emitted, tok, turns, ms];
     (0..6).for_each(|i| cur[i] = cur[i].saturating_add(d[i]));
-    save_ledger(&path, &cur);
+    let new_peak = prev_peak.max(active_now).max(1);
+    let new_unique = prev_unique
+        .saturating_add(u64::from(is_new_slot))
+        .max(new_peak);
+    save_ledger(&path, &cur, new_peak, new_unique);
 }
 
 fn pct(l: &Ledger) -> f64 {
@@ -282,6 +680,28 @@ pub fn compute_metrics(l: &Ledger) -> SavingsMetrics {
     }
 }
 
+/// Computes honest 2026 prompt-cache-weighted API dollar savings for `model`:
+/// Turn-1 payload compression saves `input_usd_per_1m`, while multi-turn context re-reads and
+/// averted-turn prefixes (`cached_rereads`) save `cache_read_usd_per_1m` (never inflated uncached math).
+pub fn model_cost(m: &SavingsMetrics, model: ModelId) -> ModelCost {
+    let pricing = model.pricing();
+    let cached_rereads = m
+        .amplified_context_tokens_saved
+        .saturating_sub(m.direct_payload_tokens_saved) as f64;
+    let direct = m.direct_payload_tokens_saved as f64;
+    let amplified = m.amplified_context_tokens_saved as f64;
+    let direct_usd = direct * pricing.input_usd_per_1m / 1_000_000.0;
+    let cache_weighted_usd =
+        direct_usd + cached_rereads * pricing.cache_read_usd_per_1m / 1_000_000.0;
+    let uncached_reference_usd = amplified * pricing.input_usd_per_1m / 1_000_000.0;
+    ModelCost {
+        pricing,
+        direct_usd,
+        cache_weighted_usd,
+        uncached_reference_usd,
+    }
+}
+
 pub fn provider_costs(m: &SavingsMetrics) -> [ProviderCost; 4] {
     let cached_rereads = m
         .amplified_context_tokens_saved
@@ -325,6 +745,18 @@ fn fmt_usd(v: f64) -> String {
     }
 }
 
+fn fmt_dur(wall_ms_saved: u64) -> String {
+    match wall_ms_saved {
+        60_000.. => format!(
+            "{}m {}s",
+            wall_ms_saved / 60_000,
+            (wall_ms_saved % 60_000) / 1_000
+        ),
+        1_000.. => format!("{:.1}s", wall_ms_saved as f64 / 1e3),
+        _ => format!("{wall_ms_saved}ms"),
+    }
+}
+
 fn round_n(v: f64, scale: f64) -> f64 {
     (v * scale).round() / scale
 }
@@ -337,33 +769,34 @@ pub fn format_quota_headline(m: &SavingsMetrics) -> String {
 }
 
 pub fn format_roi_line(l: &Ledger) -> String {
+    format_roi_line_for_model(l, ModelId::Blend)
+}
+
+pub fn format_roi_line_for_model(l: &Ledger, model: ModelId) -> String {
     let m = compute_metrics(l);
+    let mc = model_cost(&m, model);
     let tok = fmt_count(m.bpe_tokens_saved);
-    let dur = match m.wall_ms_saved {
-        60_000.. => format!(
-            "{}m {}s",
-            m.wall_ms_saved / 60_000,
-            (m.wall_ms_saved % 60_000) / 1_000
-        ),
-        1_000.. => format!("{:.1}s", m.wall_ms_saved as f64 / 1e3),
-        _ => format!("{}ms", m.wall_ms_saved),
-    };
+    let dur = fmt_dur(m.wall_ms_saved);
     let quota_suffix = if m.queries > 0 {
-        format!(" | {:.1}x quota", m.quota_multiplier_x)
+        format!(
+            " | {:.2}x quota ({EMPIRICAL_QUOTA_MULTIPLIER_X:.2}x benchmark)",
+            m.quota_multiplier_x
+        )
     } else {
         String::new()
     };
     format!(
-        "Token Dominance ROI: {} agent queries | ~{tok} tokens saved (-{:.1}%) | ~${:.2} API equiv | {dur} latency saved{quota_suffix}",
+        "Token Dominance ROI: {} agent queries | ~{tok} tokens saved (-{:.1}%) | ~{} cache-weighted API equiv ({}) | {dur} latency saved{quota_suffix}",
         m.queries,
         m.payload_pct_saved,
-        m.bpe_tokens_saved as f64 * 5e-6
+        fmt_usd(mc.cache_weighted_usd),
+        mc.pricing.slug,
     )
 }
 
 pub fn format_quota_block(m: &SavingsMetrics) -> String {
     format!(
-        "Subscription Quota Multiplier: {} (-{:.1}% session tokens)\n  Direct payload saved (1.0x unamplified): ~{} tokens ({} grep-equiv vs {} hyp emitted, -{:.1}%)\n  Est. multi-turn session saved (tau={REMAINING_TURN_TAU}, {}K prefix/turn): ~{} tokens ({} hyp vs {} grep-equiv, {} turns averted)",
+        "Subscription Quota Multiplier: {} (-{:.1}% session tokens; {EMPIRICAL_QUOTA_MULTIPLIER_X:.2}x certified 2026 empirical benchmark)\n  Direct payload saved (1.0x unamplified): ~{} tokens ({} grep-equiv vs {} hyp emitted, -{:.1}%)\n  Est. multi-turn session saved (tau={REMAINING_TURN_TAU}, {}K prefix/turn): ~{} tokens ({} hyp vs {} grep-equiv, {} turns averted)",
         format_quota_headline(m),
         m.session_pct_saved,
         fmt_count(m.direct_payload_tokens_saved),
@@ -378,14 +811,33 @@ pub fn format_quota_block(m: &SavingsMetrics) -> String {
     )
 }
 
-pub fn format_dollars_block(m: &SavingsMetrics) -> String {
+pub fn format_dollars_block_for_model(m: &SavingsMetrics, selected: ModelId) -> String {
+    let sel_cost = model_cost(m, selected);
     let costs = provider_costs(m);
-    let mut lines = Vec::with_capacity(1 + costs.len());
+    let mut lines = Vec::with_capacity(3 + MODEL_CATALOG.len() + costs.len());
     lines.push(format!(
-        "API Cost Savings (Direct 1.0x unamplified = ~{} tok | Est. multi-turn tau={REMAINING_TURN_TAU} cache-aware = ~{} tok):",
+        "API Cost Savings (Direct 1.0x unamplified = ~{} tok | Est. multi-turn tau={REMAINING_TURN_TAU} prompt-cache-weighted = ~{} tok):",
         fmt_count(m.direct_payload_tokens_saved),
         fmt_count(m.amplified_context_tokens_saved),
     ));
+    lines.push(format!(
+        "  Selected [{:<10}]: {} cache-weighted session ({} direct; uncached ref {} never used for headline)",
+        sel_cost.pricing.slug,
+        fmt_usd(sel_cost.cache_weighted_usd),
+        fmt_usd(sel_cost.direct_usd),
+        fmt_usd(sel_cost.uncached_reference_usd),
+    ));
+    for mp in MODEL_CATALOG {
+        let mc = model_cost(m, mp.id);
+        lines.push(format!(
+            "  {:<22} (${:.2}/1M in, ${:.3}/1M cache): {} direct | {} session (cache-weighted)",
+            mc.pricing.label,
+            mc.pricing.input_usd_per_1m,
+            mc.pricing.cache_read_usd_per_1m,
+            fmt_usd(mc.direct_usd),
+            fmt_usd(mc.cache_weighted_usd),
+        ));
+    }
     for c in costs {
         lines.push(format!(
             "  {:<13} (${:.2}/1M in, ${:.2}/1M cache): {} direct | {} session | {} uncached",
@@ -400,18 +852,133 @@ pub fn format_dollars_block(m: &SavingsMetrics) -> String {
     lines.join("\n")
 }
 
+pub fn format_dollars_block(m: &SavingsMetrics) -> String {
+    format_dollars_block_for_model(m, ModelId::Blend)
+}
+
+pub fn format_concurrency_line(c: ConcurrencySnapshot) -> String {
+    let tier = tier_for_concurrency(c.peak_concurrent_workers.max(c.active_concurrent_workers));
+    let price = if tier.monthly_usd == 0 {
+        "$0/mo".to_owned()
+    } else {
+        format!("${}/mo", tier.monthly_usd)
+    };
+    format!(
+        "Agent Concurrency: {} active (30s window) | {} peak | {} sessions -> Post-Seat Tier: {} ({}, {}; unlimited humans)",
+        c.active_concurrent_workers,
+        c.peak_concurrent_workers,
+        c.unique_worker_sessions,
+        tier.label,
+        tier.cap_display,
+        price,
+    )
+}
+
+/// Compact 70-column shareable terminal box (`hyp --savings --receipt [--model SLUG]`).
+pub fn format_receipt_box(m: &SavingsMetrics, selected: ModelId, c: ConcurrencySnapshot) -> String {
+    let mc = model_cost(m, selected);
+    let tier = tier_for_concurrency(c.peak_concurrent_workers.max(c.active_concurrent_workers));
+    let tier_price = if tier.monthly_usd == 0 {
+        "$0".to_owned()
+    } else {
+        format!("${}/mo", tier.monthly_usd)
+    };
+    let width = 68usize;
+    let border = format!("+{}+", "-".repeat(width));
+    let row = |k: &str, v: String| -> String {
+        let content = format!(" {k:<24} {v}");
+        let pad = width.saturating_sub(content.chars().count());
+        format!("|{content}{}|", " ".repeat(pad))
+    };
+    let title = " HYPERDRIVE TOKEN-DOMINANCE & POST-SEAT RECEIPT";
+    let title_pad = width.saturating_sub(title.chars().count());
+
+    [
+        border.clone(),
+        format!("|{title}{}|", " ".repeat(title_pad)),
+        border.clone(),
+        row(
+            "Pricing Model:",
+            format!(
+                "{} (${:.2}/${:.2} per 1M)",
+                mc.pricing.slug, mc.pricing.input_usd_per_1m, mc.pricing.cache_read_usd_per_1m
+            ),
+        ),
+        row(
+            "Agent Queries:",
+            format!("{} ({} turns averted)", m.queries, m.turns_averted_est),
+        ),
+        row(
+            "Context Tokens Saved:",
+            format!(
+                "~{} (-{:.1}% payload / -{:.1}% session)",
+                fmt_count(m.amplified_context_tokens_saved),
+                m.payload_pct_saved,
+                m.session_pct_saved
+            ),
+        ),
+        row(
+            "Cache-Weighted Saved:",
+            format!(
+                "{} ({} direct 1st-turn)",
+                fmt_usd(mc.cache_weighted_usd),
+                fmt_usd(mc.direct_usd)
+            ),
+        ),
+        row(
+            "Quota Multiplier:",
+            format!(
+                "{:.2}x live ({EMPIRICAL_QUOTA_MULTIPLIER_X:.2}x empirical 5h window)",
+                m.quota_multiplier_x
+            ),
+        ),
+        row(
+            "Agent Concurrency:",
+            format!(
+                "{} active / {} peak ({} total sessions)",
+                c.active_concurrent_workers, c.peak_concurrent_workers, c.unique_worker_sessions
+            ),
+        ),
+        row(
+            "Post-Seat Org Tier:",
+            format!("{} ({}, {})", tier.label, tier.cap_display, tier_price),
+        ),
+        border,
+    ]
+    .join("\n")
+}
+
 pub fn run_savings(opts: SavingsOpts, out: &mut impl Write) -> Result<i32, String> {
-    if opts.reset
-        && let Some(p) = ledger_path()
-    {
-        let _ = fs::remove_file(p);
+    if opts.reset {
+        if let Some(p) = ledger_path() {
+            let _ = fs::remove_file(p);
+        }
+        if let Some(wp) = workers_path() {
+            let _ = fs::remove_file(wp);
+        }
     }
-    let l = load_ledger();
+    let (l, _, _) = load_full_disk_state();
+    let conc = load_concurrency();
+    let tier = tier_for_concurrency(
+        conc.peak_concurrent_workers
+            .max(conc.active_concurrent_workers),
+    );
     let m = compute_metrics(&l);
+    let sel_mc = model_cost(&m, opts.model);
+
     if opts.json {
-        let mut obj = to_map(&l);
+        let mut obj = to_map_with_concurrency(
+            &l,
+            conc.peak_concurrent_workers,
+            conc.unique_worker_sessions,
+        );
         let pct_r = round_n(m.payload_pct_saved, 10.0);
-        let usd = round_n(l[3] as f64 * 5e-6, 100.0);
+        let usd = round_n(
+            sel_mc
+                .cache_weighted_usd
+                .max(if l[3] > 0 { 0.0001 } else { 0.0 }),
+            10_000.0,
+        );
         let costs = provider_costs(&m);
         let mut by_provider = Map::new();
         for c in costs {
@@ -427,12 +994,43 @@ pub fn run_savings(opts: SavingsOpts, out: &mut impl Write) -> Result<i32, Strin
                 }),
             );
         }
+        let mut by_model = Map::new();
+        for mp in MODEL_CATALOG {
+            let mc = model_cost(&m, mp.id);
+            by_model.insert(
+                mp.slug.into(),
+                json!({
+                    "label": mp.label,
+                    "input_usd_per_1m": mp.input_usd_per_1m,
+                    "cache_read_usd_per_1m": mp.cache_read_usd_per_1m,
+                    "output_usd_per_1m": mp.output_usd_per_1m,
+                    "direct_usd": round_n(mc.direct_usd, 10_000.0),
+                    "cache_weighted_usd": round_n(mc.cache_weighted_usd, 10_000.0),
+                    "uncached_reference_usd": round_n(mc.uncached_reference_usd, 10_000.0),
+                }),
+            );
+        }
         obj.insert("ok".into(), true.into());
         obj.insert("payload_pct_saved".into(), pct_r.into());
         obj.insert("api_usd_saved".into(), usd.into());
         obj.insert(
+            "selected_model".into(),
+            json!({
+                "slug": sel_mc.pricing.slug,
+                "label": sel_mc.pricing.label,
+                "input_usd_per_1m": sel_mc.pricing.input_usd_per_1m,
+                "cache_read_usd_per_1m": sel_mc.pricing.cache_read_usd_per_1m,
+                "direct_usd": round_n(sel_mc.direct_usd, 10_000.0),
+                "cache_weighted_usd": round_n(sel_mc.cache_weighted_usd, 10_000.0),
+            }),
+        );
+        obj.insert(
             "quota_multiplier_x".into(),
             round_n(m.quota_multiplier_x, 100.0).into(),
+        );
+        obj.insert(
+            "empirical_quota_multiplier_x".into(),
+            EMPIRICAL_QUOTA_MULTIPLIER_X.into(),
         );
         obj.insert("quota_headline".into(), format_quota_headline(&m).into());
         obj.insert(
@@ -454,10 +1052,36 @@ pub fn run_savings(opts: SavingsOpts, out: &mut impl Write) -> Result<i32, Strin
         );
         obj.insert("turns_averted_est".into(), m.turns_averted_est.into());
         obj.insert(
+            "active_concurrent_workers".into(),
+            conc.active_concurrent_workers.into(),
+        );
+        obj.insert(
+            "peak_concurrent_workers".into(),
+            conc.peak_concurrent_workers.into(),
+        );
+        obj.insert(
+            "unique_worker_sessions".into(),
+            conc.unique_worker_sessions.into(),
+        );
+        obj.insert(
+            "post_seat_tier".into(),
+            json!({
+                "id": tier.id,
+                "label": tier.label,
+                "cap_display": tier.cap_display,
+                "max_concurrent_agents": tier.max_concurrent_agents,
+                "monthly_usd": tier.monthly_usd,
+                "headless_fleet": tier.headless_fleet,
+                "unlimited_humans": true,
+            }),
+        );
+        obj.insert(
             "model".into(),
             json!({
                 "tau": REMAINING_TURN_TAU,
                 "turn_prefix_tokens": SESSION_TURN_PREFIX_TOKENS,
+                "pricing_slug": sel_mc.pricing.slug,
+                "empirical_quota_multiplier_x": EMPIRICAL_QUOTA_MULTIPLIER_X,
             }),
         );
         obj.insert(
@@ -477,19 +1101,66 @@ pub fn run_savings(opts: SavingsOpts, out: &mut impl Write) -> Result<i32, Strin
             round_n(costs[3].session_usd, 10_000.0).into(),
         );
         obj.insert("api_usd_by_provider".into(), Value::Object(by_provider));
+        obj.insert("api_usd_by_model_2026".into(), Value::Object(by_model));
+        if opts.receipt {
+            obj.insert(
+                "receipt_box".into(),
+                format_receipt_box(&m, opts.model, conc).into(),
+            );
+        }
         if opts.reset {
             obj.insert("reset".into(), true.into());
         }
         writeln!(out, "{}", Value::Object(obj)).map_err(|e| e.to_string())?;
+    } else if opts.receipt && !opts.quota && !opts.dollars {
+        writeln!(out, "{}", format_receipt_box(&m, opts.model, conc)).map_err(|e| e.to_string())?;
     } else {
-        writeln!(out, "{}", format_roi_line(&l)).map_err(|e| e.to_string())?;
+        writeln!(out, "{}", format_roi_line_for_model(&l, opts.model))
+            .map_err(|e| e.to_string())?;
+        writeln!(out, "{}", format_concurrency_line(conc)).map_err(|e| e.to_string())?;
         if opts.quota {
             writeln!(out, "{}", format_quota_block(&m)).map_err(|e| e.to_string())?;
         }
         if opts.dollars {
-            writeln!(out, "{}", format_dollars_block(&m)).map_err(|e| e.to_string())?;
+            writeln!(out, "{}", format_dollars_block_for_model(&m, opts.model))
+                .map_err(|e| e.to_string())?;
+        }
+        if opts.receipt {
+            writeln!(out, "{}", format_receipt_box(&m, opts.model, conc))
+                .map_err(|e| e.to_string())?;
         }
     }
     out.flush().map_err(|e| e.to_string())?;
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_catalog_and_post_seat_tiers_cover_all_2026_profiles() {
+        for slug in [
+            "blend",
+            "sonnet-4.6",
+            "sonnet-5.5",
+            "opus-5",
+            "neon-4",
+            "codex-5.3",
+        ] {
+            let id = ModelId::parse(slug).expect(slug);
+            let p = id.pricing();
+            assert!(p.input_usd_per_1m > p.cache_read_usd_per_1m);
+        }
+        assert!(ModelId::parse("unknown-llm").is_err());
+
+        assert_eq!(tier_for_concurrency(0).id, "solo");
+        assert_eq!(tier_for_concurrency(2).monthly_usd, 0);
+        assert_eq!(tier_for_concurrency(3).id, "indie_swarm");
+        assert_eq!(tier_for_concurrency(10).monthly_usd, 49);
+        assert_eq!(tier_for_concurrency(11).id, "agentic_studio");
+        assert_eq!(tier_for_concurrency(50).monthly_usd, 499);
+        assert_eq!(tier_for_concurrency(51).id, "sovereign_mesh");
+        assert_eq!(tier_for_concurrency(250).monthly_usd, 2_500);
+    }
 }

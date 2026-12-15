@@ -93,7 +93,11 @@ fn all_agents_write_valid_configs_and_second_run_is_idempotent() {
     fs::write(&mcp, "#!/bin/sh\n").unwrap();
     let before_seed = snapshot(&home.0).len();
 
-    let first = summary(&setup(&home.0, Some(&mcp), &["--agents", "--all", "--json"]));
+    let first = summary(&setup(
+        &home.0,
+        Some(&mcp),
+        &["--agents", "--all", "--json"],
+    ));
     let results = first["results"].as_array().unwrap();
     assert_eq!(results.len(), 27);
     assert_eq!(first["configured_agents_count"], 27);
@@ -109,7 +113,11 @@ fn all_agents_write_valid_configs_and_second_run_is_idempotent() {
             continue;
         }
         let text = String::from_utf8(bytes.clone()).unwrap();
-        assert!(text.contains(&mcp_text) || path.extension().is_some_and(|e| e == "ts"), "{}", path.display());
+        assert!(
+            text.contains(&mcp_text) || path.extension().is_some_and(|e| e == "ts"),
+            "{}",
+            path.display()
+        );
         match path.extension().and_then(|e| e.to_str()) {
             Some("json") | Some("jsonc") => {
                 serde_json::from_str::<Value>(&text)
@@ -154,7 +162,10 @@ fn all_agents_write_valid_configs_and_second_run_is_idempotent() {
 
     // Detection only: with every agent configured above, each one is detected now.
     let third = summary(&setup(&home.0, Some(&mcp), &["--json"]));
-    assert!(third["configured_agents_count"].as_u64().unwrap() >= 20, "{third}");
+    assert!(
+        third["configured_agents_count"].as_u64().unwrap() >= 20,
+        "{third}"
+    );
     // One agent by slug.
     let one = summary(&setup(&home.0, Some(&mcp), &["--agent", "codex", "--json"]));
     let picked: Vec<&Value> = one["results"]

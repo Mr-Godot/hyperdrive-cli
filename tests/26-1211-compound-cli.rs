@@ -168,9 +168,7 @@ fn compound_batch_reuses_single_helper_socket_across_all_clauses() {
                         .unwrap();
                     let mut writer = stream.try_clone().unwrap();
                     let mut reader = BufReader::new(stream);
-                    let mut line = String::new();
-                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                        let req: Value = serde_json::from_str(line.trim()).unwrap();
+                    while let Ok(Some((bin_op, req))) = hd::wire::mock_read_request(&mut reader) {
                         let id = req["id"].clone();
                         let op = req["op"].as_str().unwrap_or("");
                         let reply = match op {
@@ -220,9 +218,7 @@ fn compound_batch_reuses_single_helper_socket_across_all_clauses() {
                             }
                             other => panic!("unexpected mock op: {other}"),
                         };
-                        writeln!(writer, "{reply}").unwrap();
-                        writer.flush().unwrap();
-                        line.clear();
+                        hd::wire::mock_write_reply(&mut writer, bin_op, &reply).unwrap();
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {

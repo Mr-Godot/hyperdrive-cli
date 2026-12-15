@@ -103,9 +103,12 @@ impl HelperClient {
         let id = self.next_id;
         self.next_id += 1;
 
-        let buf = encode_request_with_id(id, payload)?;
-        let line = match self.transport.exchange(&buf) {
-            Ok(line) => line,
+        let buf = match crate::wire::client_wire_mode() {
+            crate::wire::WireMode::Binary => crate::wire::encode_binary_request(id, payload)?,
+            crate::wire::WireMode::Jsonl => encode_request_with_id(id, payload)?,
+        };
+        let frame = match self.transport.exchange(&buf) {
+            Ok(frame) => frame,
             Err(first_err) if id > 1 => {
                 // Reconnect once if a long-lived client socket (e.g. hyperdrive-mcp) dropped
                 // between calls due to daemon restart or idle timeout.
@@ -115,7 +118,7 @@ impl HelperClient {
             }
             Err(err) => return Err(err),
         };
-        serde_json::from_slice(&line).map_err(|e| format!("malformed helper reply: {e}"))
+        crate::wire::decode_any_reply(&frame)
     }
 
     /// Ensures the hidden complement index is leased and waits briefly if still building on first use.
@@ -198,7 +201,7 @@ pub fn doctor_report(prog: &str) -> (String, bool) {
 #[cfg(unix)]
 mod platform {
     use super::*;
-    use std::io::{BufRead, BufReader};
+    use std::io::BufReader;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::os::unix::net::UnixStream;
@@ -232,15 +235,7 @@ mod platform {
                 .write_all(req_bytes)
                 .and_then(|()| self.writer.flush())
                 .map_err(|e| format!("helper write failed: {e}"))?;
-            let mut line = Vec::with_capacity(4096);
-            let n = self
-                .reader
-                .read_until(b'\n', &mut line)
-                .map_err(|e| format!("helper read failed: {e}"))?;
-            if n == 0 {
-                return Err("helper closed connection".into());
-            }
-            Ok(line)
+            crate::wire::read_reply_frame(&mut self.reader)
         }
     }
 
@@ -1029,11 +1024,27 @@ mod platform {
             }
             let mut scratch = vec![0u8; 16 * 1024];
             loop {
-                if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                if self.buf.first() == Some(&crate::wire::WIRE_MAGIC[0]) {
+                    if self.buf.len() >= crate::wire::HEADER_LEN {
+                        if self.buf[0..4] != crate::wire::WIRE_MAGIC {
+                            return Err("malformed helper binary frame magic".into());
+                        }
+                        let payload_len =
+                            u32::from_le_bytes(self.buf[6..10].try_into().unwrap()) as usize;
+                        if payload_len > MAX_REPLY_BYTES {
+                            return Err("helper reply exceeded maximum size".into());
+                        }
+                        let total = crate::wire::HEADER_LEN + payload_len;
+                        if self.buf.len() >= total {
+                            let frame: Vec<u8> = self.buf.drain(..total).collect();
+                            return Ok(frame);
+                        }
+                    }
+                } else if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
                     let line: Vec<u8> = self.buf.drain(..=pos).collect();
                     return Ok(line);
                 }
-                if self.buf.len() > MAX_REPLY_BYTES {
+                if self.buf.len() > MAX_REPLY_BYTES + crate::wire::HEADER_LEN {
                     return Err("helper reply exceeded maximum size".into());
                 }
                 let n = pipe_transfer(&self.file, &mut scratch, false, deadline)
@@ -1526,7 +1537,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn request_ref_and_wait_for_base_retry_over_unix_socket() {
-        use std::io::{BufRead, BufReader};
+        use std::io::BufReader;
         use std::os::unix::net::UnixListener;
 
         let dir = std::env::temp_dir().join(format!("hd-client-ref-{}", std::process::id()));
@@ -1543,9 +1554,9 @@ mod tests {
             let mut writer = stream;
             let mut seen_ids = Vec::new();
             for step in 0..3 {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let req: Value = serde_json::from_str(&line).unwrap();
+                let (bin_op, req) = crate::wire::mock_read_request(&mut reader)
+                    .unwrap()
+                    .unwrap();
                 let id = req["id"].as_u64().unwrap();
                 seen_ids.push(id);
                 let reply = match step {
@@ -1555,8 +1566,7 @@ mod tests {
                     }
                     _ => json!({"id": id, "ok": true, "coverage": "complete", "op": req["op"]}),
                 };
-                writeln!(writer, "{reply}").unwrap();
-                writer.flush().unwrap();
+                crate::wire::mock_write_reply(&mut writer, bin_op, &reply).unwrap();
             }
             seen_ids
         });
@@ -1581,7 +1591,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn request_waiting_for_base_polls_agent_compact_building_and_respects_no_wait() {
-        use std::io::{BufRead, BufReader};
+        use std::io::BufReader;
         use std::os::unix::net::UnixListener;
 
         let dir = std::env::temp_dir().join(format!("hd-client-agwait-{}", std::process::id()));
@@ -1595,9 +1605,9 @@ mod tests {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut writer = stream;
             for step in 0..3 {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let req: Value = serde_json::from_str(&line).unwrap();
+                let (bin_op, req) = crate::wire::mock_read_request(&mut reader)
+                    .unwrap()
+                    .unwrap();
                 let id = req["id"].as_u64().unwrap();
                 let reply = match step {
                     0 | 2 => json!({
@@ -1619,8 +1629,7 @@ mod tests {
                         "f": [["src/lib.rs", 1, ["1:pub fn ok() {}"]]]
                     }),
                 };
-                writeln!(writer, "{reply}").unwrap();
-                writer.flush().unwrap();
+                crate::wire::mock_write_reply(&mut writer, bin_op, &reply).unwrap();
             }
         });
 

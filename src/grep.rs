@@ -3781,7 +3781,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn helper_scope_falls_back_to_tier0_on_building_or_unverified_zero_reply() {
-        use std::io::{BufRead, BufReader, Write};
+        use std::io::BufReader;
         use std::os::unix::net::UnixListener;
 
         let dir = std::env::temp_dir().join(format!("hd-grep-unver-{}", std::process::id()));
@@ -3795,9 +3795,9 @@ mod tests {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut writer = stream;
             for step in 0..2 {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let req: Value = serde_json::from_str(&line).unwrap();
+                let (bin_op, req) = crate::wire::mock_read_request(&mut reader)
+                    .unwrap()
+                    .unwrap();
                 let id = req["id"].as_u64().unwrap();
                 let reply = if step == 0 {
                     json!({
@@ -3810,8 +3810,7 @@ mod tests {
                         "cov": "unavailable"
                     })
                 };
-                writeln!(writer, "{reply}").unwrap();
-                writer.flush().unwrap();
+                crate::wire::mock_write_reply(&mut writer, bin_op, &reply).unwrap();
             }
         });
 
