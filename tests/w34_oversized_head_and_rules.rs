@@ -393,16 +393,18 @@ fn w34_grok_turn1_only_card_and_claude_hook_upgrade_idempotently_from_w33() {
     let st: Value =
         serde_json::from_str(&fs::read_to_string(home.0.join(".claude/settings.json")).unwrap())
             .unwrap();
-    let ups = st["hooks"]["UserPromptSubmit"].as_array().unwrap();
-    assert_eq!(
-        ups.len(),
-        1,
-        "W34 must upgrade W33 hook in place without duplicating: {st}"
-    );
-    let cmd_str = ups[0]["hooks"][0]["command"].as_str().unwrap();
     assert!(
-        cmd_str.contains("put ALL symbols in 1 Turn-1 hyp g 'A|B|C|D' (no 2nd hyp g"),
-        "{cmd_str}"
+        st["hooks"].get("UserPromptSubmit").is_none(),
+        "W41 must prune legacy duplicate UserPromptSubmit echo hook on upgrade: {st}"
+    );
+    let pre = st["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(pre.len(), 1, "expected PreToolUse hook installed: {st}");
+    assert!(
+        pre[0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("--claude-hook"),
+        "{st}"
     );
 
     let second = run();

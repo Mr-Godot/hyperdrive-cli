@@ -24,6 +24,289 @@ pub fn format_bytes(bytes: u64) -> String {
     format!("{val:.1} {}", UNITS[unit])
 }
 
+/// Formats an integer with ASCII thousands separators (`1416933` -> `"1,416,933"`).
+pub fn format_commas(n: u64) -> String {
+    let s = n.to_string();
+    let len = s.len();
+    if len <= 3 {
+        return s;
+    }
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (idx, b) in s.bytes().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+/// Formats elapsed microseconds cleanly (`0.24 ms`, `14.2 ms`, `1.24 s`).
+pub fn format_elapsed_us(us: u64) -> String {
+    if us < 9_995 {
+        format!("{:.2} ms", us as f64 / 1_000.0)
+    } else if us < 999_950 {
+        format!("{:.1} ms", us as f64 / 1_000.0)
+    } else {
+        format!("{:.2} s", us as f64 / 1_000_000.0)
+    }
+}
+
+/// Unit label for the searched-item slot of the interactive TTY summary footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchedUnit {
+    Files,
+    Folders,
+    Entries,
+}
+
+impl SearchedUnit {
+    fn label(self, count: u64) -> &'static str {
+        match (self, count == 1) {
+            (Self::Files, true) => "file",
+            (Self::Files, false) => "files",
+            (Self::Folders, true) => "folder",
+            (Self::Folders, false) => "folders",
+            (Self::Entries, true) => "entry",
+            (Self::Entries, false) => "entries",
+        }
+    }
+}
+
+/// Result-count clause for the interactive TTY summary footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultSummary {
+    Exact(u64),
+    ShowingOf { shown: u64, total: u64 },
+    ShowingFirstMore { shown: u64 },
+}
+
+/// Formats the interactive human TTY result and speed footer:
+/// `(N results, X <unit> searched, time)` or truncation variants when more results exist.
+pub fn format_tty_footer(
+    results: ResultSummary,
+    searched: Option<u64>,
+    unit: SearchedUnit,
+    took_us: u64,
+) -> String {
+    let result_part = match results {
+        ResultSummary::Exact(1) => "1 result".to_owned(),
+        ResultSummary::Exact(n) => format!("{} results", format_commas(n)),
+        ResultSummary::ShowingOf { shown, total } => {
+            let noun = if total == 1 { "result" } else { "results" };
+            format!(
+                "showing {} of {} {noun}",
+                format_commas(shown),
+                format_commas(total)
+            )
+        }
+        ResultSummary::ShowingFirstMore { shown: 0 } => "0 results, more available".to_owned(),
+        ResultSummary::ShowingFirstMore { shown: 1 } => {
+            "showing first 1 result, more available".to_owned()
+        }
+        ResultSummary::ShowingFirstMore { shown } => {
+            format!(
+                "showing first {} results, more available",
+                format_commas(shown)
+            )
+        }
+    };
+    let elapsed = format_elapsed_us(took_us);
+    match searched {
+        Some(count) => format!(
+            "({result_part}, {} {} searched, {elapsed})",
+            format_commas(count),
+            unit.label(count)
+        ),
+        None => format!("({result_part}, {elapsed})"),
+    }
+}
+
+/// Whether ANSI dim styling should be applied to the interactive TTY footer.
+/// Respects `--color=never` and the standard `NO_COLOR` environment variable.
+pub fn tty_color_enabled(color_never: bool) -> bool {
+    tty_color_enabled_with(color_never, std::env::var_os("NO_COLOR").as_deref())
+}
+
+pub(crate) fn tty_color_enabled_with(
+    color_never: bool,
+    no_color: Option<&std::ffi::OsStr>,
+) -> bool {
+    if color_never {
+        return false;
+    }
+    no_color.is_none_or(std::ffi::OsStr::is_empty)
+}
+
+/// Writes the interactive TTY summary footer to `out`, dimmed with ANSI SGR 2 when `use_color`.
+pub fn write_tty_footer(out: &mut impl Write, footer: &str, use_color: bool) -> io::Result<()> {
+    if use_color {
+        writeln!(out, "\x1b[2m{footer}\x1b[0m")?;
+    } else {
+        writeln!(out, "{footer}")?;
+    }
+    out.flush()
+}
+
+/// Derives `ResultSummary` for a `find` or `recent` reply.
+pub fn find_result_summary(reply: &Value, shown_hits: u64, shown_deleted: u64) -> ResultSummary {
+    let shown = shown_hits.saturating_add(shown_deleted);
+    let truncated = reply["truncated"].as_bool().unwrap_or(false);
+    let total = reply["total"].as_u64();
+    let is_lower_bound = reply["total_is_lower_bound"].as_bool().unwrap_or(false);
+    if !truncated {
+        ResultSummary::Exact(shown)
+    } else if let Some(total_hits) = total
+        && !is_lower_bound
+        && total_hits > shown_hits
+    {
+        ResultSummary::ShowingOf {
+            shown,
+            total: total_hits.saturating_add(shown_deleted),
+        }
+    } else {
+        ResultSummary::ShowingFirstMore { shown }
+    }
+}
+
+/// Running interactive TTY footer totals for `hyp g` across scopes.
+pub struct GrepTtySummary {
+    shown_matches: u64,
+    total_matches: u64,
+    scope_files: u64,
+    has_scope_files: bool,
+    took_us: u64,
+    truncated: bool,
+    all_scan_complete: bool,
+}
+
+impl GrepTtySummary {
+    pub fn new() -> Self {
+        Self {
+            shown_matches: 0,
+            total_matches: 0,
+            scope_files: 0,
+            has_scope_files: false,
+            took_us: 0,
+            truncated: false,
+            all_scan_complete: true,
+        }
+    }
+
+    pub fn add(&mut self, reply: &Value) {
+        let shown_in_reply: u64 = reply["files"].as_array().map_or(0, |files| {
+            files
+                .iter()
+                .map(|f| f["matches"].as_array().map_or(0, Vec::len) as u64)
+                .sum()
+        });
+        let reply_total = reply["total_matches"].as_u64().unwrap_or(shown_in_reply);
+        let reply_truncated =
+            reply["truncated"].as_bool().unwrap_or(false) || reply_total > shown_in_reply;
+        let reply_complete = reply["scan_complete"].as_bool().unwrap_or(true);
+
+        self.shown_matches = self.shown_matches.saturating_add(shown_in_reply);
+        self.total_matches = self.total_matches.saturating_add(reply_total);
+        self.truncated |= reply_truncated;
+        self.all_scan_complete &= reply_complete;
+        self.took_us = self
+            .took_us
+            .saturating_add(reply["took_us"].as_u64().unwrap_or(0));
+
+        let scope_files = reply["scope_files"].as_u64().or_else(|| {
+            let scanned = reply["scanned"].as_u64();
+            let candidates = reply["candidates"].as_u64();
+            let pruned = reply["trigram_pruned"].as_u64().unwrap_or(0);
+            if scanned.is_some() || candidates.is_some() || pruned > 0 {
+                Some(
+                    candidates
+                        .unwrap_or(0)
+                        .max(scanned.unwrap_or(0))
+                        .saturating_add(pruned),
+                )
+            } else {
+                None
+            }
+        });
+        if let Some(files) = scope_files {
+            self.scope_files = self.scope_files.saturating_add(files);
+            self.has_scope_files = true;
+        }
+    }
+
+    pub fn format_footer(&self, fallback_us: u64) -> String {
+        let summary = if !self.truncated {
+            ResultSummary::Exact(self.shown_matches)
+        } else if self.all_scan_complete && self.total_matches > self.shown_matches {
+            ResultSummary::ShowingOf {
+                shown: self.shown_matches,
+                total: self.total_matches,
+            }
+        } else {
+            ResultSummary::ShowingFirstMore {
+                shown: self.shown_matches,
+            }
+        };
+        let searched = self.has_scope_files.then_some(self.scope_files);
+        let took_us = if self.took_us > 0 {
+            self.took_us
+        } else {
+            fallback_us
+        };
+        format_tty_footer(summary, searched, SearchedUnit::Files, took_us)
+    }
+}
+
+impl Default for GrepTtySummary {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Formats the interactive TTY summary footer for `hyp sizes`.
+pub fn format_sizes_tty_footer(
+    replies: &[Value],
+    subdirs: Option<&SizesSubdirBreakdown>,
+    fallback_us: u64,
+) -> String {
+    let mut primary_ok = 0u64;
+    let mut entries_searched = 0u64;
+    let mut reply_us = 0u64;
+    for r in replies {
+        reply_us = reply_us.saturating_add(r["took_us"].as_u64().unwrap_or(0));
+        for f in r["folders"].as_array().into_iter().flatten() {
+            if f.get("error").is_none() {
+                primary_ok = primary_ok.saturating_add(1);
+                let files = f["files"].as_u64().unwrap_or(0);
+                let dirs = f["folders"].as_u64().unwrap_or(0);
+                entries_searched = entries_searched.saturating_add(files).saturating_add(dirs);
+            }
+        }
+    }
+    let subdirs_active = subdirs.filter(|s| !s.folders.is_empty());
+    let summary = match subdirs_active {
+        Some(bd) => {
+            let shown = primary_ok.saturating_add(bd.folders.len() as u64);
+            if bd.total_subdirs > bd.folders.len() {
+                ResultSummary::ShowingOf {
+                    shown,
+                    total: primary_ok.saturating_add(bd.total_subdirs as u64),
+                }
+            } else {
+                ResultSummary::Exact(shown)
+            }
+        }
+        None => ResultSummary::Exact(primary_ok),
+    };
+    let took_us = if reply_us > 0 { reply_us } else { fallback_us };
+    format_tty_footer(
+        summary,
+        Some(entries_searched),
+        SearchedUnit::Entries,
+        took_us,
+    )
+}
+
 pub fn format_relative_age(mtime: Option<i64>, now: i64) -> String {
     let Some(ts) = mtime else {
         return "-".into();
@@ -1124,5 +1407,207 @@ mod agent_tests {
             ]
         })];
         assert_eq!(compute_subdirs_excluded(&overlap, &complete), None);
+    }
+
+    #[test]
+    fn tty_footer_formats_counts_units_truncation_and_time() {
+        assert_eq!(format_commas(0), "0");
+        assert_eq!(format_commas(999), "999");
+        assert_eq!(format_commas(1_000), "1,000");
+        assert_eq!(format_commas(50_189), "50,189");
+        assert_eq!(format_commas(1_416_933), "1,416,933");
+
+        assert_eq!(format_elapsed_us(240), "0.24 ms");
+        assert_eq!(format_elapsed_us(1_420), "1.42 ms");
+        assert_eq!(format_elapsed_us(9_994), "9.99 ms");
+        assert_eq!(format_elapsed_us(9_995), "10.0 ms");
+        assert_eq!(format_elapsed_us(14_200), "14.2 ms");
+        assert_eq!(format_elapsed_us(999_949), "999.9 ms");
+        assert_eq!(format_elapsed_us(999_950), "1.00 s");
+        assert_eq!(format_elapsed_us(1_240_000), "1.24 s");
+
+        assert_eq!(
+            format_tty_footer(
+                ResultSummary::Exact(0),
+                Some(1_416_933),
+                SearchedUnit::Entries,
+                240
+            ),
+            "(0 results, 1,416,933 entries searched, 0.24 ms)"
+        );
+        assert_eq!(
+            format_tty_footer(ResultSummary::Exact(1), Some(1), SearchedUnit::Files, 240),
+            "(1 result, 1 file searched, 0.24 ms)"
+        );
+        assert_eq!(
+            format_tty_footer(
+                ResultSummary::Exact(12),
+                Some(1_870),
+                SearchedUnit::Files,
+                1_420
+            ),
+            "(12 results, 1,870 files searched, 1.42 ms)"
+        );
+        assert_eq!(
+            format_tty_footer(ResultSummary::Exact(3), Some(1), SearchedUnit::Folders, 500),
+            "(3 results, 1 folder searched, 0.50 ms)"
+        );
+        assert_eq!(
+            format_tty_footer(
+                ResultSummary::Exact(3),
+                Some(42),
+                SearchedUnit::Folders,
+                500
+            ),
+            "(3 results, 42 folders searched, 0.50 ms)"
+        );
+        assert_eq!(
+            format_tty_footer(
+                ResultSummary::ShowingOf {
+                    shown: 50,
+                    total: 1_052
+                },
+                Some(50_189),
+                SearchedUnit::Files,
+                4_180
+            ),
+            "(showing 50 of 1,052 results, 50,189 files searched, 4.18 ms)"
+        );
+        assert_eq!(
+            format_tty_footer(
+                ResultSummary::ShowingFirstMore { shown: 200 },
+                Some(1_416_933),
+                SearchedUnit::Entries,
+                310
+            ),
+            "(showing first 200 results, more available, 1,416,933 entries searched, 0.31 ms)"
+        );
+        assert_eq!(
+            format_tty_footer(
+                ResultSummary::ShowingFirstMore { shown: 1 },
+                Some(1),
+                SearchedUnit::Entries,
+                100
+            ),
+            "(showing first 1 result, more available, 1 entry searched, 0.10 ms)"
+        );
+        assert_eq!(
+            format_tty_footer(
+                ResultSummary::ShowingFirstMore { shown: 0 },
+                Some(500),
+                SearchedUnit::Files,
+                12_300
+            ),
+            "(0 results, more available, 500 files searched, 12.3 ms)"
+        );
+        assert_eq!(
+            format_tty_footer(ResultSummary::Exact(2), None, SearchedUnit::Entries, 800),
+            "(2 results, 0.80 ms)"
+        );
+
+        assert!(tty_color_enabled_with(false, None));
+        assert!(tty_color_enabled_with(
+            false,
+            Some(std::ffi::OsStr::new(""))
+        ));
+        assert!(!tty_color_enabled_with(
+            false,
+            Some(std::ffi::OsStr::new("1"))
+        ));
+        assert!(!tty_color_enabled_with(true, None));
+
+        let mut colored = Vec::new();
+        write_tty_footer(&mut colored, "(1 result, 5 files searched, 0.10 ms)", true).unwrap();
+        assert_eq!(
+            String::from_utf8(colored).unwrap(),
+            "\x1b[2m(1 result, 5 files searched, 0.10 ms)\x1b[0m\n"
+        );
+        let mut plain = Vec::new();
+        write_tty_footer(&mut plain, "(1 result, 5 files searched, 0.10 ms)", false).unwrap();
+        assert_eq!(
+            String::from_utf8(plain).unwrap(),
+            "(1 result, 5 files searched, 0.10 ms)\n"
+        );
+    }
+
+    #[test]
+    fn find_and_sizes_footer_helpers_handle_exact_and_truncated() {
+        let exact = json!({"truncated": false, "total": 4});
+        assert_eq!(find_result_summary(&exact, 4, 0), ResultSummary::Exact(4));
+
+        let exact_trunc = json!({"truncated": true, "total": 1052, "total_is_lower_bound": false});
+        assert_eq!(
+            find_result_summary(&exact_trunc, 50, 0),
+            ResultSummary::ShowingOf {
+                shown: 50,
+                total: 1052
+            }
+        );
+
+        let lower_bound = json!({"truncated": true, "total": 200, "total_is_lower_bound": true});
+        assert_eq!(
+            find_result_summary(&lower_bound, 200, 0),
+            ResultSummary::ShowingFirstMore { shown: 200 }
+        );
+
+        let replies = vec![json!({
+            "took_us": 410,
+            "folders": [{"path": "/repo", "bytes": 4096, "files": 1200, "folders": 85}]
+        })];
+        assert_eq!(
+            format_sizes_tty_footer(&replies, None, 999),
+            "(1 result, 1,285 entries searched, 0.41 ms)"
+        );
+        let bd = SizesSubdirBreakdown {
+            depth: 1,
+            total_subdirs: 12,
+            folders: vec![
+                json!({"path": "/repo/a", "bytes": 2000, "files": 500, "folders": 20}),
+                json!({"path": "/repo/b", "bytes": 1000, "files": 300, "folders": 10}),
+            ],
+        };
+        assert_eq!(
+            format_sizes_tty_footer(&replies, Some(&bd), 999),
+            "(showing 3 of 13 results, 1,285 entries searched, 0.41 ms)"
+        );
+
+        // Trigram-pruned exact total + legacy fallback without `scope_files` + early stop.
+        let mut trigram = GrepTtySummary::new();
+        let matches: Vec<_> = (1..=50)
+            .map(|i| json!({"line": i, "col": 1, "text": format!("hit {i}")}))
+            .collect();
+        trigram.add(&json!({
+            "took_us": 4_180,
+            "candidates": 3,
+            "scanned": 3,
+            "trigram_pruned": 50_186,
+            "scan_complete": true,
+            "truncated": true,
+            "total_matches": 1_052,
+            "files": [{"path": "/repo/a.rs", "match_count": 50, "matches": matches}]
+        }));
+        assert_eq!(
+            trigram.format_footer(999),
+            "(showing 50 of 1,052 results, 50,189 files searched, 4.18 ms)"
+        );
+
+        let mut early = GrepTtySummary::new();
+        early.add(&json!({
+            "took_us": 14_200,
+            "candidates": 3,
+            "scanned": 3,
+            "trigram_pruned": 50_186,
+            "scan_complete": false,
+            "truncated": true,
+            "total_matches": 12,
+            "files": [{"path": "/repo/a.rs", "match_count": 2, "matches": [
+                {"line": 1, "col": 1, "text": "a"},
+                {"line": 2, "col": 1, "text": "b"}
+            ]}]
+        }));
+        assert_eq!(
+            early.format_footer(999),
+            "(showing first 2 results, more available, 50,189 files searched, 14.2 ms)"
+        );
     }
 }

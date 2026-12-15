@@ -8,11 +8,127 @@
 
 use crate::{EvalFormat, client, eval_cli_query_with_client, grep, savings};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::env;
+use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 const MAX_HOOK_STDIN_BYTES: usize = 512 * 1024;
+/// Minimum non-hidden workspace files before the hook intercepts `Grep`/`Glob` (`<= 8` files
+/// passes through `{}` so empty or greenfield workspaces pay 0 hook tokens).
+pub const DEFAULT_MIN_WORKSPACE_FILES: usize = 9;
+/// Hard ceiling on emitted hook text (`~450` tokens) to keep Turn-1 cache creation small (`#143`).
+pub const MAX_HOOK_CONTEXT_CHARS: usize = 1_800;
+const HOOK_GREP_TOKEN_BUDGET: &str = "420";
+const MAX_COUNT_WALK_DEPTH: usize = 6;
+const MAX_COUNT_WALK_DIRS: usize = 128;
+
+const SKIP_COUNT_DIRS: &[&str] = &[
+    "target",
+    "node_modules",
+    "__pycache__",
+    "dist",
+    "build",
+    "vendor",
+];
+
+fn is_broken_pipe_io(e: &io::Error) -> bool {
+    if e.kind() == io::ErrorKind::BrokenPipe {
+        return true;
+    }
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(32) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(e.raw_os_error(), Some(109 | 232)) {
+        return true;
+    }
+    false
+}
+
+fn min_workspace_files_from_env() -> usize {
+    env::var("HYP_CLAUDE_HOOK_MIN_FILES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MIN_WORKSPACE_FILES)
+}
+
+/// Fast `< 0.3 ms` bounded check: returns `true` as soon as `min_files` regular non-hidden files
+/// are found under `root`, short-circuiting immediately so huge repos touch only ~10 entries.
+pub fn dir_has_at_least_files(root: &Path, min_files: usize) -> bool {
+    if min_files == 0 {
+        return true;
+    }
+    let mut found = 0usize;
+    let mut dirs_visited = 0usize;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if dirs_visited >= MAX_COUNT_WALK_DIRS {
+            break;
+        }
+        dirs_visited += 1;
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with('.') {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_file() {
+                found += 1;
+                if found >= min_files {
+                    return true;
+                }
+            } else if ft.is_dir()
+                && depth < MAX_COUNT_WALK_DEPTH
+                && !SKIP_COUNT_DIRS
+                    .iter()
+                    .any(|s| name_str.eq_ignore_ascii_case(s))
+            {
+                stack.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    false
+}
+
+fn truncate_chars_clean(body: &str, max_chars: usize) -> Cow<'_, str> {
+    if body.chars().count() <= max_chars {
+        return Cow::Borrowed(body);
+    }
+    const SUFFIX: &str = "\n... (capped)";
+    let suffix_chars = SUFFIX.chars().count();
+    if max_chars <= suffix_chars {
+        let cut = body
+            .char_indices()
+            .nth(max_chars)
+            .map_or(body.len(), |(i, _)| i);
+        return Cow::Owned(body[..cut].to_owned());
+    }
+    let keep_chars = max_chars - suffix_chars;
+    let hard_byte = body
+        .char_indices()
+        .nth(keep_chars)
+        .map_or(body.len(), |(i, _)| i);
+    let slice = &body[..hard_byte];
+    let cut_byte = slice
+        .rfind('\n')
+        .filter(|&nl| nl >= hard_byte / 2)
+        .unwrap_or(hard_byte);
+    let mut out = String::with_capacity(cut_byte + SUFFIX.len());
+    out.push_str(body[..cut_byte].trim_end());
+    out.push_str(SUFFIX);
+    Cow::Owned(out)
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ClaudeHookMode {
@@ -174,7 +290,10 @@ fn build_grep_argv(input: &Map<String, Value>, with_regex: bool) -> Option<Vec<S
     let output_mode = input.get("output_mode").and_then(Value::as_str);
     match output_mode {
         Some("count") => argv.push("-c".to_owned()),
-        Some("content") | Some("files_with_matches") | None => {}
+        Some("content") | Some("files_with_matches") | None => {
+            argv.push("--token-budget".to_owned());
+            argv.push(HOOK_GREP_TOKEN_BUDGET.to_owned());
+        }
         Some(_) => return None,
     }
 
@@ -361,13 +480,12 @@ fn format_hook_reply(
 ) -> Value {
     let trimmed = toon_body.trim_end();
     let payload = if trimmed.is_empty() {
-        format!(
-            "[hyp X-Ray answered {tool_name} directly: 0 matches verified across scope (do NOT re-run {tool_name}/rg)]"
-        )
+        format!("[hyp {tool_name}: 0 matches]")
     } else {
-        format!(
-            "[hyp X-Ray answered {tool_name} directly (exact/eof=full; skip Read when full body shown; do NOT re-run {tool_name}/rg)]:\n{trimmed}"
-        )
+        let prefix = format!("[hyp {tool_name}]:\n");
+        let budget = MAX_HOOK_CONTEXT_CHARS.saturating_sub(prefix.chars().count());
+        let capped = truncate_chars_clean(trimmed, budget);
+        format!("{prefix}{capped}")
     };
 
     match mode {
@@ -441,13 +559,28 @@ pub fn eval_hook_json(opts: ClaudeHookOpts, stdin_bytes: &[u8]) -> Value {
 
     // If explicit `path` in `tool_input` does not exist directly nor as a unique workspace subdir,
     // pass through cleanly so Claude receives built-in path feedback without error noise.
-    if let Some(raw_p) = tool_input
+    let raw_path_opt = tool_input
         .get("path")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    if let Some(raw_p) = raw_path_opt
         && !crate::scope_exists_at(&cwd_buf, raw_p)
     {
+        return json!({});
+    }
+
+    // Skip empty, greenfield, or tiny workspaces (`<= 8` non-hidden files) so zero hook context
+    // or cache-creation overhead is added where built-in tools or direct reads suffice (`#143`, `#144`).
+    let min_files = min_workspace_files_from_env();
+    let explicit_dir = raw_path_opt
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir());
+    let has_enough_files = dir_has_at_least_files(&cwd_buf, min_files)
+        || explicit_dir
+            .as_deref()
+            .is_some_and(|p| dir_has_at_least_files(p, min_files));
+    if !has_enough_files {
         return json!({});
     }
 
@@ -513,16 +646,34 @@ pub fn run_claude_hook(opts: ClaudeHookOpts, out: &mut impl Write) -> Result<i32
     } else {
         eval_hook_json(opts, &buf)
     };
-    writeln!(out, "{reply}").map_err(|e| e.to_string())?;
-    out.flush().map_err(|e| e.to_string())?;
+    match writeln!(out, "{reply}") {
+        Ok(()) => {}
+        Err(e) if is_broken_pipe_io(&e) => return Ok(0),
+        Err(e) => return Err(e.to_string()),
+    }
+    match out.flush() {
+        Ok(()) => {}
+        Err(e) if is_broken_pipe_io(&e) => return Ok(0),
+        Err(e) => return Err(e.to_string()),
+    }
     Ok(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn seed_filler_files(dir: &Path, count: usize) {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        for idx in 0..count {
+            fs::write(
+                dir.join(format!("src/mod_{idx}.rs")),
+                format!("pub fn helper_{idx}() -> usize {{ {idx} }}\n"),
+            )
+            .unwrap();
+        }
+    }
 
     #[test]
     fn maps_grep_and_glob_inputs_and_passes_through_unsupported_cases() {
@@ -539,6 +690,8 @@ mod tests {
             vec![
                 "--grep",
                 "--regex",
+                "--token-budget",
+                HOOK_GREP_TOKEN_BUDGET,
                 "-i",
                 "-e",
                 "rs",
@@ -606,6 +759,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(dir.join("src")).unwrap();
+        seed_filler_files(&dir, DEFAULT_MIN_WORKSPACE_FILES);
         fs::write(
             dir.join("src/scanner.rs"),
             "pub const EXT4_SUPER_MAGIC: u16 = 0xef53;\npub fn run_single_pass() -> u32 { 42 }\n",
@@ -637,6 +791,11 @@ mod tests {
             reason.contains("0xef53") && reason.contains("run_single_pass"),
             "{reason}"
         );
+        assert!(
+            reason.chars().count() <= MAX_HOOK_CONTEXT_CHARS,
+            "reason exceeded cap: {}",
+            reason.chars().count()
+        );
 
         let bash_req = json!({
             "hook_event_name": "PreToolUse",
@@ -653,5 +812,78 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tiny_or_greenfield_workspace_passes_through_empty_json() {
+        let dir = env::temp_dir().join(format!(
+            "hd-claude-hook-tiny-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        for idx in 0..8 {
+            fs::write(
+                dir.join(format!("file_{idx}.rs")),
+                format!("pub const NEEDLE_TINY_{idx}: u32 = {idx};\n"),
+            )
+            .unwrap();
+        }
+        assert!(!dir_has_at_least_files(&dir, DEFAULT_MIN_WORKSPACE_FILES));
+
+        let req = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": dir.to_string_lossy(),
+            "tool_name": "Grep",
+            "tool_input": { "pattern": "NEEDLE_TINY_0" }
+        });
+        assert_eq!(
+            eval_hook_json(
+                ClaudeHookOpts::default(),
+                &serde_json::to_vec(&req).unwrap()
+            ),
+            json!({})
+        );
+
+        // Adding the 9th regular non-hidden file enables hook acceleration.
+        fs::write(dir.join("file_8.rs"), "pub const NEEDLE_TINY_8: u32 = 8;\n").unwrap();
+        assert!(dir_has_at_least_files(&dir, DEFAULT_MIN_WORKSPACE_FILES));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_hook_reply_caps_utf8_payload_at_max_chars() {
+        let huge: String = (0..250)
+            .map(|i| {
+                format!("src/mod_{i}.rs:{i}: pub fn café_{i}() -> &'static str {{ \"αβγδ\" }}\n")
+            })
+            .collect();
+        let orig = Map::new();
+        for mode in [
+            ClaudeHookMode::Deny,
+            ClaudeHookMode::Context,
+            ClaudeHookMode::Block,
+        ] {
+            let reply = format_hook_reply(mode, "Grep", &orig, &huge);
+            let txt = match mode {
+                ClaudeHookMode::Context => reply["hookSpecificOutput"]["additionalContext"]
+                    .as_str()
+                    .unwrap(),
+                _ => reply["hookSpecificOutput"]["permissionDecisionReason"]
+                    .as_str()
+                    .unwrap(),
+            };
+            assert!(
+                txt.chars().count() <= MAX_HOOK_CONTEXT_CHARS,
+                "mode={mode:?} len={}",
+                txt.chars().count()
+            );
+            assert!(txt.ends_with("... (capped)"), "missing suffix: {txt}");
+        }
     }
 }

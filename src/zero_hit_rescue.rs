@@ -371,8 +371,46 @@ pub(crate) fn rescue_scope(
         }
     }
 
+    let wants_stage_a = needs_case_rescue(opts);
+    let stage_b_conv = if opts.patterns.is_empty() {
+        opts.pattern.as_deref().and_then(convert_identifier_case)
+    } else {
+        None
+    };
+
+    // Fast combined negative check: when both Stage A (case-insensitive) and Stage B (camel/snake)
+    // would run for a single literal pattern, check both in ONE multi-pattern pass first. On a true
+    // 0-hit query this halves the full-tree scan count while preserving exact Stage A/B precedence
+    // whenever either branch matches.
+    let mut skip_a_and_b = false;
+    if wants_stage_a
+        && let Some((_, ref converted)) = stage_b_conv
+        && opts.mode == "literal"
+        && let Some(pat) = opts.pattern.as_deref()
+    {
+        let mut combined = opts.clone();
+        combined.agent = false;
+        combined.output = Output::Files;
+        combined.case = "insensitive";
+        combined.pattern = None;
+        combined.patterns = vec![pat.to_owned(), converted.clone()];
+        combined.auto_regex_literals.clear();
+        // `>= 16` allows the helper's ephemeral scoped parallel scanner to fire on chunk 0
+        // for 96..=2,048-file folders instead of stepping through serial 16/32/64 chunks.
+        combined.limit = Some(16);
+        combined.per_file = Some(1);
+        if let Some(probe_reply) =
+            run_probe(&combined, scope, client.as_deref_mut(), use_tier0, false)
+            && probe_reply["ok"].as_bool() != Some(false)
+            && !reply_has_matches(&probe_reply, false)
+            && probe_reply["total_matches"].as_u64().unwrap_or(0) == 0
+        {
+            skip_a_and_b = true;
+        }
+    }
+
     // Stage A: Case-folded rescue (`1..=20` matches).
-    if needs_case_rescue(opts) {
+    if !skip_a_and_b && wants_stage_a {
         let mut probe_opts = opts.clone();
         probe_opts.case = "insensitive";
         if let Some(mut probe_reply) =
@@ -394,10 +432,7 @@ pub(crate) fn rescue_scope(
     }
 
     // Stage B: `camelCase` <-> `snake_case` identifier rescue with `-i`.
-    if opts.patterns.is_empty()
-        && let Some(pat) = opts.pattern.as_deref()
-        && let Some((kind, converted)) = convert_identifier_case(pat)
-    {
+    if !skip_a_and_b && let Some((kind, converted)) = stage_b_conv {
         let mut probe_opts = opts.clone();
         probe_opts.case = "insensitive";
         probe_opts.pattern = Some(converted.clone());
@@ -420,6 +455,15 @@ pub(crate) fn rescue_scope(
 
     let mut hidden_probed_zero = false;
     // Stage C: Lightweight `-.` hidden-config count & redacted path/line-number probe.
+    // On small folders (`<= 4,096` candidates) or Tier 0, scan dotfiles directly via
+    // `tier0::search_hidden_only` so warm daemons neither re-scan all visible files nor spin up a
+    // hidden complement index on a zero-hit query.
+    let scope_candidates = reply[crate::epistemic_cert::INTERNAL_ACCT_KEY]["candidates"]
+        .as_u64()
+        .or_else(|| reply["candidates"].as_u64())
+        .or_else(|| reply[crate::epistemic_cert::INTERNAL_ACCT_KEY]["scanned"].as_u64())
+        .unwrap_or(0);
+    let stage_c_local_only = use_tier0 || (scope.is_dir() && scope_candidates <= 4_096);
     if !opts.hidden && !crate::path_contains_dot_component(scope) && !scope.is_file() {
         let mut probe_opts = opts.clone();
         probe_opts.hidden = true;
@@ -430,7 +474,7 @@ pub(crate) fn rescue_scope(
         probe_opts.only_matching = false;
         probe_opts.limit = Some(STAGE_C_MAX_FILES);
         probe_opts.per_file = Some(STAGE_C_PER_FILE);
-        if let Some(probe_reply) = run_probe(&probe_opts, scope, client, use_tier0, true) {
+        if let Some(probe_reply) = run_probe(&probe_opts, scope, client, stage_c_local_only, true) {
             let reply_base = reply["b"].as_str().map(Path::new).unwrap_or(scope);
             let (hidden_files, all_lines_shown) =
                 extract_hidden_files(&probe_reply, reply_base, scope);

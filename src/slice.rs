@@ -27,7 +27,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
 /// Maximum number of `<SPEC>` arguments accepted in one `hyp slice` invocation.
@@ -124,15 +124,51 @@ FLAGS:
   -j, --json             structured JSON output
   -a, --agent            compact JSON output (or TOON with --toon / HYP_AGENT_FORMAT=toon)
       --include-artifacts  allow #Symbol and basename resolution inside build folders
+      --include-secrets  bypass file and inline secret redaction for authorized audits (alias: --no-redact)
       --no-wait          do not wait for the first index build
   -h, --help             this help";
+
+fn is_broken_pipe_io(e: &io::Error) -> bool {
+    if e.kind() == io::ErrorKind::BrokenPipe {
+        return true;
+    }
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(32) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(e.raw_os_error(), Some(109 | 232)) {
+        return true;
+    }
+    false
+}
+
+fn write_bytes_checked(out: &mut impl Write, bytes: &[u8]) -> Result<bool, String> {
+    match out.write_all(bytes) {
+        Ok(()) => Ok(true),
+        Err(e) if is_broken_pipe_io(&e) => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn flush_checked(out: &mut impl Write) -> Result<bool, String> {
+    match out.flush() {
+        Ok(()) => Ok(true),
+        Err(e) if is_broken_pipe_io(&e) => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
 
 pub fn slice_help_text(prog: &str) -> String {
     SLICE_HELP.replace("{PROG}", prog)
 }
 
 pub fn print_slice_help(prog: &str) {
-    println!("{}", slice_help_text(prog));
+    let text = format!("{}\n", slice_help_text(prog));
+    let mut out = io::stdout().lock();
+    if let Ok(true) = write_bytes_checked(&mut out, text.as_bytes()) {
+        let _ = flush_checked(&mut out);
+    }
 }
 
 /// Parsed `hyp slice` options.
@@ -149,6 +185,7 @@ pub struct SliceOpts {
     pub auto_agent: bool,
     pub toon: bool,
     pub include_artifacts: bool,
+    pub include_secrets: bool,
     pub no_wait: bool,
 }
 
@@ -215,6 +252,7 @@ pub fn parse_slice_args_at(args: &[String], cwd: &Path) -> Result<Option<SliceOp
     let mut json = false;
     let mut agent = false;
     let mut include_artifacts = false;
+    let mut include_secrets = false;
     let mut no_wait = false;
     let mut raw_specs = Vec::new();
     let mut after_ddash = false;
@@ -235,6 +273,7 @@ pub fn parse_slice_args_at(args: &[String], cwd: &Path) -> Result<Option<SliceOp
             "-j" | "--json" => json = true,
             "-a" | "--agent" => agent = true,
             "--include-artifacts" => include_artifacts = true,
+            "--include-secrets" | "--no-redact" => include_secrets = true,
             "--no-wait" => no_wait = true,
             "--raw" => {}
             "-b" | "--budget" | "--token-budget" => {
@@ -333,6 +372,7 @@ pub fn parse_slice_args_at(args: &[String], cwd: &Path) -> Result<Option<SliceOp
         auto_agent: false,
         toon: false,
         include_artifacts,
+        include_secrets,
         no_wait,
     }))
 }
@@ -883,6 +923,7 @@ fn redact_known_provider_tokens(input: &str) -> Cow<'_, str> {
         ("xoxs-", 12),
         ("AKIA", 16),
         ("AIza", 30),
+        ("hf_", 20),
     ];
 
     let bytes = input.as_bytes();
@@ -1906,14 +1947,16 @@ enum FileLoadOutcome {
 
 struct FileCache {
     scope_dir: PathBuf,
+    include_secrets: bool,
     files: Vec<LoadedFile>,
     by_path: HashMap<PathBuf, usize>,
 }
 
 impl FileCache {
-    fn new(scope_dir: PathBuf) -> Self {
+    fn new(scope_dir: PathBuf, include_secrets: bool) -> Self {
         Self {
             scope_dir,
+            include_secrets,
             files: Vec::new(),
             by_path: HashMap::new(),
         }
@@ -1947,7 +1990,9 @@ impl FileCache {
             .unwrap_or_else(|_| client::strip_verbatim_prefix(raw_path.to_path_buf()));
         let rel = self.rel_display(&canon);
 
-        if classify_sensitive_file(raw_path) || classify_sensitive_file(&canon) {
+        if !self.include_secrets
+            && (classify_sensitive_file(raw_path) || classify_sensitive_file(&canon))
+        {
             return FileLoadOutcome::Redacted { rel };
         }
         if let Some(&idx) = self.by_path.get(&canon) {
@@ -2061,6 +2106,8 @@ fn base_symbol_grep_opts(
         include_artifacts,
         binary: false,
         no_trigram: false,
+        no_daemon: false,
+        no_ignore: false,
         limit: Some(max_files),
         per_file: Some(5),
         max_columns: Some(200),
@@ -2981,7 +3028,7 @@ pub fn run_slice_with_client(
         ensure_helper_connected(shared_client, tried_connect)?;
     }
 
-    let mut cache = FileCache::new(opts.scope_dir.clone());
+    let mut cache = FileCache::new(opts.scope_dir.clone(), opts.include_secrets);
     let (prefetched_paths, prefetch_truncated, ran_batch) =
         prefetch_bare_symbol_paths(&specs, &opts, shared_client)?;
     let mut groups: Vec<FileGroup> = Vec::new();
@@ -3355,7 +3402,11 @@ pub fn run_slice_with_client(
                         .iter()
                         .map(|l| {
                             let safe = sanitize_code_line(l);
-                            redact_secret_line(&safe).into_owned()
+                            if opts.include_secrets {
+                                safe
+                            } else {
+                                redact_secret_line(&safe).into_owned()
+                            }
                         })
                         .collect();
                     let file_total_lines = file.lines.len() as u64;
@@ -3461,9 +3512,14 @@ pub fn run_slice_with_client(
         if !miss_objs.is_empty() {
             payload["misses"] = miss_objs.into();
         }
-        serde_json::to_writer(&mut *out, &payload).map_err(|e| e.to_string())?;
-        out.write_all(b"\n").map_err(|e| e.to_string())?;
-        out.flush().map_err(|e| e.to_string())?;
+        let mut serialized = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+        serialized.push(b'\n');
+        if !write_bytes_checked(out, &serialized)? {
+            return Ok(0);
+        }
+        if !flush_checked(out)? {
+            return Ok(0);
+        }
     } else {
         let mut header = format!(
             "# slice base={base_str} specs={} tokens={est_tokens}/{}",
@@ -3476,16 +3532,28 @@ pub fn run_slice_with_client(
         if still_over {
             header.push_str(" truncated");
         }
-        writeln!(out, "{header}").map_err(|e| e.to_string())?;
+        if !write_bytes_checked(out, format!("{header}\n").as_bytes())? {
+            return Ok(0);
+        }
         for s in &rendered {
-            writeln!(out, "{}", s.render_toon_body(opts.line_numbers))
-                .map_err(|e| e.to_string())?;
+            if !write_bytes_checked(
+                out,
+                format!("{}\n", s.render_toon_body(opts.line_numbers)).as_bytes(),
+            )? {
+                return Ok(0);
+            }
         }
         for m in &misses {
-            writeln!(out, "{}", m.message).map_err(|e| e.to_string())?;
+            if !write_bytes_checked(out, format!("{}\n", m.message).as_bytes())? {
+                return Ok(0);
+            }
         }
-        writeln!(out, "# end").map_err(|e| e.to_string())?;
-        out.flush().map_err(|e| e.to_string())?;
+        if !write_bytes_checked(out, b"# end\n")? {
+            return Ok(0);
+        }
+        if !flush_checked(out)? {
+            return Ok(0);
+        }
     }
 
     if rendered.is_empty() { Ok(1) } else { Ok(0) }
@@ -4519,7 +4587,7 @@ fn run_sig_slice_with_client(
     } else {
         opts.scope_dir.clone()
     };
-    let mut cache = FileCache::new(effective_base.clone());
+    let mut cache = FileCache::new(effective_base.clone(), opts.include_secrets);
     let mut sig_files: Vec<(String, bool, Vec<String>)> = Vec::new();
     let mut redacted_files: Vec<String> = Vec::new();
     let mut redacted_seen: HashSet<String> = HashSet::new();
@@ -4671,8 +4739,11 @@ fn run_sig_slice_with_client(
                 .collect::<Vec<_>>()
                 .into();
         }
-        serde_json::to_writer(&mut *out, &payload).map_err(|e| e.to_string())?;
-        out.write_all(b"\n").map_err(|e| e.to_string())?;
+        let mut serialized = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+        serialized.push(b'\n');
+        if !write_bytes_checked(out, &serialized)? {
+            return Ok(0);
+        }
     } else {
         let mut header = format!(
             "# slice --sig base={base_str} files={}/{total_matched} tokens={est_tokens}/{}",
@@ -4682,12 +4753,19 @@ fn run_sig_slice_with_client(
         if truncated {
             header.push_str(" truncated");
         }
-        writeln!(out, "{header}").map_err(|e| e.to_string())?;
-        out.write_all(toon_body.as_bytes())
-            .map_err(|e| e.to_string())?;
-        writeln!(out, "# end").map_err(|e| e.to_string())?;
+        if !write_bytes_checked(out, format!("{header}\n").as_bytes())? {
+            return Ok(0);
+        }
+        if !write_bytes_checked(out, toon_body.as_bytes())? {
+            return Ok(0);
+        }
+        if !write_bytes_checked(out, b"# end\n")? {
+            return Ok(0);
+        }
     }
-    out.flush().map_err(|e| e.to_string())?;
+    if !flush_checked(out)? {
+        return Ok(0);
+    }
     if shown.is_empty() && !misses.is_empty() {
         Ok(1)
     } else {
@@ -4991,5 +5069,86 @@ pub fn parse_map_args(raw: &[String]) -> usize {
         // 6. Empty file never emits an invalid `1..=0` interval.
         let empty = make_loaded("src/empty.rs", Lang::Rust, Vec::new());
         assert!(fallback_file_symbol(&empty, "empty").is_none());
+    }
+
+    #[test]
+    fn include_secrets_and_no_redact_flags_bypass_redaction_while_default_stays_redacted() {
+        let dir = env::temp_dir().join(format!(
+            "hd-slice-secrets-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let fake_hf = concat!("hf_", "0000111122223333444455556666777788");
+        let fake_ghp = concat!("ghp_", "1234567890abcdefghij1234567890");
+        let env_secret = format!("API_TOKEN={fake_hf}\n");
+        let code_secret = format!("const TOKEN = \"{fake_ghp}\";\nconst HF = \"{fake_hf}\";\n");
+        fs::write(dir.join(".env"), &env_secret).unwrap();
+        fs::write(dir.join("audit.ts"), &code_secret).unwrap();
+
+        let argv = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        // 1. Default slice redacts `.env` completely and masks inline tokens in `audit.ts`.
+        let opts_default = parse_slice_args_at(&argv(&[".env", "audit.ts"]), &dir)
+            .unwrap()
+            .unwrap();
+        assert!(!opts_default.include_secrets);
+        let mut out_def = Vec::new();
+        let mut client = None;
+        let mut tried = true;
+        assert_eq!(
+            run_slice_with_client("hyp", opts_default, &mut out_def, &mut client, &mut tried)
+                .unwrap(),
+            0
+        );
+        let txt_def = String::from_utf8(out_def).unwrap();
+        assert!(txt_def.contains("redacted-secret"), "{txt_def}");
+        assert!(
+            !txt_def.contains(fake_hf) && !txt_def.contains(fake_ghp),
+            "default slice leaked secrets:\n{txt_def}"
+        );
+
+        // 2. `--include-secrets` and alias `--no-redact` expose raw values cleanly.
+        for flag in ["--include-secrets", "--no-redact"] {
+            let opts_raw = parse_slice_args_at(&argv(&[flag, ".env", "audit.ts"]), &dir)
+                .unwrap()
+                .unwrap();
+            assert!(opts_raw.include_secrets);
+            let mut out_raw = Vec::new();
+            assert_eq!(
+                run_slice_with_client("hyp", opts_raw, &mut out_raw, &mut client, &mut tried)
+                    .unwrap(),
+                0
+            );
+            let txt_raw = String::from_utf8(out_raw).unwrap();
+            assert!(
+                txt_raw.contains(fake_hf) && txt_raw.contains(fake_ghp),
+                "{flag} failed to expose secrets:\n{txt_raw}"
+            );
+        }
+
+        // 3. BrokenPipe exits 0 cleanly without error.
+        struct BrokenPipeWriter;
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed pipe"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed pipe"))
+            }
+        }
+        let opts_bp = parse_slice_args_at(&argv(&["audit.ts"]), &dir)
+            .unwrap()
+            .unwrap();
+        let mut bp = BrokenPipeWriter;
+        assert_eq!(
+            run_slice_with_client("hyp", opts_bp, &mut bp, &mut client, &mut tried).unwrap(),
+            0
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

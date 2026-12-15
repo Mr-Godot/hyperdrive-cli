@@ -197,6 +197,13 @@ fn w38a_claude_hook_accelerates_grep_and_glob_under_5ms_and_redacts_secrets() {
         "crates/hyperdrive-ext4/Cargo.toml",
         "[package]\nname = \"ext4\"\n",
     );
+    // Multi-file workspace (>= 9 regular non-hidden files) activates PreToolUse acceleration (`#144`).
+    for idx in 0..7 {
+        repo.write(
+            &format!("crates/hyperdrive-ext4/src/mod_{idx}.rs"),
+            &format!("pub fn pad_{idx}() -> usize {{ {idx} }}\n"),
+        );
+    }
     repo.write(".env", "SECRET_TOKEN_MARKER=sk_live_SUPER_SECRET_W38A\n");
     repo.write(
         ".config/staging.toml",
@@ -478,7 +485,8 @@ fn w38a_savings_models_cache_weighted_dollars_concurrency_tiers_and_receipt_box(
             box_txt.contains("HYPERDRIVE TOKEN-DOMINANCE & POST-SEAT RECEIPT")
                 && box_txt.contains(slug)
                 && box_txt.contains("1.69x empirical 5h window")
-                && box_txt.contains("Agentic Studio"),
+                && box_txt.contains("Agentic Studio")
+                && box_txt.contains("Modeled CLI Output Compression"),
             "{slug}:\n{box_txt}"
         );
         let m_entry = &j_studio["api_usd_by_model_2026"][slug];

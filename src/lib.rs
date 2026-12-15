@@ -5,8 +5,10 @@ pub mod claude_hook;
 pub mod client;
 pub mod compound;
 pub mod context_enrich;
+pub mod debug_log;
 pub mod epistemic_cert;
 mod format;
+mod gitignore;
 mod grep;
 mod idiom_absorb;
 pub mod impact;
@@ -61,12 +63,64 @@ fn invoked_prog_name() -> &'static str {
     prog_name_from_arg0(&raw)
 }
 
+/// True when `e` represents a closed downstream stdout/IPC pipe (`EPIPE` / Windows pipe close).
+pub fn is_broken_pipe_err(e: &io::Error) -> bool {
+    if e.kind() == io::ErrorKind::BrokenPipe {
+        return true;
+    }
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(32) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(e.raw_os_error(), Some(109 | 232)) {
+        return true;
+    }
+    false
+}
+
+/// True when a stringified error message represents a `BrokenPipe` write failure.
+pub fn is_broken_pipe_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("broken pipe")
+        || lower.contains("os error 32")
+        || lower.contains("os error 109")
+        || lower.contains("os error 232")
+        || lower.contains("the pipe is being closed")
+        || lower.contains("the pipe has been ended")
+}
+
+/// Writes a single line to stdout with checked `BrokenPipe` handling (exits cleanly with `Ok(0)`
+/// and zero stderr on closed pipe instead of panicking like `println!`).
+#[allow(dead_code)]
+pub(crate) fn write_stdout_line(s: &str) -> Result<i32, String> {
+    let stdout = io::stdout();
+    let mut lock = stdout.lock();
+    let res = lock
+        .write_all(s.as_bytes())
+        .and_then(|()| lock.write_all(b"\n"))
+        .and_then(|()| lock.flush());
+    match res {
+        Ok(()) => Ok(0),
+        Err(e) if is_broken_pipe_err(&e) => {
+            debug_log::log_event("broken_pipe", &e.to_string(), None);
+            Ok(0)
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 pub fn main_entry() {
+    debug_log::install_panic_hook_once();
     let prog = invoked_prog_name();
     match run(prog) {
         Ok(0) => {}
         Ok(code) => std::process::exit(code),
+        Err((_, err)) if is_broken_pipe_msg(&err) => {
+            debug_log::log_event("broken_pipe", &err, None);
+        }
         Err((code, err)) => {
+            debug_log::log_event("cli_error", &err, None);
             eprintln!("{prog}: {err}");
             std::process::exit(code);
         }
@@ -213,6 +267,11 @@ pub(crate) enum CommandMode {
         json: bool,
         no_wait: bool,
     },
+    DebugMode {
+        action: &'static str,
+        json: bool,
+    },
+    DebugLog(debug_log::DebugLogOpts),
 }
 
 const HELP: &str = "\
@@ -230,6 +289,8 @@ USAGE:
   {PROG} --claude-hook               native <2ms Claude PreToolUse (Grep|Glob) -> TOON X-Ray hook
   {PROG} --status                    index root, coverage, entries (alias: --info)
   {PROG} --doctor                    diagnose socket/pipe and helper setup
+  {PROG} --debug-mode on|off|status  persist diagnostic debug mode (HYP_DEBUG=0 overrides off)
+  {PROG} --debug-log [--tail N|--clear|--json]  inspect or clear ~/.config/hyperdrive/debug.jsonl
   {PROG} --root [list|add DIR|rm DIR|content]  manage indexed roots & trigram index (alias: --roots)
   {PROG} --slice <SPEC>... [--budget]  batch slice path:a-b, path:line, path#Sym, #Sym
   {PROG} --patch|--blast|--rename|--run -- CMD|--brief|--trace|--impact|--map|--pack|--dedup
@@ -313,7 +374,7 @@ fn help_text(prog: &str) -> String {
 
 #[allow(dead_code)]
 fn print_help(prog: &str) {
-    println!("{}", help_text(prog));
+    let _ = write_stdout_line(&help_text(prog));
 }
 
 /// The 1-turn syntax card printed for `--help` when an AI agent runs the CLI (`--help-full`
@@ -417,6 +478,22 @@ pub(crate) fn take_output_flags(raw: &[String]) -> (Vec<String>, bool, bool) {
         }
     }
     (args, human, help_full)
+}
+
+/// Removes `--debug` before `--`, returning whether it was given.
+pub(crate) fn take_debug_flag(args: &mut Vec<String>) -> bool {
+    let ddash = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let mut found = false;
+    let mut idx = 0;
+    args.retain(|a| {
+        let keep = !(idx < ddash && a == "--debug");
+        if !keep {
+            found = true;
+        }
+        idx += 1;
+        keep
+    });
+    found
 }
 
 /// Removes `--toon` before `--`, returning whether it was given.
@@ -713,6 +790,7 @@ fn try_auto_slice_from_find_in(opts: &SearchOpts, scope_dir: &Path) -> Option<sl
         auto_agent: true,
         toon: opts.toon,
         include_artifacts: opts.include_artifacts,
+        include_secrets: false,
         no_wait: opts.no_wait,
     })
 }
@@ -1783,6 +1861,14 @@ pub(crate) fn parse_args_at(args: &[String], cwd: &Path) -> Result<CommandMode, 
                 return Ok(CommandMode::Help);
             }
             return Ok(CommandMode::Doctor);
+        }
+        "--debug-mode" => {
+            let (action, json) = debug_log::parse_debug_mode_args(&args[1..])?;
+            return Ok(CommandMode::DebugMode { action, json });
+        }
+        "--debug-log" => {
+            let opts = debug_log::parse_debug_log_args(&args[1..])?;
+            return Ok(CommandMode::DebugLog(opts));
         }
         "--setup" => {
             return Ok(match setup::parse_setup_args(&args[1..])? {
@@ -3087,6 +3173,7 @@ struct EvalCtx<'a> {
     raw_json: bool,
     headless: bool,
     is_tty: bool,
+    skip_helper: bool,
     dedup_override: Option<session_dedup::DedupPolicy>,
 }
 
@@ -3098,7 +3185,7 @@ fn eval_to_writer(
     ctx: EvalCtx<'_>,
 ) -> Result<i32, (i32, String)> {
     let _headless_guard = HeadlessEvalGuard::enter(ctx.headless);
-    let mut tried_connect = false;
+    let mut tried_connect = ctx.skip_helper;
     if !matches!(prog, "hgrep" | "hfind")
         && let Some(plan) = compound::detect_compound(raw).map_err(|e| (2, e))?
     {
@@ -3124,6 +3211,7 @@ fn eval_to_writer(
     }
 
     let (mut raw_args, flag_human, help_full) = take_output_flags(raw);
+    let _ = take_debug_flag(&mut raw_args);
     let human = flag_human || ctx.default_human;
     let explicit_toon = take_toon_flag(&mut raw_args);
     let dedup = merge_dedup(take_dedup_flags(&mut raw_args), ctx.dedup_override);
@@ -3185,7 +3273,7 @@ fn eval_to_writer(
 
     let hint = savings::hint_for_mode(&mode);
     let mut out = savings::CountingWriter(dest, 0);
-    let code = run_mode_with_dedup(
+    let code = match run_mode_with_dedup(
         prog,
         mode,
         &mut out,
@@ -3193,8 +3281,14 @@ fn eval_to_writer(
         shared_client,
         &mut tried_connect,
         dedup,
-    )
-    .map_err(|e| (err_code, e))?;
+    ) {
+        Ok(c) => c,
+        Err(e) if is_broken_pipe_msg(&e) => {
+            debug_log::log_event("broken_pipe", &e, None);
+            return Ok(0);
+        }
+        Err(e) => return Err((err_code, e)),
+    };
     if let Some(h) = hint {
         savings::record_batch(&[h], out.1);
     }
@@ -3210,6 +3304,53 @@ pub fn eval_cli_query_with_client(
     shared_client: &mut Option<client::HelperClient>,
     dedup_override: Option<session_dedup::DedupPolicy>,
     format: EvalFormat,
+) -> Result<(i32, Vec<u8>), String> {
+    eval_cli_query_inner(
+        prog,
+        argv,
+        cwd,
+        shared_client,
+        dedup_override,
+        format,
+        false,
+        false,
+    )
+}
+
+/// Same as `eval_cli_query_with_client`, letting callers choose `is_tty` for interactive TTY tests.
+/// When `shared_client` is `None`, skips daemon auto-spawn and runs local Tier-0 paths directly.
+pub fn eval_cli_query_with_tty(
+    prog: &str,
+    argv: &[String],
+    cwd: &Path,
+    shared_client: &mut Option<client::HelperClient>,
+    dedup_override: Option<session_dedup::DedupPolicy>,
+    format: EvalFormat,
+    is_tty: bool,
+) -> Result<(i32, Vec<u8>), String> {
+    let skip_helper = shared_client.is_none();
+    eval_cli_query_inner(
+        prog,
+        argv,
+        cwd,
+        shared_client,
+        dedup_override,
+        format,
+        is_tty,
+        skip_helper,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_cli_query_inner(
+    prog: &str,
+    argv: &[String],
+    cwd: &Path,
+    shared_client: &mut Option<client::HelperClient>,
+    dedup_override: Option<session_dedup::DedupPolicy>,
+    format: EvalFormat,
+    is_tty: bool,
+    skip_helper: bool,
 ) -> Result<(i32, Vec<u8>), String> {
     let (in_agent_env, env_fmt, default_human, force_json, raw_json) = match format {
         EvalFormat::AgentToon => (
@@ -3233,7 +3374,7 @@ pub fn eval_cli_query_with_client(
             true,
             true,
         ),
-        EvalFormat::Human => (false, None, true, false, false),
+        EvalFormat::Human => (false, None, !is_tty, false, false),
     };
     let mut buf = Vec::with_capacity(4096);
     let code = eval_to_writer(
@@ -3249,8 +3390,9 @@ pub fn eval_cli_query_with_client(
             default_human,
             force_json,
             raw_json,
-            headless: true,
-            is_tty: false,
+            headless: !is_tty,
+            is_tty,
+            skip_helper,
             dedup_override,
         },
     )
@@ -3259,12 +3401,15 @@ pub fn eval_cli_query_with_client(
 }
 
 fn run(prog: &str) -> Result<i32, (i32, String)> {
-    let raw: Vec<String> = env::args().skip(1).collect();
+    let started = std::time::Instant::now();
+    let mut raw: Vec<String> = env::args().skip(1).collect();
+    let cli_debug = take_debug_flag(&mut raw);
+    debug_log::init(prog, &raw, cli_debug);
     let stdout = io::stdout();
     let is_tty = stdout.is_terminal();
     let mut writer = BufWriter::with_capacity(64 * 1024, stdout.lock());
     let mut client = None;
-    eval_to_writer(
+    let res = eval_to_writer(
         prog,
         &raw,
         &mut writer,
@@ -3279,9 +3424,39 @@ fn run(prog: &str) -> Result<i32, (i32, String)> {
             raw_json: false,
             headless: false,
             is_tty,
+            skip_helper: false,
             dedup_override: None,
         },
-    )
+    );
+    let flush_res = writer.flush();
+    match (res, flush_res) {
+        (Err((_, err)), _) if is_broken_pipe_msg(&err) => {
+            debug_log::log_event(
+                "broken_pipe",
+                &err,
+                Some(started.elapsed().as_micros() as u64),
+            );
+            Ok(0)
+        }
+        (Ok(_), Err(e)) if is_broken_pipe_err(&e) => {
+            debug_log::log_event(
+                "broken_pipe",
+                &e.to_string(),
+                Some(started.elapsed().as_micros() as u64),
+            );
+            Ok(0)
+        }
+        (Ok(code), Ok(())) => Ok(code),
+        (Ok(_), Err(e)) => Err((1, e.to_string())),
+        (Err((code, err)), _) => {
+            debug_log::log_event(
+                "cli_error",
+                &err,
+                Some(started.elapsed().as_micros() as u64),
+            );
+            Err((code, err))
+        }
+    }
 }
 
 fn mode_eligible_for_dedup(mode: &CommandMode) -> bool {
@@ -3537,6 +3712,14 @@ fn fetch_sizes_replies(
             }
             Ok(first) => {
                 if !no_tier0 {
+                    if debug_log::is_enabled() {
+                        let code = first["error"].as_str().unwrap_or("sizes_error");
+                        debug_log::log_event(
+                            "tier0_fallback",
+                            &format!("sizes helper rejected ({code}); walking locally"),
+                            None,
+                        );
+                    }
                     let raw = local_sizes_reply(&all_paths);
                     if discovered.paths.is_empty() {
                         return Ok((vec![raw], Vec::new()));
@@ -3544,10 +3727,19 @@ fn fetch_sizes_replies(
                     let (primary, subs) = split_batched_sizes_reply(&raw, primary_count);
                     return Ok((vec![primary], subs));
                 }
-                return Err(first["error"].as_str().unwrap_or("sizes failed").to_owned());
+                let code = first["error"].as_str().unwrap_or("sizes failed");
+                debug_log::log_event("helper_error", &format!("sizes: {code}"), None);
+                return Err(code.to_owned());
             }
             Err(e) => {
                 if !no_tier0 {
+                    if debug_log::is_enabled() {
+                        debug_log::log_event(
+                            "tier0_fallback",
+                            &format!("sizes helper error ({e}); walking locally"),
+                            None,
+                        );
+                    }
                     let raw = local_sizes_reply(&all_paths);
                     if discovered.paths.is_empty() {
                         return Ok((vec![raw], Vec::new()));
@@ -3555,12 +3747,20 @@ fn fetch_sizes_replies(
                     let (primary, subs) = split_batched_sizes_reply(&raw, primary_count);
                     return Ok((vec![primary], subs));
                 }
+                debug_log::log_event("helper_error", &format!("sizes: {e}"), None);
                 return Err(e);
             }
         }
     }
 
     if !no_tier0 {
+        if !force_tier0 && debug_log::is_enabled() {
+            debug_log::log_event(
+                "tier0_fallback",
+                "sizes helper unavailable; walking locally",
+                None,
+            );
+        }
         let raw = local_sizes_reply(&all_paths);
         if discovered.paths.is_empty() {
             return Ok((vec![raw], Vec::new()));
@@ -3575,9 +3775,11 @@ fn run_sizes_with_client(
     prog: &str,
     run: SizesRun<'_>,
     out: &mut impl Write,
+    is_tty: bool,
     shared_client: &mut Option<client::HelperClient>,
     tried_connect: &mut bool,
 ) -> Result<i32, String> {
+    let started = std::time::Instant::now();
     let SizesRun {
         paths,
         json,
@@ -3675,6 +3877,15 @@ fn run_sizes_with_client(
     } else {
         format::write_sizes_output_with_subdirs(&mut *out, &replies, json, breakdown.as_ref())
             .map_err(|e| e.to_string())?;
+        if is_tty && !json && !agent && !toon && !bytes {
+            let footer = format::format_sizes_tty_footer(
+                &replies,
+                breakdown.as_ref(),
+                started.elapsed().as_micros() as u64,
+            );
+            format::write_tty_footer(&mut *out, &footer, format::tty_color_enabled(false))
+                .map_err(|e| e.to_string())?;
+        }
     }
     Ok(0)
 }
@@ -3703,6 +3914,12 @@ pub(crate) fn run_mode_with_client(
             writeln!(out, "{report}").map_err(|e| e.to_string())?;
             out.flush().map_err(|e| e.to_string())?;
             return Ok(if healthy { 0 } else { 1 });
+        }
+        CommandMode::DebugMode { action, json } => {
+            return debug_log::run_debug_mode(action, json, out);
+        }
+        CommandMode::DebugLog(opts) => {
+            return debug_log::run_debug_log(&opts, out);
         }
         CommandMode::GrepHelp => {
             writeln!(out, "{}", grep::grep_help_text(prog)).map_err(|e| e.to_string())?;
@@ -3892,6 +4109,7 @@ pub(crate) fn run_mode_with_client(
                     no_wait,
                 },
                 out,
+                is_tty,
                 shared_client,
                 tried_connect,
             );
@@ -3910,7 +4128,7 @@ pub(crate) fn run_mode_with_client(
             return run_find_with_client(prog, opts, out, is_tty, shared_client, tried_connect);
         }
         CommandMode::Recent(opts) => {
-            return run_recent_with_client(opts, out, shared_client, tried_connect);
+            return run_recent_with_client(opts, out, is_tty, shared_client, tried_connect);
         }
         _ => {}
     }
@@ -3928,6 +4146,8 @@ pub(crate) fn run_mode_with_client(
         CommandMode::Help
         | CommandMode::Version
         | CommandMode::Doctor
+        | CommandMode::DebugMode { .. }
+        | CommandMode::DebugLog(_)
         | CommandMode::GrepHelp
         | CommandMode::SetupHelp
         | CommandMode::RevertHelp
@@ -3968,7 +4188,23 @@ pub(crate) fn run_mode_with_client(
         CommandMode::Info { json, agent, toon } => {
             let reply = client.request(json!({"op": "info"}))?;
             if reply["ok"] != true {
-                return Err(reply["message"].as_str().unwrap_or("info failed").into());
+                let msg = reply["message"].as_str().unwrap_or("info failed");
+                debug_log::log_event("helper_error", &format!("info: {msg}"), None);
+                return Err(msg.into());
+            }
+            if debug_log::is_enabled()
+                && let Some(st) = reply
+                    .get("grep_index")
+                    .and_then(|g| g.get("status"))
+                    .and_then(Value::as_str)
+                    .or_else(|| reply.get("trigram_status").and_then(Value::as_str))
+                && matches!(st, "failed" | "unbuilt")
+            {
+                debug_log::log_event(
+                    "hdtri_unbuilt_or_failed",
+                    &format!("info: hdtri status={st}"),
+                    None,
+                );
             }
             if agent && toon && !json {
                 let payload = format::agent_info_payload(&reply);
@@ -4119,11 +4355,27 @@ pub(crate) fn run_mode_with_client(
             }
             let reply = client.request_waiting_for_base(req, !no_wait)?;
             if reply["ok"] != true {
-                return Err(reply["message"]
+                let msg = reply["message"]
                     .as_str()
                     .or_else(|| reply["error"].as_str())
-                    .unwrap_or("grep_index failed")
-                    .to_owned());
+                    .unwrap_or("grep_index failed");
+                debug_log::log_event(
+                    "helper_error",
+                    &format!("grep_index({action}): {msg}"),
+                    None,
+                );
+                return Err(msg.to_owned());
+            }
+            if debug_log::is_enabled()
+                && let Some(st) = reply["status"].as_str()
+                && matches!(st, "failed" | "unbuilt")
+            {
+                let detail = reply["error"].as_str().unwrap_or("");
+                debug_log::log_event(
+                    "hdtri_unbuilt_or_failed",
+                    &format!("grep_index({action}): status={st} error={detail}"),
+                    None,
+                );
             }
             if json {
                 serde_json::to_writer(&mut *out, &reply).map_err(|e| e.to_string())?;
@@ -4271,9 +4523,20 @@ fn execute_find_or_recent_single(
         Ok(c) => c,
         Err(e) => {
             if !no_tier0 && opts.is_files && fallback_scope.is_dir() {
+                if debug_log::is_enabled() {
+                    debug_log::log_event(
+                        "tier0_fallback",
+                        &format!(
+                            "files/find helper unavailable ({e}); walking {}",
+                            fallback_scope.display()
+                        ),
+                        None,
+                    );
+                }
                 let rep = multi_scope::tier0_find_reply(opts, &fallback_scope, is_recent)?;
                 return Ok((rep, need_hidden));
             }
+            debug_log::log_event("helper_error", &format!("find/recent connect: {e}"), None);
             return Err(e);
         }
     };
@@ -4302,9 +4565,24 @@ fn execute_find_or_recent_single(
                 | "unknown_op"
         )
     {
+        if debug_log::is_enabled() {
+            debug_log::log_event(
+                "tier0_fallback",
+                &format!(
+                    "files/find helper rejected ({err_code}); walking {}",
+                    fallback_scope.display()
+                ),
+                None,
+            );
+        }
         let rep = multi_scope::tier0_find_reply(opts, &fallback_scope, is_recent)?;
         return Ok((rep, need_hidden));
     }
+    debug_log::log_event(
+        "helper_error",
+        &format!("find/recent reply: {err_code}"),
+        None,
+    );
     Err(err_code.to_owned())
 }
 
@@ -4350,9 +4628,11 @@ fn execute_find_or_recent(
 fn run_recent_with_client(
     opts: SearchOpts,
     out: &mut impl Write,
+    is_tty: bool,
     shared_client: &mut Option<client::HelperClient>,
     tried_connect: &mut bool,
 ) -> Result<i32, String> {
+    let started = std::time::Instant::now();
     let (reply, display_scope, _) =
         execute_find_or_recent(&opts, true, shared_client, tried_connect)?;
     if opts.agent {
@@ -4365,6 +4645,24 @@ fn run_recent_with_client(
         }
     } else {
         format::write_recent_output(&mut *out, &reply, opts.json).map_err(|e| e.to_string())?;
+        if is_tty && !opts.json && !opts.agent && !opts.toon && !opts.dmenu && !opts.print0 {
+            let shown_hits = reply["hits"].as_array().map_or(0, Vec::len) as u64;
+            let shown_deleted = reply["deleted"].as_array().map_or(0, Vec::len) as u64;
+            let summary = format::find_result_summary(&reply, shown_hits, shown_deleted);
+            let searched = reply["searched"].as_u64();
+            let took_us = reply["took_us"]
+                .as_u64()
+                .filter(|&us| us > 0)
+                .unwrap_or_else(|| started.elapsed().as_micros() as u64);
+            let footer = format::format_tty_footer(
+                summary,
+                searched,
+                format::SearchedUnit::Entries,
+                took_us,
+            );
+            format::write_tty_footer(&mut *out, &footer, format::tty_color_enabled(false))
+                .map_err(|e| e.to_string())?;
+        }
     }
     Ok(0)
 }
@@ -4377,6 +4675,7 @@ fn run_find_with_client(
     shared_client: &mut Option<client::HelperClient>,
     tried_connect: &mut bool,
 ) -> Result<i32, String> {
+    let started = std::time::Instant::now();
     let (mut reply, display_scope, need_hidden) =
         execute_find_or_recent(&opts, false, shared_client, tried_connect)?;
 
@@ -4475,6 +4774,23 @@ fn run_find_with_client(
             opts.long,
         )
         .map_err(|e| e.to_string())?;
+        if is_tty && !opts.json && !opts.agent && !opts.toon && !opts.dmenu && !opts.print0 {
+            let shown_hits = reply["hits"].as_array().map_or(0, Vec::len) as u64;
+            let summary = format::find_result_summary(&reply, shown_hits, 0);
+            let unit = match opts.kind {
+                Some("file") => format::SearchedUnit::Files,
+                Some("dir") => format::SearchedUnit::Folders,
+                _ => format::SearchedUnit::Entries,
+            };
+            let searched = reply["searched"].as_u64();
+            let took_us = reply["took_us"]
+                .as_u64()
+                .filter(|&us| us > 0)
+                .unwrap_or_else(|| started.elapsed().as_micros() as u64);
+            let footer = format::format_tty_footer(summary, searched, unit, took_us);
+            format::write_tty_footer(&mut *out, &footer, format::tty_color_enabled(false))
+                .map_err(|e| e.to_string())?;
+        }
     }
     Ok(0)
 }

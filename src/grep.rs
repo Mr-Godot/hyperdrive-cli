@@ -99,9 +99,10 @@ FILTERS (checked in the index before any file is opened):
       --exclude-dir <DIR>  exclude folder name or glob
       --name-is <NAME>     exact filename, case-folded
       --since <T>          modified within T (60s, 10m, 2h, 7d)
-      --max-filesize <S>   skip files over S (default 4m, max 64m)
+      --max-filesize <S>   skip files over S (default 64m, max 64m)
   -., --hidden             include dotfiles and dot folders
       --include-artifacts  search build folders too (target, dist, .venv, ...)
+      --include-secrets    disable secret redaction for authorized security audits (alias: --no-redact)
       --binary             search binary files too
 
 SCOPE AND LIMITS:
@@ -112,7 +113,9 @@ SCOPE AND LIMITS:
       --offset <N>         skip N files (paging)
   -A, -B, -C <N>           lines after, before, or around each match (0 to 250; higher clamped)
       --max-columns <N>    clip each line to N chars (default 200; agent 160)
+      --threads <N>        worker threads for broad scans (1 to 64; default adaptive)
       --no-trigram         disable Tier 2 trigram prefiltering
+      --no-daemon          skip the helper daemon and search files directly (Tier 0)
 
 OUTPUT:
   (default)                grouped TTY view, or 'path:line:text' when piped
@@ -214,6 +217,8 @@ pub struct GrepOpts {
     pub vimgrep: bool,
     pub quiet: bool,
     pub no_trigram: bool,
+    pub no_daemon: bool,
+    pub no_ignore: bool,
     pub no_fold: bool,
     /// `--full-counts`: keep the per-file `f` array in agent `-c` mode instead of collapsing.
     pub full_counts: bool,
@@ -255,6 +260,60 @@ pub struct GrepOpts {
     pub pending_scopes: Vec<crate::idiom_absorb::PendingScope>,
     pub file_ranges: BTreeMap<PathBuf, crate::idiom_absorb::LineRange>,
     pub resolved_scopes: BTreeMap<PathBuf, String>,
+}
+
+const OPT_INCLUDE_SECRETS_KEY: &str = "\0hyp_opt:include_secrets";
+const OPT_THREADS_KEY: &str = "\0hyp_opt:threads";
+
+impl GrepOpts {
+    /// True when `--include-secrets` / `--no-redact` explicitly disabled secret redaction (#138).
+    #[inline]
+    pub fn include_secrets(&self) -> bool {
+        self.resolved_scopes
+            .get(Path::new(OPT_INCLUDE_SECRETS_KEY))
+            .is_some_and(|v| v == "1")
+    }
+
+    pub fn set_include_secrets(&mut self, enabled: bool) {
+        if enabled {
+            self.resolved_scopes
+                .insert(PathBuf::from(OPT_INCLUDE_SECRETS_KEY), "1".into());
+        } else {
+            self.resolved_scopes
+                .remove(Path::new(OPT_INCLUDE_SECRETS_KEY));
+        }
+    }
+
+    /// Optional explicit worker thread count override (`--threads N`, #142).
+    #[inline]
+    pub fn threads(&self) -> Option<u64> {
+        self.resolved_scopes
+            .get(Path::new(OPT_THREADS_KEY))
+            .and_then(|v| v.parse::<u64>().ok())
+    }
+
+    pub fn set_threads(&mut self, n: u64) {
+        self.resolved_scopes
+            .insert(PathBuf::from(OPT_THREADS_KEY), n.to_string());
+    }
+}
+
+#[inline]
+pub(crate) fn is_broken_pipe(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::BrokenPipe || matches!(err.raw_os_error(), Some(32 | 109 | 232))
+}
+
+#[inline]
+pub(crate) fn strip_col_tag(s: &str) -> (Option<u64>, &str) {
+    if let Some(after_open) = s.strip_prefix("[col=")
+        && let Some((digits, rest)) = after_open.split_once(']')
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(col) = digits.parse::<u64>()
+    {
+        return (Some(col), rest.strip_prefix(' ').unwrap_or(rest));
+    }
+    (None, s)
 }
 
 fn parse_range(raw: &str, flag: &str, lo: u64, hi: u64) -> Result<u64, String> {
@@ -583,6 +642,7 @@ fn is_valued_grep_long_flag(name: &str) -> bool {
             | "since"
             | "changed-within"
             | "max-filesize"
+            | "threads"
             | "max-depth"
             | "maxdepth"
             | "sort"
@@ -736,6 +796,7 @@ pub fn parse_grep_args_at(args: &[String], cwd: &Path) -> Result<Option<GrepOpts
         o.mode = mode;
         o.explicit_mode = true;
     };
+    let mut explicit_case = false;
 
     while i < args.len() {
         let arg = &args[i];
@@ -795,6 +856,12 @@ pub fn parse_grep_args_at(args: &[String], cwd: &Path) -> Result<Option<GrepOpts
                     o.mtime_min = Some(format::now_unix().saturating_sub(secs as i64));
                 }
                 "max-filesize" => o.size_max = Some(format::parse_size_bytes(val)?),
+                "threads" => o.set_threads(parse_range(val, "--threads", 1, 64)?),
+                "include-secrets" => match val {
+                    "1" | "true" | "yes" | "on" => o.set_include_secrets(true),
+                    "0" | "false" | "no" | "off" => o.set_include_secrets(false),
+                    _ => return Err(format!("invalid --include-secrets value: '{val}'")),
+                },
                 "color" | "colour" => {}
                 _ => {
                     if !crate::idiom_absorb::try_absorb_long_flag(arg, args, &mut i)? {
@@ -817,9 +884,18 @@ pub fn parse_grep_args_at(args: &[String], cwd: &Path) -> Result<Option<GrepOpts
                 o.patterns.push(next_val(&mut i, arg)?);
                 o.explicit_mode = true;
             }
-            "--ignore-case" => o.case = "insensitive",
-            "--case-sensitive" => o.case = "sensitive",
-            "--smart-case" => o.case = "smart",
+            "--ignore-case" => {
+                o.case = "insensitive";
+                explicit_case = true;
+            }
+            "--case-sensitive" => {
+                o.case = "sensitive";
+                explicit_case = true;
+            }
+            "--smart-case" => {
+                o.case = "smart";
+                explicit_case = true;
+            }
             "--agent" => {
                 o.agent = true;
                 o.explicit_agent = true;
@@ -858,6 +934,10 @@ pub fn parse_grep_args_at(args: &[String], cwd: &Path) -> Result<Option<GrepOpts
             "--vimgrep" => o.vimgrep = true,
             "--quiet" | "--silent" => o.quiet = true,
             "--no-trigram" => o.no_trigram = true,
+            "--no-daemon" => o.no_daemon = true,
+            "--no-ignore" | "--no-ignore-vcs" if !crate::idiom_absorb::is_disabled() => {
+                o.no_ignore = true;
+            }
             "--no-fold" => o.no_fold = true,
             "--full-counts" => o.full_counts = true,
             "--sizes" | "--with-sizes" => o.with_sizes = true,
@@ -917,8 +997,13 @@ pub fn parse_grep_args_at(args: &[String], cwd: &Path) -> Result<Option<GrepOpts
             "--max-filesize" => {
                 o.size_max = Some(format::parse_size_bytes(&next_val(&mut i, arg)?)?);
             }
+            "--threads" => {
+                let n = parse_range(&next_val(&mut i, arg)?, arg, 1, 64)?;
+                o.set_threads(n);
+            }
             "--hidden" => o.hidden = true,
             "--include-artifacts" => o.include_artifacts = true,
+            "--include-secrets" | "--no-redact" => o.set_include_secrets(true),
             "--binary" => o.binary = true,
             "--no-wait" => o.no_wait = true,
             s if s.starts_with("--") => {
@@ -948,9 +1033,18 @@ pub fn parse_grep_args_at(args: &[String], cwd: &Path) -> Result<Option<GrepOpts
                             count = true;
                             files = false;
                         }
-                        'i' => o.case = "insensitive",
-                        's' => o.case = "sensitive",
-                        'S' => o.case = "smart",
+                        'i' => {
+                            o.case = "insensitive";
+                            explicit_case = true;
+                        }
+                        's' => {
+                            o.case = "sensitive";
+                            explicit_case = true;
+                        }
+                        'S' => {
+                            o.case = "smart";
+                            explicit_case = true;
+                        }
                         'F' => set_mode(&mut o, "literal"),
                         'E' => set_mode(&mut o, "regex"),
                         'w' => set_mode(&mut o, "symbol"),
@@ -1047,6 +1141,10 @@ pub fn parse_grep_args_at(args: &[String], cwd: &Path) -> Result<Option<GrepOpts
             _ => positionals.push(arg.clone()),
         }
         i += 1;
+    }
+
+    if o.force_grep_output && !explicit_case && !o.agent {
+        o.case = "sensitive";
     }
 
     // `-e VAL`: extensions when a pattern comes from elsewhere and every value reads as one
@@ -1333,13 +1431,24 @@ pub fn build_grep_request_for_scope(o: &GrepOpts, scope: Option<&Path>) -> (Valu
     if o.no_trigram {
         req["no_trigram"] = true.into();
     }
+    if let Some(t) = o.threads() {
+        req["threads"] = t.into();
+    }
+    if o.no_ignore {
+        req["no_ignore"] = true.into();
+    }
     if o.agent {
         req["format"] = "agent".into();
-        req["redact_secrets"] = true.into();
+        if o.include_secrets() {
+            req["redact_secrets"] = false.into();
+            req["include_secrets"] = true.into();
+        } else {
+            req["redact_secrets"] = true.into();
+        }
         req["token_budget"] = o.token_budget.unwrap_or(AGENT_TOKEN_BUDGET).into();
         req["max_files"] = o.limit.unwrap_or(AGENT_MAX_FILES).into();
         req["max_matches_per_file"] = o.per_file.unwrap_or(AGENT_PER_FILE).into();
-        if o.per_file.is_none() && !o.quiet {
+        if o.per_file.is_none() && !o.quiet && (o.explicit_agent || o.auto_agent || o.toon) {
             req["per_file_auto"] = true.into();
         }
         req["max_line_chars"] = o.max_columns.unwrap_or(AGENT_LINE_CHARS).into();
@@ -1481,35 +1590,50 @@ fn write_matches(out: &mut impl Write, reply: &Value, cap: usize) -> io::Result<
         let count = f["match_count"].as_u64().unwrap_or(0);
         writeln!(out, "{}", clip(format!("{} ({count}):", file_path(f)), cap))?;
 
-        // line -> (col for a match, None for context; text). A match wins over context.
-        let mut lines: BTreeMap<u64, (Option<u64>, String)> = BTreeMap::new();
+        // `(line, sub_idx)` -> `(col for a match, None for context; text)`. `sub_idx == 0` is
+        // context and `1..` preserves multiple windows on the same long line (#138).
+        let matches_arr = f["matches"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let mut match_line_nums = std::collections::BTreeSet::new();
+        for m in matches_arr {
+            match_line_nums.insert(m["line"].as_u64().unwrap_or(0));
+        }
+        let mut lines: BTreeMap<(u64, usize), (Option<u64>, String)> = BTreeMap::new();
+        let mut sub_seq: BTreeMap<u64, usize> = BTreeMap::new();
         let mut has_context = false;
-        for m in f["matches"].as_array().into_iter().flatten() {
+        for m in matches_arr {
             let line = m["line"].as_u64().unwrap_or(0);
             let before = m["before"].as_array().map(Vec::as_slice).unwrap_or(&[]);
             let after = m["after"].as_array().map(Vec::as_slice).unwrap_or(&[]);
             has_context |= !before.is_empty() || !after.is_empty();
             let first = line.saturating_sub(before.len() as u64);
             for (k, t) in before.iter().enumerate() {
-                lines
-                    .entry(first + k as u64)
-                    .or_insert_with(|| (None, t.as_str().unwrap_or_default().to_owned()));
+                let ctx_ln = first + k as u64;
+                if !match_line_nums.contains(&ctx_ln) {
+                    lines
+                        .entry((ctx_ln, 0))
+                        .or_insert_with(|| (None, t.as_str().unwrap_or_default().to_owned()));
+                }
             }
+            let seq = sub_seq.entry(line).or_insert(0);
+            *seq += 1;
             lines.insert(
-                line,
+                (line, *seq),
                 (
                     Some(m["col"].as_u64().unwrap_or(0)),
                     m["text"].as_str().unwrap_or_default().to_owned(),
                 ),
             );
             for (k, t) in after.iter().enumerate() {
-                lines
-                    .entry(line + 1 + k as u64)
-                    .or_insert_with(|| (None, t.as_str().unwrap_or_default().to_owned()));
+                let ctx_ln = line + 1 + k as u64;
+                if !match_line_nums.contains(&ctx_ln) {
+                    lines
+                        .entry((ctx_ln, 0))
+                        .or_insert_with(|| (None, t.as_str().unwrap_or_default().to_owned()));
+                }
             }
         }
         let mut prev: Option<u64> = None;
-        for (n, (col, text)) in lines {
+        for ((n, _), (col, text)) in lines {
             if has_context && prev.is_some_and(|p| n > p + 1) {
                 writeln!(out, "  --")?;
             }
@@ -1768,7 +1892,8 @@ pub(crate) fn micro_source(base: &Path, tuple: &Value) -> Option<(Vec<String>, V
         if !is_match {
             continue;
         }
-        let reported = entry.split_once(':').map_or("", |(_, t)| t);
+        let raw_reported = entry.split_once(':').map_or("", |(_, t)| t);
+        let (_, reported) = strip_col_tag(raw_reported);
         let actual = lines.get((n as usize).checked_sub(1)?)?;
         let actual_alnum = letters_and_digits(actual);
         let mut cursor = 0usize;
@@ -1814,22 +1939,23 @@ fn micro_window(
     after: u64,
     cap: usize,
 ) -> Value {
-    let mut rows: BTreeMap<u64, String> = BTreeMap::new();
-    for &n in hits {
+    let hit_set: std::collections::BTreeSet<u64> = hits.iter().copied().collect();
+    let mut rows: BTreeMap<(u64, usize), String> = BTreeMap::new();
+    for &n in &hit_set {
         let first = n.saturating_sub(before).max(1);
         let last = (n + after).min(lines.len() as u64);
         for k in first..=last {
-            if k != n {
-                rows.entry(k)
+            if !hit_set.contains(&k) {
+                rows.entry((k, 0))
                     .or_insert_with(|| format!("{k}-{}", micro_line(&lines[k as usize - 1], cap)));
             }
         }
     }
-    for entry in shown {
+    for (idx, entry) in shown.iter().enumerate() {
         if let Some(s) = entry.as_str()
             && let Some((n, true)) = agent_line_number(s)
         {
-            rows.insert(n, s.to_owned());
+            rows.insert((n, idx + 1), s.to_owned());
         }
     }
     rows.into_values()
@@ -2385,7 +2511,8 @@ pub fn run_grep_with_client(
     let human = !opts.agent && !opts.json;
     let initial_file_slice = is_empty_pattern_file_slice(&opts);
     let initial_dir_slice = is_empty_pattern_dir_slice(&opts);
-    let force_tier0 = std::env::var_os("HYPERDRIVE_TIER0").is_some_and(|v| v == "1");
+    let force_tier0 =
+        opts.no_daemon || std::env::var_os("HYPERDRIVE_TIER0").is_some_and(|v| v == "1");
     let skip_connect = ((initial_file_slice || initial_dir_slice)
         && opts.pending_scopes.is_empty())
         || force_tier0;
@@ -2460,8 +2587,12 @@ pub fn run_grep_with_client(
     }
     if !skipped_scopes.is_empty() && !opts.quiet {
         if opts.agent && opts.toon && !opts.json {
-            writeln!(out, "# warn_missing: {}", skipped_scopes.join(" "))
-                .map_err(|e| e.to_string())?;
+            if let Err(e) = writeln!(out, "# warn_missing: {}", skipped_scopes.join(" ")) {
+                if is_broken_pipe(&e) {
+                    return Ok(0);
+                }
+                return Err(e.to_string());
+            }
         } else if human {
             eprintln!(
                 "{prog}: warning: skipped missing path(s): {}",
@@ -2478,6 +2609,16 @@ pub fn run_grep_with_client(
     }
     let mut any_match = dir_slice;
     let mut totals = StatsTotals::default();
+    let emit_tty_footer = is_tty
+        && human
+        && !opts.quiet
+        && !opts.toon
+        && opts.output == Output::Matches
+        && !opts.files_without_match
+        && !opts.vimgrep
+        && !file_slice
+        && !dir_slice;
+    let mut tty_summary = format::GrepTtySummary::new();
     let scopes = opts.scopes.clone();
     if opts.agent
         && opts.toon
@@ -2620,11 +2761,18 @@ pub fn run_grep_with_client(
             }
         } else {
             totals.add(&reply);
+            if emit_tty_footer {
+                tty_summary.add(&reply);
+            }
             any_match |= reply_has_matches(&reply, false);
         }
         if !opts.quiet {
-            write_grep_output_for_terminal(out, &reply, &opts, is_tty)
-                .map_err(|e| e.to_string())?;
+            if let Err(e) = write_grep_output_for_terminal(out, &reply, &opts, is_tty) {
+                if is_broken_pipe(&e) {
+                    return Ok(0);
+                }
+                return Err(e.to_string());
+            }
             if human {
                 for note in grep_notes(&reply) {
                     eprintln!("{prog}: {note}");
@@ -2661,7 +2809,7 @@ pub fn run_grep_with_client(
         let total_bytes = (opts.output == Output::Count && opts.with_sizes && totals.has_bytes)
             .then_some(totals.bytes);
         if opts.toon && !opts.json {
-            writeln!(
+            if let Err(e) = writeln!(
                 out,
                 "{}",
                 crate::toon_sigil::grep_sum_line_with_bytes(
@@ -2669,8 +2817,12 @@ pub fn run_grep_with_client(
                     totals.matched,
                     total_bytes
                 )
-            )
-            .map_err(|e| e.to_string())?;
+            ) {
+                if is_broken_pipe(&e) {
+                    return Ok(0);
+                }
+                return Err(e.to_string());
+            }
         } else {
             let sum = match total_bytes {
                 Some(b) => {
@@ -2678,10 +2830,42 @@ pub fn run_grep_with_client(
                 }
                 None => json!({"sum": {"m": totals.matches, "files": totals.matched}}),
             };
-            serde_json::to_writer(&mut *out, &sum).map_err(|e| e.to_string())?;
-            out.write_all(b"\n").map_err(|e| e.to_string())?;
+            if let Err(e) = serde_json::to_writer(&mut *out, &sum) {
+                if e.io_error_kind() == Some(io::ErrorKind::BrokenPipe) {
+                    return Ok(0);
+                }
+                return Err(e.to_string());
+            }
+            if let Err(e) = out.write_all(b"\n") {
+                if is_broken_pipe(&e) {
+                    return Ok(0);
+                }
+                return Err(e.to_string());
+            }
         }
-        out.flush().map_err(|e| e.to_string())?;
+        if let Err(e) = out.flush() {
+            if is_broken_pipe(&e) {
+                return Ok(0);
+            }
+            return Err(e.to_string());
+        }
+    }
+    if emit_tty_footer {
+        let footer = tty_summary.format_footer(started.elapsed().as_micros() as u64);
+        if let Err(e) = writeln!(out, "{footer}") {
+            if is_broken_pipe(&e) {
+                crate::debug_log::log_event("broken_pipe", "grep:tty_footer", Some(0));
+                return Ok(0);
+            }
+            return Err(e.to_string());
+        }
+        if let Err(e) = out.flush() {
+            if is_broken_pipe(&e) {
+                crate::debug_log::log_event("broken_pipe", "grep:tty_footer_flush", Some(0));
+                return Ok(0);
+            }
+            return Err(e.to_string());
+        }
     }
     if opts.stats && human && !opts.quiet {
         eprintln!(
@@ -3831,5 +4015,26 @@ mod tests {
 
         srv.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn include_secrets_and_threads_flags_wire_into_grep_request() {
+        let o = parse(&["-a", "--include-secrets", "--threads", "8", "hf_token"]);
+        assert!(o.include_secrets());
+        assert_eq!(o.threads(), Some(8));
+        let (req, _) = build_grep_request(&o);
+        assert_eq!(req["redact_secrets"], false);
+        assert_eq!(req["include_secrets"], true);
+        assert_eq!(req["threads"], 8);
+
+        let o2 = parse(&["-a", "--no-redact", "--threads=12", "AKIA"]);
+        assert!(o2.include_secrets());
+        assert_eq!(o2.threads(), Some(12));
+
+        let def = parse(&["-a", "AKIA"]);
+        assert!(!def.include_secrets());
+        let (req_def, _) = build_grep_request(&def);
+        assert_eq!(req_def["redact_secrets"], true);
+        assert!(req_def.get("include_secrets").is_none());
     }
 }

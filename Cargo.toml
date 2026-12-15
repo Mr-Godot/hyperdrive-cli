@@ -21,6 +21,8 @@ path = "src/bin/hyp.rs"
 
 [dependencies]
 serde_json = "1"
+# SIMD substring / rare-byte / newline scanning for Tier 0 direct search (MIT/Unlicense, 0 deps).
+memchr = "2"
 # Tier 0 direct-scan fallback regex (small, fast to build; ASCII case folding only).
 regex-lite = "0.1"
 

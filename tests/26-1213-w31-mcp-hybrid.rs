@@ -354,7 +354,11 @@ fn w31_mcp_hybrid_eager_mcp_sets_tool_search_false_with_zero_denied_tools_and_pa
     let printed = run_setup(&home.0, &["--print-rules"]);
     let hyp_rules = String::from_utf8(printed.stdout).unwrap();
     let claude_rules = fs::read_to_string(home.0.join(".claude/CLAUDE.md")).unwrap();
-    assert!(claude_rules.len() <= 296 && claude_rules.contains("MUST run hyp FIRST"));
+    assert!(
+        claude_rules.len() <= 190
+            && claude_rules.contains(">=10 files")
+            && claude_rules.contains("empty/greenfield")
+    );
     assert_eq!(
         fs::read_to_string(home.0.join(".gemini/GEMINI.md")).unwrap(),
         hyp_rules

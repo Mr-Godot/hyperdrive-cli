@@ -32,7 +32,7 @@ const MAX_AUTO_SIZE_SUBDIRS: usize = 128;
 /// Target byte budget (~180 BPE tokens at ~4 B/tok) for default `hyp map` output.
 const DEFAULT_MAP_BYTE_BUDGET: usize = 720;
 const MAX_WINDOW_FILES: usize = 8;
-const MAX_WINDOW_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_WINDOW_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const FALLBACK_WALK_LIMIT: usize = 50_000;
 const FALLBACK_WALK_BUDGET: Duration = Duration::from_millis(250);
 
@@ -121,7 +121,7 @@ pub fn map_help_text(prog: &str) -> String {
 }
 
 pub fn print_map_help(prog: &str) {
-    println!("{}", map_help_text(prog));
+    let _ = writeln!(io::stdout().lock(), "{}", map_help_text(prog));
 }
 
 #[derive(Debug, Clone)]
@@ -1232,8 +1232,18 @@ pub fn run_map_with_client(
     let map = build_map_with_client(&opts, shared_client, tried_connect);
     if opts.json {
         let v = render_map_json(&map, opts.max_entries);
-        serde_json::to_writer(&mut *out, &v).map_err(|e| e.to_string())?;
-        out.write_all(b"\n").map_err(|e| e.to_string())?;
+        if let Err(e) = serde_json::to_writer(&mut *out, &v) {
+            if e.io_error_kind() == Some(io::ErrorKind::BrokenPipe) {
+                return Ok(0);
+            }
+            return Err(e.to_string());
+        }
+        if let Err(e) = out.write_all(b"\n") {
+            if crate::grep::is_broken_pipe(&e) {
+                return Ok(0);
+            }
+            return Err(e.to_string());
+        }
     } else {
         let text = render_map_text_with(
             &map,
@@ -1241,9 +1251,19 @@ pub fn run_map_with_client(
             !opts.explicit_max_entries,
             opts.exact_bytes,
         );
-        out.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        if let Err(e) = out.write_all(text.as_bytes()) {
+            if crate::grep::is_broken_pipe(&e) {
+                return Ok(0);
+            }
+            return Err(e.to_string());
+        }
     }
-    out.flush().map_err(|e| e.to_string())?;
+    if let Err(e) = out.flush() {
+        if crate::grep::is_broken_pipe(&e) {
+            return Ok(0);
+        }
+        return Err(e.to_string());
+    }
     Ok(0)
 }
 
@@ -1572,6 +1592,7 @@ pub fn window_agent_long_lines(reply: &mut Value, opts: &GrepOpts, cap: usize) {
                 crate::grep::agent_line_number(s).is_some_and(|(_, is_match)| is_match)
                     && s.split_once(':').is_some_and(|(_, txt)| {
                         txt != "<redacted-secret-file>"
+                            && crate::grep::strip_col_tag(txt).0.is_none()
                             && ((allow_overflow && txt.contains(" ... "))
                                 || (!txt.contains(" ... ")
                                     && (txt.starts_with("...")
@@ -1586,10 +1607,11 @@ pub fn window_agent_long_lines(reply: &mut Value, opts: &GrepOpts, cap: usize) {
             continue;
         }
         let path = base.join(&rel);
-        if path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(tier0::is_secret_file)
+        if !opts.include_secrets()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(tier0::is_secret_file)
         {
             continue;
         }
@@ -1612,17 +1634,31 @@ pub fn window_agent_long_lines(reply: &mut Value, opts: &GrepOpts, cap: usize) {
             .split('\n')
             .map(|l| l.strip_suffix('\r').unwrap_or(l))
             .collect();
+        let opt_matcher = tier0::Matcher::new(opts).ok();
+        let per_line_cap = if opts.per_file.is_none() && !opts.quiet {
+            16usize
+        } else {
+            (opts.per_file.unwrap_or(3) as usize).clamp(1, 16)
+        };
 
-        for entry in entries.iter_mut() {
+        let mut updated_entries: Vec<Value> = Vec::with_capacity(entries.len());
+        for entry in entries.drain(..) {
             let Some(s) = entry.as_str() else {
+                updated_entries.push(entry);
                 continue;
             };
             let Some((line_no, true)) = crate::grep::agent_line_number(s) else {
+                updated_entries.push(entry);
                 continue;
             };
             let Some((_, reported)) = s.split_once(':') else {
+                updated_entries.push(entry);
                 continue;
             };
+            if crate::grep::strip_col_tag(reported).0.is_some() {
+                updated_entries.push(entry);
+                continue;
+            }
             let looks_tail_clipped = allow_overflow
                 && reported.ends_with("...")
                 && reported.chars().count() >= tail_clip_floor;
@@ -1634,19 +1670,23 @@ pub fn window_agent_long_lines(reply: &mut Value, opts: &GrepOpts, cap: usize) {
                     && !looks_tier0_windowed
                     && reported.chars().count() <= cap)
             {
+                updated_entries.push(entry);
                 continue;
             }
             let Some(&actual) = (line_no as usize)
                 .checked_sub(1)
                 .and_then(|idx| lines.get(idx))
             else {
+                updated_entries.push(entry);
                 continue;
             };
             let cleaned = format::agent_clean(&actual.replace('\t', "    "));
             let cleaned_chars = cleaned.chars().count();
             if cleaned_chars <= cap {
                 if reported != cleaned {
-                    *entry = Value::String(format!("{line_no}:{cleaned}"));
+                    updated_entries.push(Value::String(format!("{line_no}:{cleaned}")));
+                } else {
+                    updated_entries.push(entry);
                 }
                 continue;
             }
@@ -1654,7 +1694,7 @@ pub fn window_agent_long_lines(reply: &mut Value, opts: &GrepOpts, cap: usize) {
                 let extra = cleaned.len().saturating_sub(reported.len());
                 if extra <= overflow_remaining {
                     overflow_remaining -= extra;
-                    *entry = Value::String(format!("{line_no}:{cleaned}"));
+                    updated_entries.push(Value::String(format!("{line_no}:{cleaned}")));
                     continue;
                 }
             }
@@ -1669,26 +1709,88 @@ pub fn window_agent_long_lines(reply: &mut Value, opts: &GrepOpts, cap: usize) {
                 let extra = compacted.len().saturating_sub(reported.len());
                 if comp_chars <= cap || extra <= overflow_remaining {
                     overflow_remaining = overflow_remaining.saturating_sub(extra);
-                    *entry = Value::String(format!("{line_no}:{compacted}"));
+                    updated_entries.push(Value::String(format!("{line_no}:{compacted}")));
                     continue;
                 }
             }
-            if looks_tier0_windowed && comp_chars == cleaned_chars {
-                continue;
-            }
-            let Some(byte_pos) = find_match_byte_on_line(&compacted, reported, opts)
-                .or_else(|| find_match_byte_on_line(&cleaned, reported, opts))
-            else {
-                continue;
-            };
             let target = if comp_chars <= cleaned_chars {
                 compacted.as_str()
             } else {
                 cleaned.as_str()
             };
-            let windowed = window_around_match_byte(target, byte_pos, cap);
-            *entry = Value::String(format!("{line_no}:{windowed}"));
+            // On ultra-long lines (> 480 chars), extract all separated match windows up to
+            // `per_line_cap` so minified single-line JSON bundles never drop deep matches (#138).
+            if let Some(ref m) = opt_matcher {
+                let mut spans: Vec<(usize, usize)> = Vec::new();
+                let mut from = 0usize;
+                let mut cover_end = 0usize;
+                while spans.len() < per_line_cap && from < target.len() {
+                    let Some((ms, me)) = m.find_at(target, from) else {
+                        break;
+                    };
+                    if ms >= target.len() {
+                        break;
+                    }
+                    let me = me.min(target.len());
+                    if spans.is_empty() || me > cover_end {
+                        spans.push((ms, me));
+                        cover_end = me.saturating_add(cap / 2);
+                    }
+                    let mut next = me.max(ms + 1);
+                    while next < target.len() && !target.is_char_boundary(next) {
+                        next += 1;
+                    }
+                    from = next;
+                }
+                if spans.len() > 1
+                    && (opts.explicit_agent || opts.auto_agent || opts.toon)
+                    && target.len() > 512
+                {
+                    for (ms, _) in spans {
+                        let col1 = ms + 1;
+                        let tag = format!("[col={col1}] ");
+                        let sub_cap = cap.saturating_sub(tag.chars().count()).max(16);
+                        let windowed = window_around_match_byte(target, ms, sub_cap);
+                        updated_entries.push(Value::String(format!("{line_no}:{tag}{windowed}")));
+                    }
+                    continue;
+                }
+                if let Some(&(ms, _)) = spans.first() {
+                    if ms + 1 > MAX_OVERFLOW_LINE_CAP {
+                        let tag = format!("[col={}] ", ms + 1);
+                        let sub_cap = cap.saturating_sub(tag.chars().count()).max(16);
+                        let windowed = window_around_match_byte(target, ms, sub_cap);
+                        updated_entries.push(Value::String(format!("{line_no}:{tag}{windowed}")));
+                    } else if !looks_tier0_windowed || comp_chars != cleaned_chars {
+                        let windowed = window_around_match_byte(target, ms, cap);
+                        updated_entries.push(Value::String(format!("{line_no}:{windowed}")));
+                    } else {
+                        updated_entries.push(entry);
+                    }
+                    continue;
+                }
+            }
+            if looks_tier0_windowed && comp_chars == cleaned_chars {
+                updated_entries.push(entry);
+                continue;
+            }
+            let Some(byte_pos) = find_match_byte_on_line(&compacted, reported, opts)
+                .or_else(|| find_match_byte_on_line(&cleaned, reported, opts))
+            else {
+                updated_entries.push(entry);
+                continue;
+            };
+            if byte_pos + 1 > MAX_OVERFLOW_LINE_CAP {
+                let tag = format!("[col={}] ", byte_pos + 1);
+                let sub_cap = cap.saturating_sub(tag.chars().count()).max(16);
+                let windowed = window_around_match_byte(target, byte_pos, sub_cap);
+                updated_entries.push(Value::String(format!("{line_no}:{tag}{windowed}")));
+            } else {
+                let windowed = window_around_match_byte(target, byte_pos, cap);
+                updated_entries.push(Value::String(format!("{line_no}:{windowed}")));
+            }
         }
+        *entries = updated_entries;
     }
 }
 

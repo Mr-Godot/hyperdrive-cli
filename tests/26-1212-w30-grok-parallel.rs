@@ -128,7 +128,11 @@ fn w30_grok_rules_block_is_isolated_to_grok_and_preserves_claude_and_agy_byte_fo
     let claude_txt = fs::read_to_string(home.0.join(".claude/CLAUDE.md")).unwrap();
     let agy_txt = fs::read_to_string(home.0.join(".gemini/GEMINI.md")).unwrap();
     let codex_txt = fs::read_to_string(home.0.join(".codex/AGENTS.md")).unwrap();
-    assert!(claude_txt.len() <= 296 && claude_txt.contains("MUST run hyp FIRST"));
+    assert!(
+        claude_txt.len() <= 190
+            && claude_txt.contains(">=10 files")
+            && claude_txt.contains("empty/greenfield")
+    );
     assert_eq!(agy_txt, hyp_rules);
     assert_eq!(codex_txt, hyp_rules);
 

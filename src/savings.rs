@@ -501,7 +501,19 @@ fn touch_worker_slot(explicit_session: Option<&str>) -> (u64, bool) {
     let my_hash = current_worker_hash(explicit_session);
 
     let mut slots = read_worker_slots(&wpath);
-    let seen_before = slots.iter().any(|&(h, _)| h == my_hash);
+    let prev_ts = slots
+        .iter()
+        .find(|&&(h, _)| h == my_hash)
+        .map(|&(_, ts)| ts);
+    let seen_before = prev_ts.is_some();
+    let any_expired = slots.iter().any(|&(_, ts)| ts < cutoff);
+    if let Some(ts) = prev_ts
+        && !any_expired
+        && slots.len() <= MAX_WORKER_SLOTS
+        && now.saturating_sub(ts) < 5_000
+    {
+        return (slots.len() as u64, false);
+    }
     slots.retain(|&(h, ts)| ts >= cutoff && h != my_hash);
     slots.push((my_hash, now));
     if slots.len() > MAX_WORKER_SLOTS {
@@ -573,11 +585,26 @@ fn save_ledger(path: &Path, l: &Ledger, peak_workers: u64, unique_workers: u64) 
     if let Some(dir) = path.parent().filter(|p| fs::create_dir_all(p).is_ok()) {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = dir.join(format!(".s-{}-{seq}.tmp", process::id()));
-        let map = to_map_with_concurrency(l, peak_workers, unique_workers);
-        if let Ok(b) = serde_json::to_vec(&Value::Object(map))
-            && fs::write(&tmp, b).is_ok()
-            && fs::rename(&tmp, path).is_err()
-        {
+        let body = format!(
+            "{{\"v\":1,\"{}\":{},\"{}\":{},\"{}\":{},\"{}\":{},\"{}\":{},\"{}\":{},\"{}\":{},\"{}\":{}}}",
+            KEYS[0],
+            l[0],
+            KEYS[1],
+            l[1],
+            KEYS[2],
+            l[2],
+            KEYS[3],
+            l[3],
+            KEYS[4],
+            l[4],
+            KEYS[5],
+            l[5],
+            KEY_PEAK_WORKERS,
+            peak_workers,
+            KEY_UNIQUE_WORKERS,
+            unique_workers,
+        );
+        if fs::write(&tmp, body.as_bytes()).is_ok() && fs::rename(&tmp, path).is_err() {
             let _ = fs::remove_file(&tmp);
         }
     }
@@ -761,6 +788,40 @@ fn round_n(v: f64, scale: f64) -> f64 {
     (v * scale).round() / scale
 }
 
+/// Honest disclosure label printed alongside modeled compression savings (`#143`).
+pub const MODELED_BASIS_LABEL: &str = "Modeled CLI Output Compression (local stdout bytes vs raw grep equivalent; not a live provider billing invoice)";
+
+fn is_broken_pipe_io(e: &io::Error) -> bool {
+    if e.kind() == io::ErrorKind::BrokenPipe {
+        return true;
+    }
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(32) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(e.raw_os_error(), Some(109 | 232)) {
+        return true;
+    }
+    false
+}
+
+fn write_line_checked(out: &mut impl Write, line: &str) -> Result<bool, String> {
+    match writeln!(out, "{line}") {
+        Ok(()) => Ok(true),
+        Err(e) if is_broken_pipe_io(&e) => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn flush_checked(out: &mut impl Write) -> Result<bool, String> {
+    match out.flush() {
+        Ok(()) => Ok(true),
+        Err(e) if is_broken_pipe_io(&e) => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 pub fn format_quota_headline(m: &SavingsMetrics) -> String {
     format!(
         "{:.1}x more coding tasks per 5-hour subscription window",
@@ -820,6 +881,7 @@ pub fn format_dollars_block_for_model(m: &SavingsMetrics, selected: ModelId) -> 
         fmt_count(m.direct_payload_tokens_saved),
         fmt_count(m.amplified_context_tokens_saved),
     ));
+    lines.push(format!("  Basis: {MODELED_BASIS_LABEL}"));
     lines.push(format!(
         "  Selected [{:<10}]: {} cache-weighted session ({} direct; uncached ref {} never used for headline)",
         sel_cost.pricing.slug,
@@ -943,6 +1005,11 @@ pub fn format_receipt_box(m: &SavingsMetrics, selected: ModelId, c: ConcurrencyS
             "Post-Seat Org Tier:",
             format!("{} ({}, {})", tier.label, tier.cap_display, tier_price),
         ),
+        row(
+            "Measurement Basis:",
+            "Modeled CLI Output Compression".into(),
+        ),
+        row("Caveat:", "local stdout vs grep equiv (not billing)".into()),
         border,
     ]
     .join("\n")
@@ -1011,6 +1078,8 @@ pub fn run_savings(opts: SavingsOpts, out: &mut impl Write) -> Result<i32, Strin
             );
         }
         obj.insert("ok".into(), true.into());
+        obj.insert("basis".into(), MODELED_BASIS_LABEL.into());
+        obj.insert("modeled_compression_only".into(), true.into());
         obj.insert("payload_pct_saved".into(), pct_r.into());
         obj.insert("api_usd_saved".into(), usd.into());
         obj.insert(
@@ -1111,32 +1180,54 @@ pub fn run_savings(opts: SavingsOpts, out: &mut impl Write) -> Result<i32, Strin
         if opts.reset {
             obj.insert("reset".into(), true.into());
         }
-        writeln!(out, "{}", Value::Object(obj)).map_err(|e| e.to_string())?;
+        if !write_line_checked(out, &Value::Object(obj).to_string())? {
+            return Ok(0);
+        }
     } else if opts.receipt && !opts.quota && !opts.dollars {
-        writeln!(out, "{}", format_receipt_box(&m, opts.model, conc)).map_err(|e| e.to_string())?;
+        if !write_line_checked(out, &format_receipt_box(&m, opts.model, conc))? {
+            return Ok(0);
+        }
     } else {
-        writeln!(out, "{}", format_roi_line_for_model(&l, opts.model))
-            .map_err(|e| e.to_string())?;
-        writeln!(out, "{}", format_concurrency_line(conc)).map_err(|e| e.to_string())?;
-        if opts.quota {
-            writeln!(out, "{}", format_quota_block(&m)).map_err(|e| e.to_string())?;
+        if !write_line_checked(out, &format_roi_line_for_model(&l, opts.model))? {
+            return Ok(0);
         }
-        if opts.dollars {
-            writeln!(out, "{}", format_dollars_block_for_model(&m, opts.model))
-                .map_err(|e| e.to_string())?;
+        if !write_line_checked(out, &format!("Basis: {MODELED_BASIS_LABEL}"))? {
+            return Ok(0);
         }
-        if opts.receipt {
-            writeln!(out, "{}", format_receipt_box(&m, opts.model, conc))
-                .map_err(|e| e.to_string())?;
+        if !write_line_checked(out, &format_concurrency_line(conc))? {
+            return Ok(0);
+        }
+        if opts.quota && !write_line_checked(out, &format_quota_block(&m))? {
+            return Ok(0);
+        }
+        if opts.dollars
+            && !write_line_checked(out, &format_dollars_block_for_model(&m, opts.model))?
+        {
+            return Ok(0);
+        }
+        if opts.receipt && !write_line_checked(out, &format_receipt_box(&m, opts.model, conc))? {
+            return Ok(0);
         }
     }
-    out.flush().map_err(|e| e.to_string())?;
+    let _ = flush_checked(out)?;
     Ok(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct BrokenPipeWriter;
+
+    impl Write for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed pipe"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed pipe"))
+        }
+    }
 
     #[test]
     fn model_catalog_and_post_seat_tiers_cover_all_2026_profiles() {
@@ -1162,5 +1253,78 @@ mod tests {
         assert_eq!(tier_for_concurrency(50).monthly_usd, 499);
         assert_eq!(tier_for_concurrency(51).id, "sovereign_mesh");
         assert_eq!(tier_for_concurrency(250).monthly_usd, 2_500);
+    }
+
+    #[test]
+    fn modeled_compression_basis_disclosed_in_all_formats_and_broken_pipe_exits_zero() {
+        let ledger: Ledger = [4, 24_000, 3_000, 5_250, 2, 420];
+        let m = compute_metrics(&ledger);
+        let conc = ConcurrencySnapshot {
+            active_concurrent_workers: 1,
+            peak_concurrent_workers: 1,
+            unique_worker_sessions: 1,
+        };
+
+        let dollars = format_dollars_block_for_model(&m, ModelId::Blend);
+        assert!(dollars.contains(MODELED_BASIS_LABEL), "{dollars}");
+
+        let receipt = format_receipt_box(&m, ModelId::Blend, conc);
+        assert!(
+            receipt.contains("Modeled CLI Output Compression")
+                && receipt.contains("local stdout vs grep equiv (not billing)"),
+            "{receipt}"
+        );
+        for line in receipt.lines() {
+            assert_eq!(line.chars().count(), 70, "box width mismatch: {line}");
+        }
+
+        let mut text_out = Vec::new();
+        assert_eq!(
+            run_savings(SavingsOpts::default(), &mut text_out).unwrap(),
+            0
+        );
+        let text_s = String::from_utf8(text_out).unwrap();
+        assert!(text_s.contains(MODELED_BASIS_LABEL), "{text_s}");
+
+        let mut json_out = Vec::new();
+        assert_eq!(
+            run_savings(
+                SavingsOpts {
+                    json: true,
+                    ..SavingsOpts::default()
+                },
+                &mut json_out
+            )
+            .unwrap(),
+            0
+        );
+        let j: Value = serde_json::from_slice(&json_out).unwrap();
+        assert_eq!(j["basis"], MODELED_BASIS_LABEL);
+        assert_eq!(j["modeled_compression_only"], true);
+
+        let mut pipe = BrokenPipeWriter;
+        assert_eq!(run_savings(SavingsOpts::default(), &mut pipe).unwrap(), 0);
+        assert_eq!(
+            run_savings(
+                SavingsOpts {
+                    json: true,
+                    ..SavingsOpts::default()
+                },
+                &mut pipe
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            run_savings(
+                SavingsOpts {
+                    receipt: true,
+                    ..SavingsOpts::default()
+                },
+                &mut pipe
+            )
+            .unwrap(),
+            0
+        );
     }
 }

@@ -736,13 +736,24 @@ pub(crate) fn merge_find_or_recent_replies(
     let mut by_path: BTreeMap<String, Value> = BTreeMap::new();
     let mut deleted_by_path: BTreeMap<String, Value> = BTreeMap::new();
     let mut total_us: u64 = 0;
+    let mut total_searched: u64 = 0;
+    let mut has_searched = false;
     let mut any_trunc = false;
     let mut worst_cov: Option<String> = None;
     let mut cov_reason: Option<String> = None;
     let mut since_unix: Option<i64> = None;
 
-    for reply in replies {
+    for (idx, reply) in replies.into_iter().enumerate() {
         total_us = total_us.saturating_add(reply["took_us"].as_u64().unwrap_or(0));
+        let subsumed = scopes.get(idx).is_some_and(|target| {
+            scopes[..idx]
+                .iter()
+                .any(|prev| prev != target && target.starts_with(prev))
+        });
+        if !subsumed && let Some(s) = reply["searched"].as_u64() {
+            total_searched = total_searched.saturating_add(s);
+            has_searched = true;
+        }
         any_trunc |= reply["truncated"].as_bool() == Some(true);
         if let Some(cov) = reply["coverage"].as_str() {
             worst_cov = merge_coverage(worst_cov.as_deref(), Some(cov));
@@ -826,9 +837,13 @@ pub(crate) fn merge_find_or_recent_replies(
         "root": clean_path_str(&common_base),
         "coverage": worst_cov.unwrap_or_else(|| "complete".to_owned()),
         "total": total_unique,
+        "total_is_lower_bound": any_trunc,
         "truncated": truncated,
         "hits": page_hits,
     });
+    if has_searched {
+        out["searched"] = total_searched.into();
+    }
     if let Some(reason) = cov_reason {
         out["coverage_reason"] = reason.into();
     }
@@ -1210,7 +1225,9 @@ pub(crate) fn tier0_find_reply(
         "root": clean_path_str(scope),
         "coverage": if ctx.stopped { "partial" } else { "complete" },
         "total": total,
+        "total_is_lower_bound": ctx.stopped,
         "truncated": truncated,
+        "searched": ctx.visited as u64,
         "hits": page_hits,
     });
     if let Some(ts) = since_unix {

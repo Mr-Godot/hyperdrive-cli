@@ -229,7 +229,6 @@ mod platform {
 
     pub struct Transport {
         reader: BufReader<UnixStream>,
-        writer: UnixStream,
         legacy_jsonl: bool,
     }
 
@@ -256,18 +255,16 @@ mod platform {
             }
             stream.set_read_timeout(Some(IO_TIMEOUT))?;
             stream.set_write_timeout(Some(IO_TIMEOUT))?;
-            let writer = stream.try_clone()?;
             Ok(Self {
                 reader: BufReader::with_capacity(16 * 1024, stream),
-                writer,
                 legacy_jsonl: false,
             })
         }
 
         pub fn exchange(&mut self, req_bytes: &[u8]) -> Result<Vec<u8>, String> {
-            self.writer
+            self.reader
+                .get_mut()
                 .write_all(req_bytes)
-                .and_then(|()| self.writer.flush())
                 .map_err(|e| format!("helper write failed: {e}"))?;
             crate::wire::read_reply_frame(&mut self.reader)
         }
@@ -378,22 +375,226 @@ mod platform {
         fs::canonicalize(std::ffi::OsString::from_vec(bytes)).ok()
     }
 
-    pub fn default_cache_dir() -> Result<PathBuf, String> {
-        if let Some(xdg) = env::var_os("XDG_CACHE_HOME").filter(|s| !s.is_empty()) {
-            let base = fs::canonicalize(&xdg).unwrap_or_else(|_| PathBuf::from(xdg));
-            return Ok(base.join("ca.talk2me.fastfinder/hyperdrive"));
+    #[cfg(target_os = "linux")]
+    pub(super) fn linux_dir_usable_for_uid(dir: &Path, euid: u32) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        if dir.as_os_str().is_empty() {
+            return false;
         }
-        #[cfg(target_os = "macos")]
-        {
-            if let Some(user_cache) = darwin_user_cache_dir() {
-                return Ok(user_cache.join("ca.talk2me.fastfinder/hyperdrive"));
+        match fs::metadata(dir) {
+            Ok(meta) => meta.is_dir() && meta.uid() == euid,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let mut cur = dir.parent();
+                while let Some(anc) = cur {
+                    if anc.as_os_str().is_empty() {
+                        break;
+                    }
+                    match fs::metadata(anc) {
+                        Ok(meta) => {
+                            if !meta.is_dir() {
+                                return false;
+                            }
+                            if meta.uid() == euid {
+                                return true;
+                            }
+                            return meta.uid() == 0 && (meta.mode() & 0o1777) == 0o1777;
+                        }
+                        Err(anc_err) if anc_err.kind() == io::ErrorKind::NotFound => {
+                            cur = anc.parent();
+                        }
+                        Err(_) => return false,
+                    }
+                }
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn linux_passwd_home_for_uid(uid: u32) -> Option<PathBuf> {
+        use std::ffi::CStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let initial = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+        let mut buf_len = usize::try_from(initial)
+            .unwrap_or(1024)
+            .clamp(1024, 16 * 1024);
+        let mut buf = vec![0u8; buf_len];
+
+        loop {
+            let rc = unsafe {
+                libc::getpwuid_r(
+                    uid as libc::uid_t,
+                    &mut pwd,
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len(),
+                    &mut result,
+                )
+            };
+            if rc == 0 {
+                if result.is_null() || pwd.pw_dir.is_null() {
+                    return None;
+                }
+                let bytes = unsafe { CStr::from_ptr(pwd.pw_dir) }.to_bytes();
+                if bytes.is_empty() || bytes == b"/" {
+                    return None;
+                }
+                return Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)));
+            }
+            if rc == libc::ERANGE && buf_len < 128 * 1024 {
+                buf_len *= 2;
+                buf.resize(buf_len, 0);
+                continue;
+            }
+            return None;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_passwd_name_and_gid_for_uid(uid: u32) -> Option<(String, u32)> {
+        use std::ffi::CStr;
+
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let initial = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+        let mut buf_len = usize::try_from(initial)
+            .unwrap_or(1024)
+            .clamp(1024, 16 * 1024);
+        let mut buf = vec![0u8; buf_len];
+
+        loop {
+            let rc = unsafe {
+                libc::getpwuid_r(
+                    uid as libc::uid_t,
+                    &mut pwd,
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len(),
+                    &mut result,
+                )
+            };
+            if rc == 0 {
+                if result.is_null() || pwd.pw_name.is_null() {
+                    return None;
+                }
+                let name = unsafe { CStr::from_ptr(pwd.pw_name) }
+                    .to_string_lossy()
+                    .into_owned();
+                if name.is_empty() {
+                    return None;
+                }
+                return Some((name, pwd.pw_gid as u32));
+            }
+            if rc == libc::ERANGE && buf_len < 128 * 1024 {
+                buf_len *= 2;
+                buf.resize(buf_len, 0);
+                continue;
+            }
+            return None;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn linux_default_cache_dir_with(
+        euid: u32,
+        xdg_cache_home: Option<&std::ffi::OsStr>,
+        home: Option<&std::ffi::OsStr>,
+        passwd_home: Option<&Path>,
+        hyperdrive_cache_dir: Option<&std::ffi::OsStr>,
+    ) -> PathBuf {
+        if let Some(xdg) = xdg_cache_home.filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(xdg);
+            if linux_dir_usable_for_uid(&p, euid) {
+                let base = fs::canonicalize(&p).unwrap_or(p);
+                return base.join("ca.talk2me.fastfinder/hyperdrive");
             }
         }
-        let home = env::var_os("HOME")
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "HOME is not set".to_string())?;
-        let base = fs::canonicalize(&home).unwrap_or_else(|_| PathBuf::from(home));
-        Ok(base.join(".cache/ca.talk2me.fastfinder/hyperdrive"))
+        if let Some(home_os) = home.filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(home_os);
+            if p != Path::new("/") && linux_dir_usable_for_uid(&p.join(".cache"), euid) {
+                let base = fs::canonicalize(&p).unwrap_or(p);
+                return base.join(".cache/ca.talk2me.fastfinder/hyperdrive");
+            }
+        }
+        if let Some(pw) = passwd_home.filter(|p| *p != Path::new("/"))
+            && linux_dir_usable_for_uid(&pw.join(".cache"), euid)
+        {
+            let base = fs::canonicalize(pw).unwrap_or_else(|_| pw.to_path_buf());
+            return base.join(".cache/ca.talk2me.fastfinder/hyperdrive");
+        }
+        if let Some(hc) = hyperdrive_cache_dir.filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(hc);
+            if linux_dir_usable_for_uid(&p, euid) {
+                return fs::canonicalize(&p).unwrap_or(p);
+            }
+        }
+        PathBuf::from(format!(
+            "/tmp/hyperdrive-cache-{euid}/ca.talk2me.fastfinder/hyperdrive"
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn linux_resolve_daemon_root_with(
+        euid: u32,
+        home: Option<&std::ffi::OsStr>,
+        passwd_home: Option<&Path>,
+        fallback: &Path,
+    ) -> PathBuf {
+        if let Some(home_os) = home.filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(home_os);
+            if p != Path::new("/")
+                && linux_dir_usable_for_uid(&p, euid)
+                && let Ok(canon) = fs::canonicalize(&p)
+            {
+                return canon;
+            }
+        }
+        if let Some(pw) = passwd_home.filter(|p| *p != Path::new("/"))
+            && linux_dir_usable_for_uid(pw, euid)
+            && let Ok(canon) = fs::canonicalize(pw)
+        {
+            return canon;
+        }
+        fs::canonicalize(fallback).unwrap_or_else(|_| fallback.to_path_buf())
+    }
+
+    pub fn default_cache_dir() -> Result<PathBuf, String> {
+        #[cfg(target_os = "linux")]
+        {
+            let uid = unsafe { libc::geteuid() };
+            let xdg = env::var_os("XDG_CACHE_HOME");
+            let home = env::var_os("HOME");
+            let pw_home = linux_passwd_home_for_uid(uid);
+            let hc = env::var_os("HYPERDRIVE_CACHE_DIR");
+            Ok(linux_default_cache_dir_with(
+                uid,
+                xdg.as_deref(),
+                home.as_deref(),
+                pw_home.as_deref(),
+                hc.as_deref(),
+            ))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if let Some(xdg) = env::var_os("XDG_CACHE_HOME").filter(|s| !s.is_empty()) {
+                let base = fs::canonicalize(&xdg).unwrap_or_else(|_| PathBuf::from(xdg));
+                return Ok(base.join("ca.talk2me.fastfinder/hyperdrive"));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(user_cache) = darwin_user_cache_dir() {
+                    return Ok(user_cache.join("ca.talk2me.fastfinder/hyperdrive"));
+                }
+            }
+            let home = env::var_os("HOME")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "HOME is not set".to_string())?;
+            let base = fs::canonicalize(&home).unwrap_or_else(|_| PathBuf::from(home));
+            Ok(base.join(".cache/ca.talk2me.fastfinder/hyperdrive"))
+        }
     }
 
     fn pid_alive(pid: u32) -> bool {
@@ -670,15 +871,30 @@ mod platform {
             let _ = fs::remove_file(&sock_canon);
         }
 
-        let home_raw = env::var_os("HOME")
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "HOME is not set".to_string())?;
-        let root = fs::canonicalize(&home_raw).map_err(|e| {
-            format!(
-                "cannot canonicalize HOME ({}): {e}",
-                Path::new(&home_raw).display()
+        #[cfg(target_os = "linux")]
+        let root = {
+            let uid = unsafe { libc::geteuid() };
+            let home_raw = env::var_os("HOME");
+            let pw_home = linux_passwd_home_for_uid(uid);
+            linux_resolve_daemon_root_with(
+                uid,
+                home_raw.as_deref(),
+                pw_home.as_deref(),
+                &cache_canon,
             )
-        })?;
+        };
+        #[cfg(not(target_os = "linux"))]
+        let root = {
+            let home_raw = env::var_os("HOME")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "HOME is not set".to_string())?;
+            fs::canonicalize(&home_raw).map_err(|e| {
+                format!(
+                    "cannot canonicalize HOME ({}): {e}",
+                    Path::new(&home_raw).display()
+                )
+            })?
+        };
         let bin = find_helper_binary()?;
 
         let attempt = spawn_once(&bin, &root, &sock_dir, &cache_canon, &sock_canon, true)?;
@@ -822,9 +1038,13 @@ mod platform {
                 ));
             }
         }
+        let mut helper_pid: Option<u32> = None;
+        let mut helper_backend: Option<String> = None;
         let healthy = match connected {
             Some((_, mut client)) => match client.request(json!({"op": "info"})) {
                 Ok(info) if info["ok"] == true => {
+                    helper_pid = info["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
+                    helper_backend = info["backend"].as_str().map(str::to_owned);
                     lines.push(format!(
                         "ok    helper pid {}: root {}, {} entries, coverage {}{}",
                         info["pid"].as_u64().unwrap_or(0),
@@ -865,7 +1085,182 @@ mod platform {
                 false
             }
         };
+        #[cfg(target_os = "linux")]
+        if let Some(warn_line) = linux_broker_group_warning(helper_pid, helper_backend.as_deref()) {
+            lines.push(warn_line);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (helper_pid, helper_backend);
         (lines.join("\n"), healthy)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn broker_socket_present(broker_paths: &[(&Path, &Path)]) -> bool {
+        broker_paths.iter().any(|(dir, sock)| {
+            fs::symlink_metadata(sock).is_ok()
+                || (fs::symlink_metadata(dir).is_ok()
+                    && fs::symlink_metadata(sock)
+                        .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied))
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn parse_passwd_user_and_gid(passwd_text: &str, uid: u32) -> Option<(String, u32)> {
+        for line in passwd_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut parts = trimmed.split(':');
+            let name = parts.next()?.trim();
+            let _pw = parts.next()?;
+            let entry_uid = parts.next()?.trim().parse::<u32>().ok()?;
+            let entry_gid = parts.next()?.trim().parse::<u32>().ok()?;
+            if entry_uid == uid && !name.is_empty() {
+                return Some((name.to_owned(), entry_gid));
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn parse_hyperdrive_group_gid_and_membership(
+        group_text: &str,
+        username: Option<&str>,
+        primary_gid: Option<u32>,
+        egid: u32,
+    ) -> Option<u32> {
+        for line in group_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut parts = trimmed.split(':');
+            if parts.next()?.trim() != "hyperdrive" {
+                continue;
+            }
+            let _pw = parts.next()?;
+            let gid = parts.next()?.trim().parse::<u32>().ok()?;
+            let members = parts.next().unwrap_or("");
+            let is_primary = primary_gid == Some(gid) || egid == gid;
+            let is_member = username.is_some_and(|u| members.split(',').any(|m| m.trim() == u));
+            if is_primary || is_member {
+                return Some(gid);
+            }
+            return None;
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn proc_status_has_gid(status_text: &str, target_gid: u32) -> Option<bool> {
+        let mut saw_field = false;
+        for line in status_text.lines() {
+            if let Some(rest) = line.strip_prefix("Groups:") {
+                saw_field = true;
+                if rest
+                    .split_whitespace()
+                    .filter_map(|tok| tok.parse::<u32>().ok())
+                    .any(|g| g == target_gid)
+                {
+                    return Some(true);
+                }
+            } else if let Some(rest) = line.strip_prefix("Gid:") {
+                saw_field = true;
+                if rest
+                    .split_whitespace()
+                    .take(2)
+                    .filter_map(|tok| tok.parse::<u32>().ok())
+                    .any(|g| g == target_gid)
+                {
+                    return Some(true);
+                }
+            }
+        }
+        if saw_field { Some(false) } else { None }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn linux_broker_group_warning_from(
+        euid: u32,
+        egid: u32,
+        helper_backend: Option<&str>,
+        broker_paths: &[(&Path, &Path)],
+        etc_group: &Path,
+        etc_passwd: &Path,
+        self_proc_status: &Path,
+        helper_proc_status: Option<&Path>,
+        allow_getpwuid_fallback: bool,
+    ) -> Option<String> {
+        if euid == 0 || !broker_socket_present(broker_paths) {
+            return None;
+        }
+        if helper_backend.is_some_and(|b| b != "unprivileged_posix") {
+            return None;
+        }
+        let group_text = fs::read_to_string(etc_group).ok()?;
+        let passwd_pair = fs::read_to_string(etc_passwd)
+            .ok()
+            .and_then(|text| parse_passwd_user_and_gid(&text, euid))
+            .or_else(|| {
+                if allow_getpwuid_fallback {
+                    linux_passwd_name_and_gid_for_uid(euid)
+                } else {
+                    None
+                }
+            });
+        let username = passwd_pair.as_ref().map(|(u, _)| u.as_str());
+        let primary_gid = passwd_pair.as_ref().map(|(_, g)| *g);
+        let hyperdrive_gid =
+            parse_hyperdrive_group_gid_and_membership(&group_text, username, primary_gid, egid)?;
+
+        let self_lacks = fs::read_to_string(self_proc_status)
+            .ok()
+            .and_then(|text| proc_status_has_gid(&text, hyperdrive_gid))
+            == Some(false);
+        let helper_lacks = helper_backend == Some("unprivileged_posix")
+            && helper_proc_status
+                .and_then(|p| fs::read_to_string(p).ok())
+                .and_then(|text| proc_status_has_gid(&text, hyperdrive_gid))
+                == Some(false);
+        if self_lacks || helper_lacks {
+            Some(format!(
+                "warn  linux broker group: user is in 'hyperdrive' (/etc/group) but active session/helper lacks GID {hyperdrive_gid}; re-login or restart user systemd"
+            ))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_broker_group_warning(
+        helper_pid: Option<u32>,
+        helper_backend: Option<&str>,
+    ) -> Option<String> {
+        let euid = unsafe { libc::geteuid() };
+        let egid = unsafe { libc::getegid() };
+        let helper_status_path = helper_pid.map(|pid| PathBuf::from(format!("/proc/{pid}/status")));
+        linux_broker_group_warning_from(
+            euid,
+            egid,
+            helper_backend,
+            &[
+                (
+                    Path::new("/run/hyperdrive-btrfsd"),
+                    Path::new("/run/hyperdrive-btrfsd/broker.sock"),
+                ),
+                (
+                    Path::new("/run/hyperdrive-ext4d"),
+                    Path::new("/run/hyperdrive-ext4d/broker.sock"),
+                ),
+            ],
+            Path::new("/etc/group"),
+            Path::new("/etc/passwd"),
+            Path::new("/proc/self/status"),
+            helper_status_path.as_deref(),
+            true,
+        )
     }
 }
 
@@ -1829,5 +2224,315 @@ mod tests {
             &json!({"wire": "hdb1"}),
             false
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_default_cache_and_root_skip_foreign_owned_home() {
+        use std::ffi::OsStr;
+
+        let euid = unsafe { libc::geteuid() };
+        let foreign_uid = if euid == 0 { 65_534 } else { 0 };
+        let base = std::env::temp_dir().join(format!("hd-client-uid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let owned_pw = base.join("pw-home");
+        let owned_cache = base.join("hc-cache");
+        fs::create_dir_all(&owned_pw).unwrap();
+        fs::create_dir_all(&owned_cache).unwrap();
+
+        // Foreign UID targeting directories owned by `euid` skips all owned paths and uses /tmp fallback.
+        let isolated = platform::linux_default_cache_dir_with(
+            foreign_uid,
+            Some(owned_cache.as_os_str()),
+            Some(owned_pw.as_os_str()),
+            Some(&owned_pw),
+            Some(owned_cache.as_os_str()),
+        );
+        assert_eq!(
+            isolated,
+            PathBuf::from(format!(
+                "/tmp/hyperdrive-cache-{foreign_uid}/ca.talk2me.fastfinder/hyperdrive"
+            ))
+        );
+
+        // Owned pw_home beats HYPERDRIVE_CACHE_DIR when HOME is foreign (/root when non-root) or empty.
+        let foreign_xdg = if euid != 0 {
+            Some(OsStr::new("/root/.cache"))
+        } else {
+            None
+        };
+        let foreign_home = if euid != 0 {
+            Some(OsStr::new("/root"))
+        } else {
+            Some(OsStr::new(""))
+        };
+        let resolved_pw = platform::linux_default_cache_dir_with(
+            euid,
+            foreign_xdg,
+            foreign_home,
+            Some(&owned_pw),
+            Some(owned_cache.as_os_str()),
+        );
+        assert_eq!(
+            resolved_pw,
+            fs::canonicalize(&owned_pw)
+                .unwrap()
+                .join(".cache/ca.talk2me.fastfinder/hyperdrive")
+        );
+
+        // If pw_home is also unavailable, falls back to HYPERDRIVE_CACHE_DIR, then /tmp/hyperdrive-cache-<uid>.
+        let resolved_hc = platform::linux_default_cache_dir_with(
+            euid,
+            foreign_xdg,
+            foreign_home,
+            None,
+            Some(owned_cache.as_os_str()),
+        );
+        assert_eq!(resolved_hc, fs::canonicalize(&owned_cache).unwrap());
+
+        let resolved_tmp =
+            platform::linux_default_cache_dir_with(euid, foreign_xdg, foreign_home, None, None);
+        assert_eq!(
+            resolved_tmp,
+            PathBuf::from(format!(
+                "/tmp/hyperdrive-cache-{euid}/ca.talk2me.fastfinder/hyperdrive"
+            ))
+        );
+
+        // Daemon root resolution skips foreign HOME and falls back to pw_home, then cache_canon.
+        let root_pw = platform::linux_resolve_daemon_root_with(
+            euid,
+            foreign_home,
+            Some(&owned_pw),
+            &owned_cache,
+        );
+        assert_eq!(root_pw, fs::canonicalize(&owned_pw).unwrap());
+        let root_cache =
+            platform::linux_resolve_daemon_root_with(euid, foreign_home, None, &owned_cache);
+        assert_eq!(root_cache, fs::canonicalize(&owned_cache).unwrap());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_doctor_warns_on_missing_hyperdrive_supplementary_gid() {
+        let base =
+            std::env::temp_dir().join(format!("hd-doctor-broker-group-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let broker_dir = base.join("hyperdrive-btrfsd");
+        let broker_sock = broker_dir.join("broker.sock");
+        fs::create_dir_all(&broker_dir).unwrap();
+        let etc_group = base.join("group");
+        let etc_passwd = base.join("passwd");
+        let self_status = base.join("self_status");
+        let helper_status = base.join("helper_status");
+
+        fs::write(
+            &etc_passwd,
+            "benchuser:x:1000:1000::/home/benchuser:/bin/sh\n",
+        )
+        .unwrap();
+        fs::write(
+            &etc_group,
+            "benchuser:x:1000:\nhyperdrive:x:982:other,benchuser\n",
+        )
+        .unwrap();
+        fs::write(
+            &self_status,
+            "Name:\thyp\nGid:\t1000\t1000\t1000\t1000\nGroups:\t100 1000 \n",
+        )
+        .unwrap();
+        fs::write(
+            &helper_status,
+            "Name:\thyperdrive-helper\nGid:\t1000\t1000\t1000\t1000\nGroups:\t100 1000 \n",
+        )
+        .unwrap();
+
+        // No broker socket & no dir -> silent.
+        let missing_dir = base.join("absent-brokerd");
+        let missing_sock = missing_dir.join("broker.sock");
+        assert!(
+            platform::linux_broker_group_warning_from(
+                1000,
+                1000,
+                Some("unprivileged_posix"),
+                &[(&missing_dir, &missing_sock)],
+                &etc_group,
+                &etc_passwd,
+                &self_status,
+                Some(&helper_status),
+                false,
+            )
+            .is_none()
+        );
+
+        // Active broker socket + missing GID in session & unprivileged_posix helper -> exact warn.
+        fs::write(&broker_sock, b"").unwrap();
+        let warn = platform::linux_broker_group_warning_from(
+            1000,
+            1000,
+            Some("unprivileged_posix"),
+            &[(&broker_dir, &broker_sock)],
+            &etc_group,
+            &etc_passwd,
+            &self_status,
+            Some(&helper_status),
+            false,
+        )
+        .expect("must warn when user is in hyperdrive group but active session lacks GID");
+        assert_eq!(
+            warn,
+            "warn  linux broker group: user is in 'hyperdrive' (/etc/group) but active session/helper lacks GID 982; re-login or restart user systemd"
+        );
+
+        // Session refreshed (`newgrp`) while stale running helper still lacks GID -> still warns!
+        fs::write(
+            &self_status,
+            "Name:\thyp\nGid:\t1000\t1000\t1000\t1000\nGroups:\t100 982 1000 \n",
+        )
+        .unwrap();
+        assert!(
+            platform::linux_broker_group_warning_from(
+                1000,
+                1000,
+                Some("unprivileged_posix"),
+                &[(&broker_dir, &broker_sock)],
+                &etc_group,
+                &etc_passwd,
+                &self_status,
+                Some(&helper_status),
+                false,
+            )
+            .is_some()
+        );
+
+        // Both session and helper have GID 982 -> silent.
+        fs::write(
+            &helper_status,
+            "Name:\thyperdrive-helper\nGid:\t1000\t1000\t1000\t1000\nGroups:\t100 982 1000 \n",
+        )
+        .unwrap();
+        assert!(
+            platform::linux_broker_group_warning_from(
+                1000,
+                1000,
+                Some("unprivileged_posix"),
+                &[(&broker_dir, &broker_sock)],
+                &etc_group,
+                &etc_passwd,
+                &self_status,
+                Some(&helper_status),
+                false,
+            )
+            .is_none()
+        );
+
+        // Elevated broker backend already active -> silent.
+        assert!(
+            platform::linux_broker_group_warning_from(
+                1000,
+                1000,
+                Some("btrfs_broker"),
+                &[(&broker_dir, &broker_sock)],
+                &etc_group,
+                &etc_passwd,
+                &self_status,
+                Some(&helper_status),
+                false,
+            )
+            .is_none()
+        );
+
+        // Primary GID match in /etc/passwd + missing GID in /proc/self/status -> warns too.
+        fs::write(
+            &etc_passwd,
+            "benchuser:x:1000:982::/home/benchuser:/bin/sh\n",
+        )
+        .unwrap();
+        fs::write(&etc_group, "hyperdrive:x:982:\n").unwrap();
+        fs::write(
+            &self_status,
+            "Name:\thyp\nGid:\t1000\t1000\t1000\t1000\nGroups:\t1000 \n",
+        )
+        .unwrap();
+        assert!(
+            platform::linux_broker_group_warning_from(
+                1000,
+                1000,
+                None,
+                &[(&broker_dir, &broker_sock)],
+                &etc_group,
+                &etc_passwd,
+                &self_status,
+                None,
+                false,
+            )
+            .is_some()
+        );
+
+        // Non-root real chmod 0o000 broker dir probe (directory exists, socket probe PermissionDenied) triggers warning!
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let eacces_dir = base.join("hyperdrive-ext4d");
+            let eacces_sock = eacces_dir.join("broker.sock");
+            fs::create_dir_all(&eacces_dir).unwrap();
+            fs::set_permissions(&eacces_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let probe_warn = platform::linux_broker_group_warning_from(
+                1000,
+                1000,
+                None,
+                &[(&eacces_dir, &eacces_sock)],
+                &etc_group,
+                &etc_passwd,
+                &self_status,
+                None,
+                false,
+            );
+            let _ = fs::set_permissions(&eacces_dir, fs::Permissions::from_mode(0o700));
+            assert!(
+                probe_warn.is_some(),
+                "must detect broker dir with PermissionDenied on broker.sock"
+            );
+        }
+
+        // User not in hyperdrive group -> silent.
+        fs::write(
+            &etc_passwd,
+            "benchuser:x:1000:1000::/home/benchuser:/bin/sh\n",
+        )
+        .unwrap();
+        assert!(
+            platform::linux_broker_group_warning_from(
+                1000,
+                1000,
+                Some("unprivileged_posix"),
+                &[(&broker_dir, &broker_sock)],
+                &etc_group,
+                &etc_passwd,
+                &self_status,
+                Some(&helper_status),
+                false,
+            )
+            .is_none()
+        );
+
+        // euid == 0 -> silent.
+        assert!(
+            platform::linux_broker_group_warning_from(
+                0,
+                0,
+                Some("unprivileged_posix"),
+                &[(&broker_dir, &broker_sock)],
+                &etc_group,
+                &etc_passwd,
+                &self_status,
+                Some(&helper_status),
+                false,
+            )
+            .is_none()
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -145,22 +145,18 @@ pub const GROK_RULES_BLOCK: &str = "<!-- hyp:start -->
 <!-- hyp:end -->
 ";
 
-/// Dedicated `<= 296` B (`289` B, 3 inner lines) idiom card for `~/.claude/CLAUDE.md` (`EXP-W38A`):
-/// pairs with `PreToolUse` `hyp --claude-hook` (`Grep|Glob` -> instant TOON X-Ray), enforcing
-/// 1 Turn-1 multi-symbol `hyp g`, parallel `Read` + `Edit` (never `python3`/`sed`/`heredoc`), and
-/// 1 combined `cargo test` command without baiting unavailable `Grep` tool calls in `-p` mode.
+/// Minimal `179` B (`~26` inner tokens) idiom card for `~/.claude/CLAUDE.md` (`#143`, `#144`):
+/// qualifies `hyp` strictly for searching existing multi-file repos (`>=10` files) for unknown
+/// paths or symbols, and instructs Claude to skip `hyp` on empty/greenfield dirs or known paths.
 pub const CLAUDE_RULES_BLOCK: &str = "<!-- hyp:start -->
-MUST run hyp FIRST (no grep/rg/find/du/`|head`/`|tail`;exact/eof=full;tests=none=0 tests)
-1) Put ALL symbols in 1 Turn-1 hyp g 'A|B|C|D' (no 2nd hyp g);hyp sizes DIR
-2) Use native Read + parallel Edit (NEVER python3/sed/heredoc to read or edit);1 test
+Search existing repos (>=10 files) for unknown paths/symbols with `hyp g 'A|B'`. Never run hyp on empty/greenfield dirs or known file paths.
 <!-- hyp:end -->
 ";
 
-/// Zero-tax `210` B (`<= 220` B) `UserPromptSubmit` anchor emitted into `<user-prompt-submit-hook>`
-/// after project `./CLAUDE.md` when `hyp setup --rules` configures Claude Code (`EXP-W38A`).
+/// Legacy marker retained for idempotent upgrade cleanup and `--revert` of Wave 32-40
+/// `UserPromptSubmit` rules hooks in `~/.claude/settings.json`.
 const CLAUDE_RULES_HOOK_MARKER: &str = "Use hyp for search";
 const CLAUDE_PRETOOLUSE_HOOK_MARKER: &str = "--claude-hook";
-const CLAUDE_RULES_HOOK_CMD: &str = "printf '%s\\n' \"Use hyp for search (no grep/rg/find/|head/|tail; exact/eof=full; tests=none=0 tests): put ALL symbols in 1 Turn-1 hyp g 'A|B|C|D' (no 2nd hyp g); 1 parallel Read+Edit (use [eof] for tests; no python3/sed); 1 test.\"";
 
 /// Parses the arguments after the word `setup`. `Ok(None)` means print help.
 pub fn parse_setup_args(args: &[String]) -> Result<Option<SetupOpts>, String> {
@@ -1440,52 +1436,64 @@ fn upsert_claude_eager_mcp_settings(
     Ok(STATUS_UPDATED)
 }
 
-fn upsert_claude_rules_hook(path: &Path, dry_run: bool) -> Result<&'static str, String> {
-    let mut data = load_json_or_jsonc(path)?;
-    let mut hooks_obj = match obj_get(&data, "hooks") {
-        Some(J::Obj(pairs)) => pairs.clone(),
-        _ => Vec::new(),
-    };
-    let mut ups_arr = match obj_get(&hooks_obj, "UserPromptSubmit") {
-        Some(J::Arr(items)) => items.clone(),
-        _ => Vec::new(),
-    };
-    let desired_inner = jobj(vec![
-        ("type", js("command")),
-        ("command", js(CLAUDE_RULES_HOOK_CMD)),
-        ("timeout", J::Num("5".into())),
-    ]);
-    let desired_entry = jobj(vec![("hooks", J::Arr(vec![desired_inner]))]);
-
-    let existing_idx = ups_arr.iter().position(|entry| {
-        let J::Obj(ep) = entry else {
-            return false;
-        };
-        let Some(J::Arr(inners)) = obj_get(ep, "hooks") else {
-            return false;
-        };
-        inners.iter().any(|h| {
-            let J::Obj(hp) = h else {
-                return false;
-            };
-            matches!(
-                obj_get(hp, "command"),
-                Some(J::Str(cmd)) if cmd.contains(CLAUDE_RULES_HOOK_MARKER)
-            )
-        })
-    });
-
-    if let Some(idx) = existing_idx {
-        if ups_arr[idx] == desired_entry {
-            return Ok(STATUS_ALREADY);
-        }
-        ups_arr[idx] = desired_entry;
-    } else {
-        ups_arr.push(desired_entry);
+/// Removes any legacy Wave 32-40 managed `UserPromptSubmit` echo hook (`CLAUDE_RULES_HOOK_MARKER`)
+/// while preserving user-defined `UserPromptSubmit` hooks verbatim (`#143`, `#144`).
+fn prune_legacy_claude_rules_hook(path: &Path, dry_run: bool) -> Result<&'static str, String> {
+    if !path.is_file() {
+        return Ok(STATUS_ALREADY);
     }
-
-    obj_set(&mut hooks_obj, "UserPromptSubmit", J::Arr(ups_arr));
-    obj_set(&mut data, "hooks", J::Obj(hooks_obj));
+    let mut data = load_json_or_jsonc(path)?;
+    let Some(J::Obj(mut hooks_obj)) = obj_get(&data, "hooks").cloned() else {
+        return Ok(STATUS_ALREADY);
+    };
+    let Some(J::Arr(ups_arr)) = obj_get(&hooks_obj, "UserPromptSubmit").cloned() else {
+        return Ok(STATUS_ALREADY);
+    };
+    let mut new_arr = Vec::with_capacity(ups_arr.len());
+    let mut changed = false;
+    for entry in ups_arr {
+        if let J::Obj(mut ep) = entry {
+            if let Some(J::Arr(inners)) = obj_get(&ep, "hooks").cloned() {
+                let before_n = inners.len();
+                let kept: Vec<J> = inners
+                    .into_iter()
+                    .filter(|h| {
+                        let J::Obj(hp) = h else {
+                            return true;
+                        };
+                        !matches!(
+                            obj_get(hp, "command"),
+                            Some(J::Str(cmd)) if cmd.contains(CLAUDE_RULES_HOOK_MARKER)
+                        )
+                    })
+                    .collect();
+                if kept.len() != before_n {
+                    changed = true;
+                }
+                if !kept.is_empty() {
+                    obj_set(&mut ep, "hooks", J::Arr(kept));
+                    new_arr.push(J::Obj(ep));
+                }
+            } else {
+                new_arr.push(J::Obj(ep));
+            }
+        } else {
+            new_arr.push(entry);
+        }
+    }
+    if !changed {
+        return Ok(STATUS_ALREADY);
+    }
+    if new_arr.is_empty() {
+        hooks_obj.retain(|(k, _)| k != "UserPromptSubmit");
+    } else {
+        obj_set(&mut hooks_obj, "UserPromptSubmit", J::Arr(new_arr));
+    }
+    if hooks_obj.is_empty() {
+        data.retain(|(k, _)| k != "hooks");
+    } else {
+        obj_set(&mut data, "hooks", J::Obj(hooks_obj));
+    }
     if !dry_run {
         atomic_write_text(path, &(py_dumps(&J::Obj(data)) + "\n"), 0o600)?;
     }
@@ -2863,7 +2871,7 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
             let mut targets = vec![pstr(&path)];
             if name == "claude" {
                 let c_settings = c_dir.join("settings.json");
-                if upsert_claude_rules_hook(&c_settings, opts.dry_run)? == STATUS_UPDATED {
+                if prune_legacy_claude_rules_hook(&c_settings, opts.dry_run)? == STATUS_UPDATED {
                     st = STATUS_UPDATED;
                 }
                 let hyp_p = (!env.hyp_bin.is_empty()).then(|| Path::new(env.hyp_bin.as_str()));
@@ -4213,6 +4221,44 @@ fn request_content_index() -> J {
     }
 }
 
+fn is_broken_pipe_io(e: &io::Error) -> bool {
+    if e.kind() == io::ErrorKind::BrokenPipe {
+        return true;
+    }
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(32) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(e.raw_os_error(), Some(109 | 232)) {
+        return true;
+    }
+    false
+}
+
+fn write_writer_checked(out: &mut impl Write, text: &str) -> Result<bool, String> {
+    match out.write_all(text.as_bytes()) {
+        Ok(()) => {}
+        Err(e) if is_broken_pipe_io(&e) => return Ok(false),
+        Err(e) => return Err(e.to_string()),
+    }
+    match out.flush() {
+        Ok(()) => Ok(true),
+        Err(e) if is_broken_pipe_io(&e) => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn write_stdout_checked(text: &str) -> Result<bool, String> {
+    let mut out = io::stdout().lock();
+    write_writer_checked(&mut out, text)
+}
+
+fn writeln_stdout_checked(line: &str) -> Result<bool, String> {
+    let mut out = io::stdout().lock();
+    write_writer_checked(&mut out, &format!("{line}\n"))
+}
+
 /// `hd revert` / `hyp revert` / `hyp setup --revert` entry point.
 pub fn run_revert(_prog: &str, opts: &RevertOpts) -> Result<i32, String> {
     let exe = env::current_exe()
@@ -4230,11 +4276,11 @@ pub fn run_revert(_prog: &str, opts: &RevertOpts) -> Result<i32, String> {
     }
 
     if opts.json {
-        println!("{}", py_dumps(&summary.to_json()));
+        let _ = writeln_stdout_checked(&py_dumps(&summary.to_json()))?;
         return Ok(0);
     }
 
-    println!(
+    if !writeln_stdout_checked(&format!(
         "Hyperdrive agent revert: {} reverted, {} already clean ({} supported){}",
         summary.reverted_count(),
         summary.clean_count(),
@@ -4244,29 +4290,38 @@ pub fn run_revert(_prog: &str, opts: &RevertOpts) -> Result<i32, String> {
         } else {
             ""
         }
-    );
+    ))? {
+        return Ok(0);
+    }
     for r in &summary.results {
-        if r.status == STATUS_REVERTED || (!opts.agents.is_empty() && r.status != STATUS_SKIPPED) {
-            println!(
+        if (r.status == STATUS_REVERTED || (!opts.agents.is_empty() && r.status != STATUS_SKIPPED))
+            && !writeln_stdout_checked(&format!(
                 "  [OK] {:<18} -> {:<18} ({})",
                 r.agent,
                 r.status,
                 r.targets.join(", ")
-            );
+            ))?
+        {
+            return Ok(0);
         }
     }
     for r in &summary.rules {
-        if r.status == STATUS_REVERTED {
-            println!(
+        if r.status == STATUS_REVERTED
+            && !writeln_stdout_checked(&format!(
                 "  [OK] rules {:<12} -> {:<18} ({})",
                 r.agent,
                 r.status,
                 r.targets.join(", ")
-            );
+            ))?
+        {
+            return Ok(0);
         }
     }
     if !summary.removed_links.is_empty() {
-        println!("  removed CLI links: {}", summary.removed_links.join(", "));
+        let _ = writeln_stdout_checked(&format!(
+            "  removed CLI links: {}",
+            summary.removed_links.join(", ")
+        ))?;
     }
     Ok(0)
 }
@@ -4277,7 +4332,7 @@ pub fn run_setup(prog: &str, opts: &SetupOpts) -> Result<i32, String> {
         return run_revert(prog, &opts.to_revert_opts());
     }
     if opts.print_rules {
-        print!("{HYP_RULES_BLOCK}");
+        let _ = write_stdout_checked(HYP_RULES_BLOCK)?;
         return Ok(0);
     }
     let exe = env::current_exe()
@@ -4291,7 +4346,8 @@ pub fn run_setup(prog: &str, opts: &SetupOpts) -> Result<i32, String> {
     senv.mcp_bin = match mcp {
         Some(m) => m,
         None if opts.dry_run => {
-            eprintln!(
+            let _ = writeln!(
+                io::stderr().lock(),
                 "{prog} setup: warning: hyperdrive-mcp not found; dry run uses the placeholder '{MCP_PLACEHOLDER}'"
             );
             MCP_PLACEHOLDER.to_owned()
@@ -4331,11 +4387,11 @@ pub fn run_setup(prog: &str, opts: &SetupOpts) -> Result<i32, String> {
                 pairs.push(("content_index".into(), c.clone()));
             }
         }
-        println!("{}", py_dumps(&j));
+        let _ = writeln_stdout_checked(&py_dumps(&j))?;
         return Ok(0);
     }
 
-    println!(
+    if !writeln_stdout_checked(&format!(
         "Hyperdrive agent setup: {}/{} agents configured (mcp={}){}",
         summary.configured_count(),
         summary.results.len(),
@@ -4345,42 +4401,53 @@ pub fn run_setup(prog: &str, opts: &SetupOpts) -> Result<i32, String> {
         } else {
             ""
         }
-    );
+    ))? {
+        return Ok(0);
+    }
     for r in &summary.results {
-        if r.status != STATUS_SKIPPED {
-            println!(
+        if r.status != STATUS_SKIPPED
+            && !writeln_stdout_checked(&format!(
                 "  [OK] {:<18} -> {:<18} ({})",
                 r.agent,
                 r.status,
                 r.targets.join(", ")
-            );
+            ))?
+        {
+            return Ok(0);
         }
     }
-    println!("  hd/hyp sibling link: {sibling}");
+    if !writeln_stdout_checked(&format!("  hd/hyp sibling link: {sibling}"))? {
+        return Ok(0);
+    }
     if !cli_links.is_empty() {
         let desc: Vec<String> = cli_links.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        println!("  cli links: {}", desc.join(", "));
+        if !writeln_stdout_checked(&format!("  cli links: {}", desc.join(", ")))? {
+            return Ok(0);
+        }
     }
     for r in &summary.rules {
-        println!(
+        if !writeln_stdout_checked(&format!(
             "  [OK] rules {:<12} -> {:<18} ({})",
             r.agent,
             r.status,
             r.targets.join(", ")
-        );
+        ))? {
+            return Ok(0);
+        }
     }
     if let Some(J::Obj(c)) = &content {
         let field = |k: &str| match obj_get(c, k) {
             Some(J::Str(s)) => s.clone(),
             _ => String::new(),
         };
-        if obj_get(c, "ok") == Some(&J::Bool(true)) {
-            println!("  content index: on (status={})", field("status"));
+        let line = if obj_get(c, "ok") == Some(&J::Bool(true)) {
+            format!("  content index: on (status={})", field("status"))
         } else if !field("status").is_empty() {
-            println!("  content index: {}", field("status"));
+            format!("  content index: {}", field("status"))
         } else {
-            println!("  content index: not enabled ({})", field("error"));
-        }
+            format!("  content index: not enabled ({})", field("error"))
+        };
+        let _ = writeln_stdout_checked(&line)?;
     }
     Ok(0)
 }
@@ -5539,5 +5606,57 @@ mod tests {
         );
         assert!(parse_revert_args(&argv(&["--agent", "nope"])).is_err());
         assert!(parse_revert_args(&argv(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn claude_rules_block_is_minimal_skips_greenfield_and_prunes_legacy_user_prompt_hook() {
+        assert!(
+            CLAUDE_RULES_BLOCK.len() <= 190,
+            "CLAUDE_RULES_BLOCK too long: {}B\n{CLAUDE_RULES_BLOCK}",
+            CLAUDE_RULES_BLOCK.len()
+        );
+        assert!(CLAUDE_RULES_BLOCK.contains(">=10 files"));
+        assert!(CLAUDE_RULES_BLOCK.contains("empty/greenfield"));
+        assert!(CLAUDE_RULES_BLOCK.contains("known file paths"));
+        assert!(!CLAUDE_RULES_BLOCK.contains("MUST run hyp FIRST"));
+
+        let tmp = TempDir::new("w41-prune-ups");
+        let home = &tmp.0;
+        let env = test_env(home);
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(
+            home.join(".claude/settings.json"),
+            "{\n  \"hooks\": {\n    \"UserPromptSubmit\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"echo keep-user\",\n            \"timeout\": 5\n          }\n        ]\n      },\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"printf '%s\\\\n' \\\"Use hyp for search legacy\\\"\",\n            \"timeout\": 5\n          }\n        ]\n      }\n    ]\n  }\n}\n",
+        )
+        .unwrap();
+
+        let mut s_opts = opts(false, false, &["claude"]);
+        s_opts.rules = true;
+        let s1 = setup_with_env(&env, &s_opts).unwrap();
+        assert_eq!(s1.rules[0].status, STATUS_UPDATED);
+
+        let st = read_json(&home.join(".claude/settings.json"));
+        let ups = st["hooks"]["UserPromptSubmit"].as_array().unwrap();
+        assert_eq!(ups.len(), 1, "legacy hook must be pruned: {st}");
+        assert_eq!(ups[0]["hooks"][0]["command"], "echo keep-user");
+        let pre = st["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 1, "PreToolUse hook must remain installed: {st}");
+        assert_eq!(pre[0]["matcher"], "Grep|Glob");
+
+        // Second run is strictly idempotent.
+        let s2 = setup_with_env(&env, &s_opts).unwrap();
+        assert_eq!(s2.rules[0].status, STATUS_ALREADY);
+
+        struct BrokenPipeWriter;
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+            }
+        }
+        let mut bp = BrokenPipeWriter;
+        assert!(!write_writer_checked(&mut bp, "hello\n").unwrap());
     }
 }
