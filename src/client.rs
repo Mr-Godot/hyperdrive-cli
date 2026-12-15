@@ -622,9 +622,10 @@ mod platform {
         if let Ok(t) = Transport::connect(runtime_sock) {
             return Ok(t);
         }
-        if let Some(ep_sock) = read_published_socket(cache_dir)
-            && let Ok(t) = Transport::connect(&ep_sock)
+        if let Some((ep_sock, supports_hdb1)) = read_published_socket(cache_dir)
+            && let Ok(mut t) = Transport::connect(&ep_sock)
         {
+            t.legacy_jsonl = !supports_hdb1;
             return Ok(t);
         }
 
@@ -1353,9 +1354,13 @@ mod platform {
     fn spawn_daemon_and_connect(cache_dir: &Path) -> Result<Transport, String> {
         let lock_guard = acquire_endpoint_lock(cache_dir, Duration::from_secs(3));
 
-        if let Some((ep_pipe, helper_pid)) = read_published_pipe(cache_dir)
-            && let Ok(t) = Transport::connect(&ep_pipe, Some(helper_pid), Duration::from_secs(2))
+        if let Some((ep_pipe, helper_pid, supports_hdb1)) = read_published_pipe(cache_dir)
+            && let Ok(mut t) =
+                Transport::connect(&ep_pipe, Some(helper_pid), Duration::from_secs(2))
         {
+            if supports_hdb1 {
+                t.legacy_jsonl = false;
+            }
             return Ok(t);
         }
 
