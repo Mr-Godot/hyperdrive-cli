@@ -103,7 +103,12 @@ impl HelperClient {
         let id = self.next_id;
         self.next_id += 1;
 
-        let buf = match crate::wire::client_wire_mode() {
+        let wire_mode = if self.transport.prefers_jsonl() {
+            crate::wire::WireMode::Jsonl
+        } else {
+            crate::wire::client_wire_mode()
+        };
+        let buf = match wire_mode {
             crate::wire::WireMode::Binary => crate::wire::encode_binary_request(id, payload)?,
             crate::wire::WireMode::Jsonl => encode_request_with_id(id, payload)?,
         };
@@ -210,9 +215,22 @@ mod platform {
     pub struct Transport {
         reader: BufReader<UnixStream>,
         writer: UnixStream,
+        legacy_jsonl: bool,
     }
 
     impl Transport {
+        #[inline]
+        pub fn prefers_jsonl(&self) -> bool {
+            #[cfg(feature = "hardened")]
+            {
+                false
+            }
+            #[cfg(not(feature = "hardened"))]
+            {
+                self.legacy_jsonl
+            }
+        }
+
         pub fn connect(sock: &Path) -> io::Result<Self> {
             let stream = UnixStream::connect(sock)?;
             if !same_user_peer(&stream) {
@@ -227,6 +245,7 @@ mod platform {
             Ok(Self {
                 reader: BufReader::with_capacity(16 * 1024, stream),
                 writer,
+                legacy_jsonl: false,
             })
         }
 
@@ -262,9 +281,10 @@ mod platform {
         }
 
         let cache_dir = default_cache_dir()?;
-        if let Some(ep_sock) = read_published_socket(&cache_dir)
-            && let Ok(t) = Transport::connect(&ep_sock)
+        if let Some((ep_sock, supports_hdb1)) = read_published_socket(&cache_dir)
+            && let Ok(mut t) = Transport::connect(&ep_sock)
         {
+            t.legacy_jsonl = !supports_hdb1;
             return Ok(t);
         }
 
@@ -365,7 +385,7 @@ mod platform {
         pid > 0 && unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
     }
 
-    fn read_published_socket(cache_dir: &Path) -> Option<PathBuf> {
+    fn read_published_socket(cache_dir: &Path) -> Option<(PathBuf, bool)> {
         let ep_path = cache_dir.parent()?.join(ENDPOINT_FILE);
         let meta = fs::symlink_metadata(&ep_path).ok()?;
         if !meta.file_type().is_file()
@@ -384,7 +404,8 @@ mod platform {
             return None;
         }
         let endpoint = val["endpoint"].as_str()?;
-        Some(PathBuf::from(endpoint))
+        let supports_hdb1 = val["wire"].as_str() == Some("hdb1");
+        Some((PathBuf::from(endpoint), supports_hdb1))
     }
 
     fn acquire_endpoint_lock(cache_dir: &Path, timeout: Duration) -> Option<File> {
@@ -436,6 +457,7 @@ mod platform {
             .unwrap_or(0);
         let record = json!({
             "v": ENDPOINT_VERSION,
+            "wire": "hdb1",
             "owner": "agent",
             "owner_pid": helper_pid,
             "helper_pid": helper_pid,
@@ -750,8 +772,9 @@ mod platform {
                 lines.push(format!("ok    cache dir: {}", cache.display()));
                 if connected.is_none() {
                     match read_published_socket(&cache) {
-                        Some(sock) => {
-                            if let Some(c) = probe("published endpoint", &sock, &mut lines) {
+                        Some((sock, supports_hdb1)) => {
+                            if let Some(mut c) = probe("published endpoint", &sock, &mut lines) {
+                                c.transport.legacy_jsonl = !supports_hdb1;
                                 connected = Some((sock, c));
                             }
                         }
@@ -956,9 +979,22 @@ mod platform {
     pub struct Transport {
         file: File,
         buf: Vec<u8>,
+        legacy_jsonl: bool,
     }
 
     impl Transport {
+        #[inline]
+        pub fn prefers_jsonl(&self) -> bool {
+            #[cfg(feature = "hardened")]
+            {
+                false
+            }
+            #[cfg(not(feature = "hardened"))]
+            {
+                self.legacy_jsonl
+            }
+        }
+
         fn connect(pipe: &str, expected_pid: Option<u32>, timeout: Duration) -> io::Result<Self> {
             if !validate_windows_pipe_name(pipe) {
                 return Err(io::Error::new(
@@ -1007,9 +1043,12 @@ mod platform {
                     ));
                 }
             }
+            let force_binary =
+                env::var_os("HYPERDRIVE_WIRE").is_some_and(|v| v.eq_ignore_ascii_case("binary"));
             Ok(Self {
                 file,
                 buf: Vec::with_capacity(8192),
+                legacy_jsonl: !force_binary,
             })
         }
 
@@ -1065,9 +1104,13 @@ mod platform {
         }
 
         let cache_dir = default_cache_dir()?;
-        if let Some((ep_pipe, helper_pid)) = read_published_pipe(&cache_dir)
-            && let Ok(t) = Transport::connect(&ep_pipe, Some(helper_pid), Duration::from_secs(2))
+        if let Some((ep_pipe, helper_pid, supports_hdb1)) = read_published_pipe(&cache_dir)
+            && let Ok(mut t) =
+                Transport::connect(&ep_pipe, Some(helper_pid), Duration::from_secs(2))
         {
+            if supports_hdb1 {
+                t.legacy_jsonl = false;
+            }
             return Ok(t);
         }
 
@@ -1112,7 +1155,7 @@ mod platform {
         running
     }
 
-    fn read_published_pipe(cache_dir: &Path) -> Option<(String, u32)> {
+    fn read_published_pipe(cache_dir: &Path) -> Option<(String, u32, bool)> {
         let ep_path = cache_dir.parent()?.join(ENDPOINT_FILE);
         let meta = fs::symlink_metadata(&ep_path).ok()?;
         if !meta.file_type().is_file() || meta.len() > ENDPOINT_MAX_BYTES {
@@ -1131,7 +1174,8 @@ mod platform {
         if !validate_windows_pipe_name(endpoint) {
             return None;
         }
-        Some((endpoint.to_owned(), helper_pid))
+        let supports_hdb1 = val["wire"].as_str() == Some("hdb1");
+        Some((endpoint.to_owned(), helper_pid, supports_hdb1))
     }
 
     fn acquire_endpoint_lock(cache_dir: &Path, timeout: Duration) -> Option<File> {
@@ -1174,6 +1218,7 @@ mod platform {
             .unwrap_or(0);
         let record = json!({
             "v": ENDPOINT_VERSION,
+            "wire": "hdb1",
             "owner": "agent",
             "owner_pid": helper_pid,
             "helper_pid": helper_pid,
@@ -1392,9 +1437,12 @@ mod platform {
                 lines.push(format!("ok    cache dir: {}", cache.display()));
                 if connected.is_none() {
                     match read_published_pipe(&cache) {
-                        Some((pipe, pid)) => {
+                        Some((pipe, pid, supports_hdb1)) => {
                             match Transport::connect(&pipe, Some(pid), Duration::from_secs(2)) {
-                                Ok(t) => {
+                                Ok(mut t) => {
+                                    if supports_hdb1 {
+                                        t.legacy_jsonl = false;
+                                    }
                                     lines.push(format!(
                                         "ok    published endpoint: {pipe} (pid {pid})"
                                     ));
