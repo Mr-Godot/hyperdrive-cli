@@ -509,12 +509,11 @@ fn exe_name(stem: &str) -> String {
 
 /// `detect_binaries` search dirs.
 fn bin_search_dirs(env: &SetupEnv) -> Vec<PathBuf> {
-    let mut dirs = vec![
-        env.home.join("bin"),
-        env.home.join(".local").join("bin"),
-        PathBuf::from("/Applications/FastFinder.app/Contents/MacOS"),
-        PathBuf::from("/usr/local/bin"),
-    ];
+    let mut dirs = vec![env.home.join("bin"), env.home.join(".local").join("bin")];
+    if !env.system_bin_dirs.is_empty() {
+        dirs.push(PathBuf::from("/Applications/FastFinder.app/Contents/MacOS"));
+        dirs.extend(env.system_bin_dirs.iter().cloned());
+    }
     if cfg!(windows)
         && let Some(local) = env.var("LOCALAPPDATA")
     {

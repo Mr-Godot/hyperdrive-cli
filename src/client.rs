@@ -203,6 +203,21 @@ pub fn doctor_report(prog: &str) -> (String, bool) {
     platform::doctor_report(prog)
 }
 
+#[inline]
+fn os_supports_hdb1_wire() -> bool {
+    cfg!(any(target_os = "macos", target_os = "linux"))
+}
+
+#[inline]
+fn hello_supports_hdb1_for_os(hello: &Value, os_supports_wire: bool) -> bool {
+    os_supports_wire && hello["binary_wire"].as_bool() == Some(true)
+}
+
+#[inline]
+fn endpoint_supports_hdb1_for_os(val: &Value, os_supports_wire: bool) -> bool {
+    os_supports_wire && val["wire"].as_str() == Some("hdb1")
+}
+
 #[cfg(unix)]
 mod platform {
     use super::*;
@@ -404,7 +419,7 @@ mod platform {
             return None;
         }
         let endpoint = val["endpoint"].as_str()?;
-        let supports_hdb1 = val["wire"].as_str() == Some("hdb1");
+        let supports_hdb1 = endpoint_supports_hdb1_for_os(&val, os_supports_hdb1_wire());
         Some((PathBuf::from(endpoint), supports_hdb1))
     }
 
@@ -443,6 +458,7 @@ mod platform {
         socket: &Path,
         root: &Path,
         rules: &Value,
+        supports_hdb1: bool,
     ) {
         let Some(parent) = cache_dir.parent() else {
             return;
@@ -455,9 +471,10 @@ mod platform {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let wire = if supports_hdb1 { "hdb1" } else { "jsonl" };
         let record = json!({
             "v": ENDPOINT_VERSION,
-            "wire": "hdb1",
+            "wire": wire,
             "owner": "agent",
             "owner_pid": helper_pid,
             "helper_pid": helper_pid,
@@ -593,6 +610,7 @@ mod platform {
         let deadline = Instant::now() + SPAWN_TIMEOUT;
         while Instant::now() < deadline {
             if let Ok(mut transport) = Transport::connect(runtime_sock) {
+                transport.legacy_jsonl = !cfg!(feature = "hardened");
                 let mut client = HelperClient {
                     transport,
                     next_id: 1,
@@ -695,8 +713,18 @@ mod platform {
         } else {
             json!([{"kind": "hidden", "version": 1}])
         };
-        write_shared_endpoint(&cache_canon, helper_pid, &sock_canon, &root, &rules);
+        let supports_hdb1 = hello_supports_hdb1_for_os(&hello, os_supports_hdb1_wire());
+        write_shared_endpoint(
+            &cache_canon,
+            helper_pid,
+            &sock_canon,
+            &root,
+            &rules,
+            supports_hdb1,
+        );
         drop(lock_guard);
+        let mut transport = transport;
+        transport.legacy_jsonl = !supports_hdb1;
         Ok(transport)
     }
 
@@ -1175,7 +1203,7 @@ mod platform {
         if !validate_windows_pipe_name(endpoint) {
             return None;
         }
-        let supports_hdb1 = val["wire"].as_str() == Some("hdb1");
+        let supports_hdb1 = endpoint_supports_hdb1_for_os(&val, os_supports_hdb1_wire());
         Some((endpoint.to_owned(), helper_pid, supports_hdb1))
     }
 
@@ -1208,6 +1236,7 @@ mod platform {
         pipe: &str,
         root: &Path,
         rules: &Value,
+        supports_hdb1: bool,
     ) {
         let Some(parent) = cache_dir.parent() else {
             return;
@@ -1217,9 +1246,10 @@ mod platform {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let wire = if supports_hdb1 { "hdb1" } else { "jsonl" };
         let record = json!({
             "v": ENDPOINT_VERSION,
-            "wire": "hdb1",
+            "wire": wire,
             "owner": "agent",
             "owner_pid": helper_pid,
             "helper_pid": helper_pid,
@@ -1414,8 +1444,11 @@ mod platform {
         } else {
             json!([{"kind": "hidden", "version": 1}])
         };
-        write_shared_endpoint(cache_dir, helper_pid, &pipe, &root, &rules);
+        let supports_hdb1 = hello_supports_hdb1_for_os(&hello, os_supports_hdb1_wire());
+        write_shared_endpoint(cache_dir, helper_pid, &pipe, &root, &rules, supports_hdb1);
         drop(lock_guard);
+        let mut transport = transport;
+        transport.legacy_jsonl = !supports_hdb1;
         Ok(transport)
     }
 
@@ -1770,5 +1803,31 @@ mod tests {
                 cache.display()
             );
         }
+    }
+
+    #[test]
+    fn hdb1_wire_negotiation_requires_both_hello_capability_and_supported_os() {
+        assert!(hello_supports_hdb1_for_os(
+            &json!({"ok": true, "binary_wire": true}),
+            true
+        ));
+        assert!(!hello_supports_hdb1_for_os(&json!({"ok": true}), true));
+        assert!(!hello_supports_hdb1_for_os(
+            &json!({"ok": true, "binary_wire": true}),
+            false
+        ));
+        assert!(endpoint_supports_hdb1_for_os(
+            &json!({"wire": "hdb1"}),
+            true
+        ));
+        assert!(!endpoint_supports_hdb1_for_os(
+            &json!({"wire": "jsonl"}),
+            true
+        ));
+        assert!(!endpoint_supports_hdb1_for_os(&json!({}), true));
+        assert!(!endpoint_supports_hdb1_for_os(
+            &json!({"wire": "hdb1"}),
+            false
+        ));
     }
 }
