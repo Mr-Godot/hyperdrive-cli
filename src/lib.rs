@@ -2634,7 +2634,16 @@ fn parse_search_opts_at_mode(
                 let val = next_val(&mut i, arg)?;
                 opts.kind = Some(parse_kind(&val)?);
             }
-            "-g" | "--glob" => opts.globs.push(next_val(&mut i, arg)?),
+            "-g" | "--glob" => {
+                let val = next_val(&mut i, arg)?;
+                if let Some(neg) = val.strip_prefix('!')
+                    && !neg.is_empty()
+                {
+                    opts.not_globs.push(neg.to_owned());
+                } else {
+                    opts.globs.push(val);
+                }
+            }
             "--not-glob" => opts.not_globs.push(next_val(&mut i, arg)?),
             "--name-is" | "--exact" => opts.name_is.push(next_val(&mut i, arg)?),
             "-E" | "--exclude" => opts.exclude_path_words.push(next_val(&mut i, arg)?),
@@ -2893,7 +2902,7 @@ fn build_find_or_recent_request(
     }
 
     if !globs.is_empty() {
-        req["globs"] = globs.into();
+        req["globs"] = grep::union_positive_globs_for_wire(&globs).into();
     }
     if !not_globs.is_empty() {
         req["not_globs"] = not_globs.into();

@@ -942,6 +942,15 @@ pub(crate) fn tier0_find_reply(
     }
 
     fn matches_glob_pat(pat: &str, name_low: &str, rel_low: &str) -> bool {
+        if let Some(open) = pat.find('{')
+            && let Some(close_rel) = pat[open..].find('}')
+        {
+            let close = open + close_rel;
+            let (head, tail) = (&pat[..open], &pat[close + 1..]);
+            return pat[open + 1..close]
+                .split(',')
+                .any(|alt| matches_glob_pat(&format!("{head}{alt}{tail}"), name_low, rel_low));
+        }
         let p = pat.to_ascii_lowercase();
         if p.contains('/') {
             let p_clean = p.trim_start_matches("./");
@@ -958,7 +967,8 @@ pub(crate) fn tier0_find_reply(
                         }
                     })
             } else {
-                glob_match(p_clean, rel_low)
+                glob_match(p_clean.trim_start_matches("**/"), rel_low)
+                    || glob_match(p_clean, rel_low)
             }
         } else {
             glob_match(&p, name_low)
@@ -1110,7 +1120,7 @@ pub(crate) fn tier0_find_reply(
                 .opts
                 .globs
                 .iter()
-                .all(|g| matches_glob_pat(g, name_low, rel_low))
+                .any(|g| matches_glob_pat(g, name_low, rel_low))
         {
             return;
         }

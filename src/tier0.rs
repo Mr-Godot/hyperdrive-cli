@@ -1235,6 +1235,37 @@ fn dir_excluded_by_not_globs(plan: &Plan<'_>, name: &str, path: &Path) -> bool {
     false
 }
 
+fn single_glob_hit(g: &str, name: &str, rel: &str) -> bool {
+    if let Some(open) = g.find('{')
+        && let Some(close_rel) = g[open..].find('}')
+    {
+        let close = open + close_rel;
+        let (head, tail) = (&g[..open], &g[close + 1..]);
+        return g[open + 1..close]
+            .split(',')
+            .any(|alt| single_glob_hit(&format!("{head}{alt}{tail}"), name, rel));
+    }
+    if g.contains('/') {
+        let g_clean = g.strip_prefix("./").unwrap_or(g);
+        if let Some(dir_glob) = g_clean.strip_suffix('/') {
+            let dir_glob = dir_glob.strip_prefix("**/").unwrap_or(dir_glob);
+            return rel
+                .rsplit_once('/')
+                .map(|(parent, _)| parent)
+                .is_some_and(|parent| {
+                    if dir_glob.contains('/') {
+                        glob_match(dir_glob, parent)
+                    } else {
+                        parent.split('/').any(|seg| glob_match(dir_glob, seg))
+                    }
+                });
+        }
+        glob_match(g_clean.trim_start_matches("**/"), rel) || glob_match(g_clean, rel)
+    } else {
+        glob_match(g, name)
+    }
+}
+
 fn matches_file_filters(plan: &Plan<'_>, dir: &Path, fname: &std::ffi::OsStr) -> bool {
     let o = plan.o;
     let name = fname.to_string_lossy();
@@ -1246,17 +1277,13 @@ fn matches_file_filters(plan: &Plan<'_>, dir: &Path, fname: &std::ffi::OsStr) ->
     }
     let path = dir.join(fname);
     let rel = rel_path(&path, plan.scope);
-    let glob_hit = |g: &str| {
-        if g.contains('/') {
-            glob_match(g.trim_start_matches("**/"), &rel) || glob_match(g, &rel)
-        } else {
-            glob_match(g, &name)
-        }
-    };
-    if !o.globs.is_empty() && !o.globs.iter().any(|g| glob_hit(g)) {
+    if !o.globs.is_empty() && !o.globs.iter().any(|g| single_glob_hit(g, &name, &rel)) {
         return false;
     }
-    if o.not_globs.iter().any(|g| !g.ends_with('/') && glob_hit(g)) {
+    if o.not_globs
+        .iter()
+        .any(|g| !g.ends_with('/') && single_glob_hit(g, &name, &rel))
+    {
         return false;
     }
     if !plan.lower_excludes.is_empty() {

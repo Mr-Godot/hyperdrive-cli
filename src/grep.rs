@@ -513,6 +513,72 @@ fn parse_type_exts(raw: &str) -> Result<&'static [&'static str], String> {
     }
 }
 
+fn expand_flat_braces(pattern: &str, max_alts: usize) -> Option<Vec<String>> {
+    let mut alts = vec![String::new()];
+    let mut rest = pattern;
+    loop {
+        let Some((open, close)) = rest
+            .find('{')
+            .and_then(|o| rest[o..].find('}').map(|len| (o, o + len)))
+        else {
+            for a in &mut alts {
+                a.push_str(rest);
+            }
+            return Some(alts);
+        };
+        let head = &rest[..open];
+        let body = &rest[open + 1..close];
+        if body.contains('{') {
+            return None;
+        }
+        let choices: Vec<&str> = body.split(',').collect();
+        let next_len = alts.len().checked_mul(choices.len())?;
+        if next_len > max_alts {
+            return None;
+        }
+        let mut next = Vec::with_capacity(next_len);
+        for prefix in &alts {
+            for choice in &choices {
+                next.push(format!("{prefix}{head}{choice}"));
+            }
+        }
+        alts = next;
+        rest = &rest[close + 1..];
+    }
+}
+
+/// Combines repeated positive CLI `--glob` values into a single `{a,b}` wire union (#155) so
+/// multiple positive globs match by OR-union (like `rg -g '*.py' -g '*.rst'`) across both new
+/// and older `hyperdrive-helper` daemons. Falls back to the raw slice if alternatives exceed 64
+/// or contain literal `,`, `{`, or `}` (still OR-unioned natively by updated `hyperdrive-helper`).
+pub(crate) fn union_positive_globs_for_wire(globs: &[String]) -> Vec<String> {
+    if globs.len() <= 1 {
+        return globs.to_vec();
+    }
+    const MAX_UNION_ALTS: usize = 64;
+    let mut expanded: Vec<String> = Vec::new();
+    for raw in globs {
+        let Some(alts) = expand_flat_braces(raw, MAX_UNION_ALTS) else {
+            return globs.to_vec();
+        };
+        for alt in alts {
+            if alt.is_empty() || alt.contains([',', '{', '}']) {
+                return globs.to_vec();
+            }
+            if !expanded.contains(&alt) {
+                if expanded.len() >= MAX_UNION_ALTS {
+                    return globs.to_vec();
+                }
+                expanded.push(alt);
+            }
+        }
+    }
+    if expanded.len() <= 1 {
+        return expanded;
+    }
+    vec![format!("{{{}}}", expanded.join(","))]
+}
+
 fn push_glob_value(o: &mut GrepOpts, val: String) {
     if let Some(neg) = val.strip_prefix('!')
         && !neg.is_empty()
@@ -1404,9 +1470,10 @@ pub fn build_grep_request_for_scope(o: &GrepOpts, scope: Option<&Path>) -> (Valu
     if let Some(scope) = scope {
         req["scope"] = scope.to_string_lossy().into_owned().into();
     }
+    let wire_globs = union_positive_globs_for_wire(&o.globs);
     let lists = [
         ("exts", &o.exts),
-        ("globs", &o.globs),
+        ("globs", &wire_globs),
         ("not_globs", &o.not_globs),
         ("name_is", &o.name_is),
         ("not_path_words", &o.exclude),
@@ -3084,6 +3151,35 @@ mod tests {
 
         let o = parse(&["-q", "LITERAL"]);
         assert!(o.quiet);
+
+        // #155: repeated positive --glob flags union into one brace-alternation wire glob while
+        // negated --glob '!...' stays in not_globs.
+        let o = parse(&[
+            "--glob",
+            "*.py",
+            "--glob",
+            "*.rst",
+            "--glob",
+            "!tests/**",
+            "SplineTransformer",
+        ]);
+        assert_eq!(o.globs, ["*.py", "*.rst"]);
+        assert_eq!(o.not_globs, ["tests/**"]);
+        let (req, _) = build_grep_request_for_scope(&o, None);
+        assert_eq!(req["globs"], json!(["{*.py,*.rst}"]));
+        assert_eq!(req["not_globs"], json!(["tests/**"]));
+        assert_eq!(
+            union_positive_globs_for_wire(&["*.{py,pxd}".into(), "*.rst".into()]),
+            vec!["{*.py,*.pxd,*.rst}"]
+        );
+        assert_eq!(
+            union_positive_globs_for_wire(&["*.py".into(), "docs/*.rst".into()]),
+            vec!["{*.py,docs/*.rst}"]
+        );
+        assert_eq!(
+            union_positive_globs_for_wire(&["a,b.py".into(), "*.rst".into()]),
+            vec!["a,b.py", "*.rst"]
+        );
     }
 
     #[test]
