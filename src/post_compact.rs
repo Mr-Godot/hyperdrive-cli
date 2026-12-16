@@ -393,9 +393,7 @@ pub fn strip_cr_overwrites(input: &str) -> String {
         }
         let mut chosen = "";
         for part in line.split('\r') {
-            if !part.trim().is_empty() {
-                chosen = part;
-            } else if chosen.is_empty() && !part.is_empty() {
+            if !part.trim().is_empty() || (chosen.is_empty() && !part.is_empty()) {
                 chosen = part;
             }
         }
@@ -467,12 +465,10 @@ fn is_repetitive_progress_line(line: &str) -> bool {
 }
 
 fn truncate_chars_utf8(s: &str, max_chars: usize) -> String {
-    let mut count = 0usize;
-    for (byte_idx, _) in s.char_indices() {
+    for (count, (byte_idx, _)) in s.char_indices().enumerate() {
         if count == max_chars {
             return format!("{}...", &s[..byte_idx]);
         }
-        count += 1;
     }
     s.to_string()
 }
@@ -664,9 +660,9 @@ pub fn compact_large_output(
         for idx in ordered_diag {
             let lo = idx.saturating_sub(2);
             let hi = (idx + 2).min(n.saturating_sub(1));
-            for j in lo..=hi {
+            for (j, line) in lines.iter().enumerate().take(hi + 1).skip(lo) {
                 if !diag_with_ctx.contains(&j) {
-                    let add_len = lines[j].chars().count().min(MAX_NON_DIAG_LINE_CHARS) + 1;
+                    let add_len = line.chars().count().min(MAX_NON_DIAG_LINE_CHARS) + 1;
                     if diag_budget + add_len <= MAX_DIAG_BUDGET_CHARS || diag_core.contains(&j) {
                         diag_with_ctx.insert(j);
                         diag_budget += add_len;
