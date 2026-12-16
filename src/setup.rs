@@ -1626,7 +1626,7 @@ fn grok_pretooluse_hook_block(hyp_bin: Option<&Path>) -> String {
 fn grok_posttooluse_hook_block(hyp_bin: Option<&Path>) -> String {
     let cmd_toml = py_json_str(&claude_pretooluse_hook_cmd(hyp_bin));
     format!(
-        "[[hooks.PostToolUse]]\nmatcher = \"run_terminal_command|Bash|bash|TaskOutput|ListDir|list_dir|Read|read_file\"\n[[hooks.PostToolUse.hooks]]\ntype = \"command\"\ncommand = {cmd_toml}\ntimeout = 5\n"
+        "[[hooks.PostToolUse]]\nmatcher = \"run_terminal_command|Bash|bash|TaskOutput|get_command_or_subagent_output|ListDir|list_dir|Read|read_file\"\n[[hooks.PostToolUse.hooks]]\ntype = \"command\"\ncommand = {cmd_toml}\ntimeout = 5\n"
     )
 }
 
@@ -6054,7 +6054,9 @@ args = [\"--stdio\"]
         assert_eq!(post_hooks.len(), 1, "{after_toml}");
         assert_eq!(
             post_hooks[0]["matcher"].as_str(),
-            Some("run_terminal_command|Bash|bash|TaskOutput|ListDir|list_dir|Read|read_file")
+            Some(
+                "run_terminal_command|Bash|bash|TaskOutput|get_command_or_subagent_output|ListDir|list_dir|Read|read_file"
+            )
         );
         assert_eq!(post_hooks[0]["hooks"][0]["timeout"].as_integer(), Some(5));
         assert!(

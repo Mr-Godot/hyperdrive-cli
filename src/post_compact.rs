@@ -49,7 +49,13 @@ pub fn eval_post_tool_compact(req: &Value) -> Option<Value> {
 
     if !matches!(
         tool_name,
-        "run_terminal_command" | "Bash" | "bash" | "TaskOutput" | "ListDir" | "list_dir"
+        "run_terminal_command"
+            | "Bash"
+            | "bash"
+            | "TaskOutput"
+            | "get_command_or_subagent_output"
+            | "ListDir"
+            | "list_dir"
     ) {
         return None;
     }
@@ -352,7 +358,14 @@ fn extract_tool_result(v: &Value) -> Option<(String, Option<i64>, Option<String>
         Value::Array(arr) => Some((extract_text_from_blocks(arr)?, None, None)),
         Value::Object(map) => {
             let (mut text, mut exit_code, mut current_dir) = extract_from_object(map);
-            for key in ["Result", "Content", "success", "failure"] {
+            for key in [
+                "Result",
+                "Content",
+                "ListDirContent",
+                "BashOutput",
+                "success",
+                "failure",
+            ] {
                 if let Some(sub) = map.get(key).and_then(Value::as_object) {
                     let (st, se, sd) = extract_from_object(sub);
                     if text.is_none() {

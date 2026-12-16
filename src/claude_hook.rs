@@ -768,12 +768,28 @@ fn extract_read_result_text(val: Option<&Value>) -> Option<String> {
             if matches!(
                 obj.get("type").and_then(Value::as_str),
                 Some("image" | "pdf" | "document")
-            ) || obj.contains_key("image")
+            ) || obj.contains_key("ImageContent")
+                || obj.contains_key("PdfPageImages")
+                || obj.contains_key("image")
                 || obj.contains_key("base64")
+                || obj
+                    .get("mime_type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| {
+                        let low = m.to_ascii_lowercase();
+                        low.starts_with("image/") || low == "application/pdf"
+                    })
             {
                 return None;
             }
-            for key in ["output_for_prompt", "pre_formatted", "content", "text"] {
+            for key in [
+                "model_text",
+                "output_for_prompt",
+                "pre_formatted",
+                "content",
+                "raw_output",
+                "text",
+            ] {
                 if let Some(val) = obj.get(key) {
                     if let Some(s) = val.as_str() {
                         if !s.is_empty() {
@@ -784,14 +800,12 @@ fn extract_read_result_text(val: Option<&Value>) -> Option<String> {
                     }
                 }
             }
-            if let Some(file_obj) = obj.get("file").and_then(Value::as_object)
-                && let Some(s) = file_obj.get("content").and_then(Value::as_str)
-                && !s.is_empty()
-            {
-                return Some(s.to_owned());
-            }
-            if let Some(succ) = obj.get("success") {
-                return extract_read_result_text(Some(succ));
+            for nested in ["FileContent", "file", "success", "Result", "Content"] {
+                if let Some(inner) = obj.get(nested)
+                    && let Some(s) = extract_read_result_text(Some(inner))
+                {
+                    return Some(s);
+                }
             }
             None
         }
@@ -970,6 +984,12 @@ fn eval_post_read_hook(
         return json!({});
     }
 
+    if tool_input
+        .get("pages")
+        .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+    {
+        return json!({});
+    }
     let Some(rendered_text) = extract_read_result_text(tool_result) else {
         return json!({});
     };
@@ -1794,6 +1814,92 @@ mod tests {
                 .contains("compile_unit")
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn issue_159_grok_readfile_filecontent_wire_shape_and_media_bypass() {
+        let base = env::temp_dir().join(format!(
+            "hd-w44-159-grok-wire-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ws = base.join("repo");
+        fs::create_dir_all(&ws).unwrap();
+        let big_py = ws.join("big_engine.py");
+        let mut src = String::from("# Big module\nimport os\n\n");
+        for i in 0..240 {
+            src.push_str(&format!(
+                "def pad_{i:03}(x):\n    \"\"\"Pad doc {i}.\"\"\"\n    return x + {i}\n\n"
+            ));
+        }
+        src.push_str("def target_compute_magic(n):\n    return n + 100\n");
+        fs::write(&big_py, &src).unwrap();
+
+        let sid = format!("w44-grok-wire-{}", std::process::id());
+        if let Some(lp) = session_ledger_path(&sid) {
+            let _ = fs::remove_file(lp);
+        }
+
+        // Exact live grok 1.0.106/1.0.112 wire payload: `toolInput.target_file` +
+        // `toolResult = {"type": "ReadFile", "FileContent": {"content": "...", ...}}`.
+        let req = json!({
+            "hookEventName": "post_tool_use",
+            "hook_event_name": "PostToolUse",
+            "sessionId": sid,
+            "workspaceRoot": ws.to_string_lossy(),
+            "toolName": "read_file",
+            "tool_name": "read_file",
+            "toolInput": { "target_file": big_py.to_string_lossy() },
+            "toolResult": {
+                "type": "ReadFile",
+                "FileContent": {
+                    "content": src,
+                    "absolute_path": big_py.to_string_lossy(),
+                    "offset": 1,
+                    "total_lines": 965
+                }
+            }
+        });
+        let out = eval_hook_json(
+            ClaudeHookOpts::default(),
+            &serde_json::to_vec(&req).unwrap(),
+        );
+        let updated = out["hookSpecificOutput"]["updatedToolOutput"]
+            .as_str()
+            .expect("grok FileContent read_file must produce X-Ray outline");
+        assert!(
+            updated.contains("[hyp structural X-Ray outline"),
+            "{updated}"
+        );
+        assert!(updated.contains("target_compute_magic"), "{updated}");
+
+        // Media / PDF variants must pass through untouched.
+        let pdf_req = json!({
+            "hookEventName": "post_tool_use",
+            "sessionId": sid,
+            "workspaceRoot": ws.to_string_lossy(),
+            "toolName": "read_file",
+            "toolInput": { "target_file": big_py.to_string_lossy() },
+            "toolResult": {
+                "type": "ReadFile",
+                "PdfPageImages": { "pages": [], "total_pages": 2 }
+            }
+        });
+        assert_eq!(
+            eval_hook_json(
+                ClaudeHookOpts::default(),
+                &serde_json::to_vec(&pdf_req).unwrap()
+            ),
+            json!({})
+        );
+
+        if let Some(lp) = session_ledger_path(&sid) {
+            let _ = fs::remove_file(lp);
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }
