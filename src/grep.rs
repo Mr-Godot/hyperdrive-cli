@@ -2325,6 +2325,11 @@ pub(crate) fn helper_scope(
     o: &GrepOpts,
     scope: &Path,
 ) -> Result<ScopeOutcome, String> {
+    // `#154`: hyperdrive-helper requires directory scopes; regular file targets scan directly in
+    // Tier 0 with full parity across default/-a/--toon/-j/-c/-l/-L modes (no `malformed_request`).
+    if fs::metadata(scope).is_ok_and(|m| m.is_file()) {
+        return Ok(ScopeOutcome::Tier0(String::new()));
+    }
     let (req, need_hidden) = build_grep_request_for_scope(o, Some(scope));
     if need_hidden && let Err(e) = client.ensure_hidden_ready(None) {
         return Ok(ScopeOutcome::Tier0(first_line(&e).to_owned()));
@@ -2375,18 +2380,23 @@ pub(crate) fn execute_scope_query(
     human: bool,
 ) -> Result<(Value, bool), String> {
     let quiet = opts.quiet;
-    let mut outcome = match client.as_mut() {
-        Some(c) => match helper_scope(c, opts, scope) {
-            Err(e) if e.starts_with("invalid regex") => match literal_retry(opts) {
-                Some(lit) => {
-                    *opts = lit;
-                    helper_scope(c, opts, scope)?
-                }
-                None => return Err(e),
+    let scope_is_file = fs::metadata(scope).is_ok_and(|m| m.is_file());
+    let mut outcome = if scope_is_file {
+        ScopeOutcome::Tier0(String::new())
+    } else {
+        match client.as_mut() {
+            Some(c) => match helper_scope(c, opts, scope) {
+                Err(e) if e.starts_with("invalid regex") => match literal_retry(opts) {
+                    Some(lit) => {
+                        *opts = lit;
+                        helper_scope(c, opts, scope)?
+                    }
+                    None => return Err(e),
+                },
+                other => other?,
             },
-            other => other?,
-        },
-        None => ScopeOutcome::Tier0(String::new()),
+            None => ScopeOutcome::Tier0(String::new()),
+        }
     };
     let mut used_tier0 = false;
     if let ScopeOutcome::Tier0(reason) = &outcome {
@@ -2513,8 +2523,15 @@ pub fn run_grep_with_client(
     let initial_dir_slice = is_empty_pattern_dir_slice(&opts);
     let force_tier0 =
         opts.no_daemon || std::env::var_os("HYPERDRIVE_TIER0").is_some_and(|v| v == "1");
+    let all_file_scopes = !opts.scopes.is_empty()
+        && opts.pending_scopes.is_empty()
+        && opts
+            .scopes
+            .iter()
+            .all(|s| fs::metadata(s).is_ok_and(|m| m.is_file()));
     let skip_connect = ((initial_file_slice || initial_dir_slice)
         && opts.pending_scopes.is_empty())
+        || all_file_scopes
         || force_tier0;
     let mut opts = opts;
     if !skip_connect && shared_client.is_none() && !*tried_connect {

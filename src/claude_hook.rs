@@ -535,12 +535,14 @@ pub fn eval_hook_json(opts: ClaudeHookOpts, stdin_bytes: &[u8]) -> Value {
     {
         return json!({});
     }
-    let Some(tool_name) = req.get("tool_name").and_then(Value::as_str) else {
+    let Some(raw_tool_name) = req.get("tool_name").and_then(Value::as_str) else {
         return json!({});
     };
-    if !matches!(tool_name, "Grep" | "Glob") {
-        return json!({});
-    }
+    let tool_name = match raw_tool_name {
+        "Grep" | "grep" => "Grep",
+        "Glob" | "glob" => "Glob",
+        _ => return json!({}),
+    };
     let Some(tool_input) = req.get("tool_input").and_then(Value::as_object) else {
         return json!({});
     };
@@ -558,24 +560,35 @@ pub fn eval_hook_json(opts: ClaudeHookOpts, stdin_bytes: &[u8]) -> Value {
     }
 
     // If explicit `path` in `tool_input` does not exist directly nor as a unique workspace subdir,
-    // pass through cleanly so Claude receives built-in path feedback without error noise.
+    // pass through cleanly so built-in tools report path feedback without error noise.
     let raw_path_opt = tool_input
         .get("path")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if let Some(raw_p) = raw_path_opt
-        && !crate::scope_exists_at(&cwd_buf, raw_p)
-    {
-        return json!({});
+    if let Some(raw_p) = raw_path_opt {
+        if !crate::scope_exists_at(&cwd_buf, raw_p) {
+            return json!({});
+        }
+        // `Glob` cannot search inside a regular file path; let the built-in tool handle it.
+        if tool_name == "Glob" && crate::resolve_at(&cwd_buf, raw_p).is_file() {
+            return json!({});
+        }
     }
 
     // Skip empty, greenfield, or tiny workspaces (`<= 8` non-hidden files) so zero hook context
     // or cache-creation overhead is added where built-in tools or direct reads suffice (`#143`, `#144`).
     let min_files = min_workspace_files_from_env();
     let explicit_dir = raw_path_opt
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute() && p.is_dir());
+        .map(|p| crate::resolve_at(&cwd_buf, p))
+        .map(|p| {
+            if p.is_file() {
+                p.parent().map(Path::to_path_buf).unwrap_or(p)
+            } else {
+                p
+            }
+        })
+        .filter(|p| p.is_dir());
     let has_enough_files = dir_has_at_least_files(&cwd_buf, min_files)
         || explicit_dir
             .as_deref()
@@ -795,6 +808,59 @@ mod tests {
             reason.chars().count() <= MAX_HOOK_CONTEXT_CHARS,
             "reason exceeded cap: {}",
             reason.chars().count()
+        );
+
+        // `#153` + `#154`: Grok lowercase `"grep"` / `"glob"` + single regular-file `"path"` target!
+        let grok_file_req = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": dir.to_string_lossy(),
+            "tool_name": "grep",
+            "tool_input": {
+                "pattern": "EXT4_SUPER_MAGIC",
+                "path": "src/scanner.rs"
+            }
+        });
+        let grok_file_out = eval_hook_json(
+            ClaudeHookOpts {
+                mode: Some(ClaudeHookMode::Deny),
+            },
+            &serde_json::to_vec(&grok_file_req).unwrap(),
+        );
+        assert_eq!(
+            grok_file_out["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
+        let grok_reason = grok_file_out["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap();
+        assert!(
+            grok_reason.starts_with("[hyp Grep]:") && grok_reason.contains("0xef53"),
+            "{grok_reason}"
+        );
+
+        let grok_glob_req = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": dir.to_string_lossy(),
+            "tool_name": "glob",
+            "tool_input": {
+                "pattern": "src/*.rs"
+            }
+        });
+        let grok_glob_out = eval_hook_json(
+            ClaudeHookOpts {
+                mode: Some(ClaudeHookMode::Deny),
+            },
+            &serde_json::to_vec(&grok_glob_req).unwrap(),
+        );
+        assert_eq!(
+            grok_glob_out["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
+        assert!(
+            grok_glob_out["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap()
+                .contains("scanner.rs")
         );
 
         let bash_req = json!({

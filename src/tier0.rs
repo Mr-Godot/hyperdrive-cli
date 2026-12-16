@@ -1718,7 +1718,8 @@ fn scan_explicit_file(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let redacted = plan.redact && is_secret_file(&name);
+    let redacted =
+        plan.redact && (is_secret_file(&name) || crate::slice::classify_sensitive_file(path));
     let (count, hits) = scan_bytes(plan, data, is_utf16, redacted);
     let selected = if plan.o.files_without_match {
         count == 0

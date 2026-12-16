@@ -1585,6 +1585,143 @@ fn upsert_claude_pretooluse_hook(
     Ok(STATUS_UPDATED)
 }
 
+/// Returns `true` if `stripped` is a nested sub-table header under `[[hooks.PreToolUse]]`
+/// (such as `[[hooks.PreToolUse.hooks]]` or `[hooks.PreToolUse.env]`).
+fn is_grok_pretooluse_subtable(stripped: &str) -> bool {
+    stripped.starts_with("[[hooks.PreToolUse.") || stripped.starts_with("[hooks.PreToolUse.")
+}
+
+fn grok_pretooluse_hook_block(hyp_bin: Option<&Path>) -> String {
+    let cmd_toml = py_json_str(&claude_pretooluse_hook_cmd(hyp_bin));
+    format!(
+        "[[hooks.PreToolUse]]\nmatcher = \"Grep|Glob|grep|glob\"\n[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = {cmd_toml}\ntimeout = 10\n"
+    )
+}
+
+/// Removes only Hyperdrive's managed `[[hooks.PreToolUse]]` entry (`--claude-hook`) from Grok's
+/// `config.toml`, preserving all user-defined `[[hooks.PreToolUse]]` entries and other TOML keys.
+fn remove_toml_grok_pretooluse_hook_text(raw: &str) -> String {
+    if !raw.contains(CLAUDE_PRETOOLUSE_HOOK_MARKER) {
+        return raw.to_owned();
+    }
+    let lines = py_splitlines_keepends(raw);
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        if py_strip(lines[i]) == "[[hooks.PreToolUse]]" {
+            let start = i;
+            i += 1;
+            while i < lines.len() {
+                let s = py_strip(lines[i]);
+                if s.starts_with('[') && !is_grok_pretooluse_subtable(s) {
+                    break;
+                }
+                i += 1;
+            }
+            let block: String = lines[start..i].concat();
+            if !block.contains(CLAUDE_PRETOOLUSE_HOOK_MARKER) {
+                out.push_str(&block);
+            }
+            continue;
+        }
+        out.push_str(lines[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Idempotently upserts Hyperdrive's `[[hooks.PreToolUse]]` (`Grep|Glob|grep|glob` ->
+/// `hyp --claude-hook`) into `~/.grok/config.toml`, preserving all user keys and hooks (`#153`).
+fn upsert_grok_pretooluse_hook(
+    path: &Path,
+    hyp_bin: Option<&Path>,
+    dry_run: bool,
+) -> Result<&'static str, String> {
+    let existing = if path.is_file() {
+        read_text(path)?
+    } else {
+        String::new()
+    };
+    let desired = grok_pretooluse_hook_block(hyp_bin);
+
+    if existing.contains(CLAUDE_PRETOOLUSE_HOOK_MARKER) {
+        let lines = py_splitlines_keepends(&existing);
+        let mut out = String::with_capacity(existing.len() + desired.len());
+        let mut replaced = false;
+        let mut i = 0usize;
+        while i < lines.len() {
+            if py_strip(lines[i]) == "[[hooks.PreToolUse]]" {
+                let start = i;
+                i += 1;
+                while i < lines.len() {
+                    let s = py_strip(lines[i]);
+                    if s.starts_with('[') && !is_grok_pretooluse_subtable(s) {
+                        break;
+                    }
+                    i += 1;
+                }
+                let block: String = lines[start..i].concat();
+                if block.contains(CLAUDE_PRETOOLUSE_HOOK_MARKER) {
+                    if !replaced {
+                        out.push_str(&desired);
+                        if i < lines.len() && !out.ends_with("\n\n") && !lines[i].starts_with('\n')
+                        {
+                            out.push('\n');
+                        }
+                        replaced = true;
+                    }
+                    continue;
+                }
+                out.push_str(&block);
+                continue;
+            }
+            out.push_str(lines[i]);
+            i += 1;
+        }
+        if replaced {
+            if out == existing {
+                return Ok(STATUS_ALREADY);
+            }
+            if !dry_run {
+                atomic_write_text(path, &out, 0o600)?;
+            }
+            return Ok(STATUS_UPDATED);
+        }
+    }
+
+    let sep = if existing.is_empty() || existing.ends_with("\n\n") {
+        ""
+    } else if existing.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    if !dry_run {
+        atomic_write_text(path, &format!("{existing}{sep}{desired}"), 0o600)?;
+    }
+    Ok(STATUS_UPDATED)
+}
+
+fn remove_grok_pretooluse_hook(path: &Path, dry_run: bool) -> Result<&'static str, String> {
+    if !path.is_file() {
+        return Ok(STATUS_CLEAN);
+    }
+    let existing = read_text(path)?;
+    let work = remove_toml_grok_pretooluse_hook_text(&existing);
+    if work == existing {
+        return Ok(STATUS_CLEAN);
+    }
+    let cleaned = tidy_blank_runs_and_eof(&work);
+    if !dry_run {
+        if cleaned.is_empty() {
+            fs::remove_file(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+        } else {
+            atomic_write_text(path, &cleaned, 0o600)?;
+        }
+    }
+    Ok(STATUS_REVERTED)
+}
+
 /// Emulates `re.search(r"(?m)^" + re.escape(literal) + r"\s*$", text)` and returns `m.end()`.
 fn find_line_pattern(text: &str, literal: &str) -> Option<usize> {
     let mut start = 0usize;
@@ -2909,6 +3046,16 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
             let detected = agent.detected;
             let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             if !seen.insert(key) {
+                if name == "grok" {
+                    let hyp_p = (!env.hyp_bin.is_empty()).then(|| Path::new(env.hyp_bin.as_str()));
+                    let hst = upsert_grok_pretooluse_hook(&grok_toml, hyp_p, opts.dry_run)?;
+                    rules.push(AgentResult {
+                        agent: name.to_owned(),
+                        detected,
+                        status: hst,
+                        targets: vec![pstr(&grok_toml)],
+                    });
+                }
                 continue;
             }
             let mut st = if name == "grok" && !grok_use_mcp {
@@ -2933,6 +3080,12 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
                     st = STATUS_UPDATED;
                 }
                 targets.push(pstr(&c_settings));
+            } else if name == "grok" {
+                let hyp_p = (!env.hyp_bin.is_empty()).then(|| Path::new(env.hyp_bin.as_str()));
+                if upsert_grok_pretooluse_hook(&grok_toml, hyp_p, opts.dry_run)? == STATUS_UPDATED {
+                    st = STATUS_UPDATED;
+                }
+                targets.push(pstr(&grok_toml));
             }
             rules.push(AgentResult {
                 agent: name.to_owned(),
@@ -2941,21 +3094,35 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
                 targets,
             });
         }
-    } else if opts.claude_hook
-        && let Some(c_ag) = r
+    } else if opts.claude_hook {
+        let hyp_p = (!env.hyp_bin.is_empty()).then(|| Path::new(env.hyp_bin.as_str()));
+        if let Some(c_ag) = r
             .results
             .iter()
             .find(|a| a.agent == "claude" && a.status != STATUS_SKIPPED)
-    {
-        let c_settings = c_dir.join("settings.json");
-        let hyp_p = (!env.hyp_bin.is_empty()).then(|| Path::new(env.hyp_bin.as_str()));
-        let st = upsert_claude_pretooluse_hook(&c_settings, hyp_p, opts.dry_run)?;
-        rules.push(AgentResult {
-            agent: "claude".to_owned(),
-            detected: c_ag.detected,
-            status: st,
-            targets: vec![pstr(&c_settings)],
-        });
+        {
+            let c_settings = c_dir.join("settings.json");
+            let st = upsert_claude_pretooluse_hook(&c_settings, hyp_p, opts.dry_run)?;
+            rules.push(AgentResult {
+                agent: "claude".to_owned(),
+                detected: c_ag.detected,
+                status: st,
+                targets: vec![pstr(&c_settings)],
+            });
+        }
+        if let Some(g_ag) = r
+            .results
+            .iter()
+            .find(|a| a.agent == "grok" && a.status != STATUS_SKIPPED)
+        {
+            let st = upsert_grok_pretooluse_hook(&grok_toml, hyp_p, opts.dry_run)?;
+            rules.push(AgentResult {
+                agent: "grok".to_owned(),
+                detected: g_ag.detected,
+                status: st,
+                targets: vec![pstr(&grok_toml)],
+            });
+        }
     }
 
     Ok(SetupSummary {
@@ -3823,6 +3990,9 @@ pub fn revert_with_env(env: &SetupEnv, opts: &RevertOpts) -> Result<RevertSummar
     let det = env.has_bin("grok") || grok_dir.is_dir();
     if should_run("grok", det) {
         let mut rev = remove_toml_mcp(&grok_toml, opts.dry_run)? == STATUS_REVERTED;
+        if remove_grok_pretooluse_hook(&grok_toml, opts.dry_run)? == STATUS_REVERTED {
+            rev = true;
+        }
         let mut targets = vec![pstr(&grok_toml)];
         if clean_rule_for("grok", det, &grok_md)? {
             rev = true;
@@ -5204,7 +5374,25 @@ mod tests {
         let mut o = opts(false, false, &[]);
         o.rules = true;
         let s = setup_with_env(&env, &o).unwrap();
-        assert_eq!(s.rules.len(), 1, "{:?}", s.rules);
+        let md_writes: Vec<_> = s
+            .rules
+            .iter()
+            .filter(|r| r.targets.iter().any(|t| t.ends_with("AGENTS.md")))
+            .collect();
+        assert_eq!(md_writes.len(), 1, "{:?}", s.rules);
+        assert_eq!(md_writes[0].agent, "codex", "{:?}", s.rules);
+        let grok_hook = s
+            .rules
+            .iter()
+            .find(|r| r.agent == "grok")
+            .expect("grok hook should still wire config.toml when AGENTS.md is symlinked");
+        assert!(
+            grok_hook.targets.iter().all(|t| t.ends_with("config.toml")),
+            "{:?}",
+            grok_hook.targets
+        );
+        let grok_toml = text(home.join(".grok").join("config.toml")).unwrap();
+        assert!(grok_toml.contains("[[hooks.PreToolUse]]"), "{grok_toml}");
         let body = text(&shared).unwrap();
         assert_eq!(body.matches(HYP_RULES_START).count(), 1, "{body}");
         for dir in [".codex", ".grok"] {
@@ -5761,6 +5949,82 @@ mod tests {
             );
         }
         assert_eq!(fs::read(&hyp_exe).unwrap(), b"real-hyp-binary");
+    }
+
+    #[test]
+    fn grok_rules_wires_pretooluse_hook_idempotently_preserves_user_hooks_and_reverts_cleanly() {
+        let tmp = TempDir::new("grok-hook-153");
+        let home = &tmp.0;
+        let env = test_env(home);
+        fs::create_dir_all(home.join(".grok")).unwrap();
+        let initial_toml = "\
+[models]
+default = \"grok-4.7\"
+
+[[hooks.PreToolUse]]
+matcher = \"Bash\"
+[[hooks.PreToolUse.hooks]]
+type = \"command\"
+command = \"/opt/user/guard.sh\"
+timeout = 5
+
+[mcp_servers.hyperdrive]
+command = \"/old/mcp\"
+args = [\"--stdio\"]
+";
+        fs::write(home.join(".grok/config.toml"), initial_toml).unwrap();
+
+        let mut s_opts = opts(false, false, &["grok"]);
+        s_opts.rules = true;
+        let s1 = setup_with_env(&env, &s_opts).unwrap();
+        assert_eq!(result(&s1, "grok").status, STATUS_UPDATED);
+        assert_eq!(s1.rules.len(), 1);
+        assert_eq!(s1.rules[0].status, STATUS_UPDATED);
+
+        let after_toml = text(home.join(".grok/config.toml")).unwrap();
+        assert!(
+            !after_toml.contains("mcp_servers.hyperdrive"),
+            "{after_toml}"
+        );
+        let doc: toml::Value = toml::from_str(&after_toml).unwrap();
+        assert_eq!(doc["models"]["default"].as_str(), Some("grok-4.7"));
+        let hooks = doc["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(hooks.len(), 2, "{after_toml}");
+        assert_eq!(hooks[0]["matcher"].as_str(), Some("Bash"));
+        assert_eq!(hooks[1]["matcher"].as_str(), Some("Grep|Glob|grep|glob"));
+        assert!(
+            hooks[1]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("--claude-hook")
+        );
+
+        // Idempotent second run writes zero bytes.
+        let snap1 = snapshot(home);
+        let s2 = setup_with_env(&env, &s_opts).unwrap();
+        assert_eq!(result(&s2, "grok").status, STATUS_ALREADY);
+        assert_eq!(s2.rules[0].status, STATUS_ALREADY);
+        assert_eq!(snapshot(home), snap1);
+
+        // Revert strips Hyperdrive's hook & rules while preserving user `[models]` and `Bash` hook.
+        let r1 = revert_with_env(
+            &env,
+            &RevertOpts {
+                all: false,
+                agents: vec!["grok".into()],
+                dry_run: false,
+                json: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(r1.reverted_count(), 1);
+        let rev_toml = text(home.join(".grok/config.toml")).unwrap();
+        let rev_doc: toml::Value = toml::from_str(&rev_toml).unwrap();
+        assert_eq!(rev_doc["models"]["default"].as_str(), Some("grok-4.7"));
+        let rev_hooks = rev_doc["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(rev_hooks.len(), 1, "{rev_toml}");
+        assert_eq!(rev_hooks[0]["matcher"].as_str(), Some("Bash"));
+        assert!(!rev_toml.contains("--claude-hook"), "{rev_toml}");
     }
 
     #[test]

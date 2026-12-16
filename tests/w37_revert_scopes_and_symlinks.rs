@@ -258,10 +258,22 @@ fn w37_cli_setup_and_revert_all_27_agents_symlinks_and_help() {
     assert_eq!(dry_json["reverted_agents_count"], 27);
     assert!(fs::symlink_metadata(&hgrep_link).is_ok());
 
-    // 6. Real `hyp --revert --all --json` cleans all 27 agents, rules, Claude settings, and links.
+    // 6. Real `hyp --revert --all --json` cleans all 27 agents, rules, Claude/Grok hooks, and links.
+    let grok_toml_str = fs::read_to_string(home.0.join(".grok/config.toml")).unwrap();
     assert!(
-        !home.0.join(".grok/config.toml").exists(),
-        "#152: Grok default setup must stay CLI-first without config.toml MCP"
+        !grok_toml_str.contains("mcp_servers"),
+        "#152: Grok default setup must stay CLI-first without MCP servers:\n{grok_toml_str}"
+    );
+    assert!(
+        grok_toml_str.contains("[[hooks.PreToolUse]]")
+            && grok_toml_str.contains("Grep|Glob|grep|glob")
+            && grok_toml_str.contains("--claude-hook"),
+        "#153: Grok --rules must wire PreToolUse hook:\n{grok_toml_str}"
+    );
+    let grok_parsed: toml::Value = toml::from_str(&grok_toml_str).unwrap();
+    assert_eq!(
+        grok_parsed["hooks"]["PreToolUse"][0]["matcher"].as_str(),
+        Some("Grep|Glob|grep|glob")
     );
     let rev_out = run_with_home(&hyp_bin, &["--revert", "--all", "--json"]);
     assert!(
@@ -271,6 +283,10 @@ fn w37_cli_setup_and_revert_all_27_agents_symlinks_and_help() {
     );
     let rev_json: Value = serde_json::from_slice(&rev_out.stdout).unwrap();
     assert_eq!(rev_json["reverted_agents_count"], 27);
+    assert!(
+        !home.0.join(".grok/config.toml").exists(),
+        "#153: empty .grok/config.toml must be removed on revert"
+    );
     assert!(fs::symlink_metadata(&hd_link).is_err());
     assert!(fs::symlink_metadata(&hgrep_link).is_err());
     assert!(fs::symlink_metadata(&hfind_link).is_err());
