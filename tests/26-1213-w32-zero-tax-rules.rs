@@ -207,7 +207,7 @@ fn w32_zero_tax_rules_setup_isolates_grok_and_claude_cards_and_upserts_claude_2_
         hyp_rules
     );
 
-    // 2. Grok (`GROK_RULES_BLOCK`) is CLI-first (<= 240 B, 1 inner line, #152) and omits `slice`/`patch`.
+    // 2. Grok (`GROK_RULES_BLOCK`) is CLI-first (<= 240 B, 1 inner line, #152/#159) and omits `slice`/`patch`.
     let grok = fs::read_to_string(home.0.join(".grok/AGENTS.md")).unwrap();
     assert!(grok.len() <= 240, "grok len={}: {grok}", grok.len());
     let grok_inner: Vec<&str> = grok.lines().filter(|l| !l.starts_with("<!--")).collect();
@@ -217,19 +217,20 @@ fn w32_zero_tax_rules_setup_isolates_grok_and_claude_cards_and_upserts_claude_2_
         "GROK_RULES_BLOCK must omit slice/patch usage:\n{grok}"
     );
     assert!(grok.contains("hyp g 'A|B' [DIR]"));
-    assert!(grok.contains("Read/Edit directly"));
-    assert!(grok.contains("empty/greenfield"));
+    assert!(grok.contains("limit<=180"));
+    assert!(grok.contains("greenfield"));
 
-    // 3. Claude (`CLAUDE_RULES_BLOCK`) is minimal (<= 190 B, 1 inner line) and skips empty/greenfield dirs (`#143`, `#144`).
+    // 3. Claude (`CLAUDE_RULES_BLOCK`) is minimal (<= 240 B, 1 inner line) and skips greenfield dirs (`#143`, `#144`, `#159`).
     let claude = fs::read_to_string(home.0.join(".claude/CLAUDE.md")).unwrap();
-    assert!(claude.len() <= 190, "claude len={}: {claude}", claude.len());
+    assert!(claude.len() <= 240, "claude len={}: {claude}", claude.len());
     let claude_inner: Vec<&str> = claude.lines().filter(|l| !l.starts_with("<!--")).collect();
     assert_eq!(claude_inner.len(), 1, "{claude_inner:?}");
     for needle in [
         ">=10 files",
-        "hyp g 'A|B'",
-        "empty/greenfield",
-        "known file paths",
+        "hyp g 'A|B' [DIR]",
+        "greenfield",
+        "known paths",
+        "limit<=180",
     ] {
         assert!(claude.contains(needle), "missing {needle}: {claude}");
     }

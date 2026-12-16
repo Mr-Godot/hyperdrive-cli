@@ -6,23 +6,37 @@
 //! Any unsupported/exotic invocation (multiline regex, non-zero offset, path-wildcard globs, or
 //! non-`Grep`/`Glob` tools) gracefully writes `{}` and exits `0` so built-in tools run untouched.
 
-use crate::{EvalFormat, client, eval_cli_query_with_client, grep, savings};
+use crate::{EvalFormat, client, eval_cli_query_with_client, grep, savings, xray_context};
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 const MAX_HOOK_STDIN_BYTES: usize = 512 * 1024;
 /// Minimum non-hidden workspace files before the hook intercepts `Grep`/`Glob` (`<= 8` files
 /// passes through `{}` so empty or greenfield workspaces pay 0 hook tokens).
 pub const DEFAULT_MIN_WORKSPACE_FILES: usize = 9;
-/// Hard ceiling on emitted hook text (`~450` tokens) to keep Turn-1 cache creation small (`#143`).
-pub const MAX_HOOK_CONTEXT_CHARS: usize = 1_800;
-const HOOK_GREP_TOKEN_BUDGET: &str = "420";
+/// Hard ceiling on emitted hook text (`~1,150` tokens) so complete match sets land in Turn 1 (`#157`).
+pub const MAX_HOOK_CONTEXT_CHARS: usize = 4_600;
+const HOOK_GREP_TOKEN_BUDGET: &str = "1100";
 const MAX_COUNT_WALK_DEPTH: usize = 6;
 const MAX_COUNT_WALK_DIRS: usize = 128;
+const MAX_SESSION_LEDGER_BYTES: u64 = 256 * 1024;
+const DUP_READ_MIN_CHARS: usize = 3_200;
+const XRAY_MIN_FILE_BYTES: u64 = 16_000;
+const XRAY_MIN_RENDERED_CHARS: usize = 12_000;
+const XRAY_MIN_FILE_LINES: usize = 350;
+const XRAY_HEAD_LINES: usize = 90;
+const XRAY_MAX_OUTLINE_ENTRIES: usize = 95;
+const XRAY_MAX_OUTLINE_CHARS: usize = 2_600;
+
+const XRAY_CODE_EXTS: &[&str] = &[
+    "py", "rs", "c", "h", "cpp", "hpp", "cc", "cxx", "hxx", "go", "ts", "tsx", "js", "jsx", "java",
+    "rb", "php", "ml", "mli", "v", "swift", "kt",
+];
 
 const SKIP_COUNT_DIRS: &[&str] = &[
     "target",
@@ -105,7 +119,7 @@ fn truncate_chars_clean(body: &str, max_chars: usize) -> Cow<'_, str> {
     if body.chars().count() <= max_chars {
         return Cow::Borrowed(body);
     }
-    const SUFFIX: &str = "\n... (capped)";
+    const SUFFIX: &str = "\n# narrow path or pattern for more hits";
     let suffix_chars = SUFFIX.chars().count();
     if max_chars <= suffix_chars {
         let cut = body
@@ -266,8 +280,26 @@ fn mentions_hidden_dotfile(s: &str) -> bool {
     false
 }
 
-/// Maps Claude built-in `Grep` `tool_input` to `hyp --grep` argv (`with_regex` toggles `--regex`).
-fn build_grep_argv(input: &Map<String, Value>, with_regex: bool) -> Option<Vec<String>> {
+fn is_match_all_pattern(pattern: &str) -> bool {
+    matches!(pattern.trim(), "." | ".*" | "^.+$" | "^.*$")
+}
+
+/// Returns `true` when `glob` names a specific leaf filename without wildcards (e.g. `bottle.py`,
+/// `**/query.py`, `**/related_descriptors.py`), so `-m 15` is safe without directory fan-out (`G1-157A`).
+fn glob_targets_single_leaf_file(glob: &str) -> bool {
+    let norm = glob.replace('\\', "/");
+    let trimmed = norm.trim_end_matches('/');
+    let leaf = trimmed.rsplit('/').next().unwrap_or("");
+    !leaf.is_empty() && !leaf.contains(['*', '?', '[', '{'])
+}
+
+/// Maps Claude/Grok built-in `Grep`/`grep` `tool_input` to `hyp --grep` (or `hyp --files` for
+/// match-all patterns with `glob`/`type`/`files_with_matches`, `G1-157C`).
+fn build_grep_argv(
+    input: &Map<String, Value>,
+    with_regex: bool,
+    is_single_file: bool,
+) -> Option<Vec<String>> {
     let pattern = input.get("pattern").and_then(Value::as_str)?;
     if pattern.is_empty() || pattern.contains('\n') || pattern.contains('\r') {
         return None;
@@ -282,17 +314,84 @@ fn build_grep_argv(input: &Map<String, Value>, with_regex: bool) -> Option<Vec<S
         return None;
     }
 
+    let output_mode = input.get("output_mode").and_then(Value::as_str);
+    let head_limit = input.get("head_limit").and_then(Value::as_u64);
+    let type_opt = input
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let glob_opt = input
+        .get("glob")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let path_opt = input
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Guard G1-157C: match-all regex (`.`, `.*`, `^.+$`, `^.*$`) with file filter routes to `hyp --files`.
+    if !is_single_file
+        && is_match_all_pattern(pattern)
+        && (glob_opt.is_some() || type_opt.is_some() || output_mode == Some("files_with_matches"))
+    {
+        let mut argv = vec![
+            "--files".to_owned(),
+            "-t".to_owned(),
+            "f".to_owned(),
+            "-n".to_owned(),
+            head_limit.unwrap_or(120).clamp(1, 200).to_string(),
+        ];
+        if let Some(t) = type_opt {
+            let exts = rg_type_to_exts(t)?;
+            for ext in exts {
+                argv.push("-e".to_owned());
+                argv.push((*ext).to_owned());
+            }
+        }
+        if let Some(g) = glob_opt {
+            argv.push("-g".to_owned());
+            argv.push(g.to_owned());
+        }
+        if path_opt.is_some_and(mentions_hidden_dotfile)
+            || glob_opt.is_some_and(mentions_hidden_dotfile)
+        {
+            argv.push("-.".to_owned());
+        }
+        argv.push("-d".to_owned());
+        argv.push(path_opt.unwrap_or(".").to_owned());
+        return Some(argv);
+    }
+
     let mut argv = vec!["--grep".to_owned()];
     if with_regex {
         argv.push("--regex".to_owned());
     }
 
-    let output_mode = input.get("output_mode").and_then(Value::as_str);
     match output_mode {
-        Some("count") => argv.push("-c".to_owned()),
-        Some("content") | Some("files_with_matches") | None => {
+        Some("count") => {
+            argv.push("-c".to_owned());
+            if let Some(hl) = head_limit {
+                argv.push("-N".to_owned());
+                argv.push(hl.clamp(1, 200).to_string());
+            }
+        }
+        Some("files_with_matches") => {
+            argv.push("-l".to_owned());
+            if let Some(hl) = head_limit {
+                argv.push("-N".to_owned());
+                argv.push(hl.clamp(1, 200).to_string());
+            }
+        }
+        Some("content") | None => {
             argv.push("--token-budget".to_owned());
             argv.push(HOOK_GREP_TOKEN_BUDGET.to_owned());
+            if is_single_file || glob_opt.is_some_and(glob_targets_single_leaf_file) {
+                argv.push("-m".to_owned());
+                argv.push("15".to_owned());
+            }
         }
         Some(_) => return None,
     }
@@ -327,12 +426,7 @@ fn build_grep_argv(input: &Map<String, Value>, with_regex: bool) -> Option<Vec<S
         }
     }
 
-    if let Some(t) = input
-        .get("type")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(t) = type_opt {
         let exts = rg_type_to_exts(t)?;
         for ext in exts {
             argv.push("-e".to_owned());
@@ -340,21 +434,10 @@ fn build_grep_argv(input: &Map<String, Value>, with_regex: bool) -> Option<Vec<S
         }
     }
 
-    let glob_opt = input
-        .get("glob")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
     if let Some(g) = glob_opt {
         argv.push("-g".to_owned());
         argv.push(g.to_owned());
     }
-
-    let path_opt = input
-        .get("path")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
 
     if mentions_hidden_dotfile(pattern)
         || path_opt.is_some_and(mentions_hidden_dotfile)
@@ -482,7 +565,9 @@ fn format_hook_reply(
     let payload = if trimmed.is_empty() {
         format!("[hyp {tool_name}: 0 matches]")
     } else {
-        let prefix = format!("[hyp {tool_name}]:\n");
+        let prefix = format!(
+            "[hyp {tool_name} (indexed, complete up to budget; read target lines directly)]:\n"
+        );
         let budget = MAX_HOOK_CONTEXT_CHARS.saturating_sub(prefix.chars().count());
         let capped = truncate_chars_clean(trimmed, budget);
         format!("{prefix}{capped}")
@@ -526,35 +611,551 @@ fn format_hook_reply(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookEvent {
+    PreToolUse,
+    PostToolUse,
+}
+
+fn current_uid() -> u32 {
+    #[cfg(unix)]
+    {
+        unsafe { libc::geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+fn is_broad_system_root(p: &Path) -> bool {
+    p.parent().is_none()
+        || matches!(
+            p.to_str(),
+            Some("/" | "/tmp" | "/var" | "/private/tmp" | "/private/var" | "/Users" | "/home")
+        )
+}
+
+fn explicit_dir_or_ancestors_have_files(explicit_dir: Option<&Path>, min_files: usize) -> bool {
+    let Some(dir) = explicit_dir else {
+        return false;
+    };
+    if dir_has_at_least_files(dir, min_files) {
+        return true;
+    }
+    let mut cur = dir;
+    for _ in 0..2 {
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if is_broad_system_root(parent) {
+            break;
+        }
+        if dir_has_at_least_files(parent, min_files) {
+            return true;
+        }
+        cur = parent;
+    }
+    false
+}
+
+fn non_empty_str_field<'a>(obj: &'a Value, primary: &str, secondary: &str) -> Option<&'a str> {
+    obj.get(primary)
+        .or_else(|| obj.get(secondary))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn sanitize_session_id(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64)
+        .collect()
+}
+
+fn encode_tsv_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '\t' => out.push_str("%09"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn session_ledger_path(session_id: &str) -> Option<PathBuf> {
+    let clean = sanitize_session_id(session_id);
+    if clean.is_empty() {
+        return None;
+    }
+    let dir = env::temp_dir().join(format!("hyp-hook-sess-{}", current_uid()));
+    Some(dir.join(format!("read_{clean}.tsv")))
+}
+
+fn append_session_ledger_line(path: &Path, line: &str) {
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        if !dir.is_dir()
+            && fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .is_err()
+        {
+            return;
+        }
+        if let Ok(meta) = fs::metadata(path)
+            && meta.len() >= MAX_SESSION_LEDGER_BYTES
+        {
+            return;
+        }
+        let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)
+        else {
+            return;
+        };
+        let _ = f.write_all(line.as_bytes());
+    }
+    #[cfg(not(unix))]
+    {
+        if !dir.is_dir() && fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        if let Ok(meta) = fs::metadata(path)
+            && meta.len() >= MAX_SESSION_LEDGER_BYTES
+        {
+            return;
+        }
+        let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) else {
+            return;
+        };
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+fn extract_read_result_text(val: Option<&Value>) -> Option<String> {
+    let v = val?;
+    match v {
+        Value::String(s) => (!s.is_empty()).then(|| s.clone()),
+        Value::Array(items) => {
+            let mut parts = Vec::new();
+            for item in items {
+                let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(kind, "image" | "pdf" | "document") {
+                    return None;
+                }
+                if let Some(txt) = item.get("text").and_then(Value::as_str)
+                    && !txt.is_empty()
+                {
+                    parts.push(txt);
+                }
+            }
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        Value::Object(obj) => {
+            if matches!(
+                obj.get("type").and_then(Value::as_str),
+                Some("image" | "pdf" | "document")
+            ) || obj.contains_key("image")
+                || obj.contains_key("base64")
+            {
+                return None;
+            }
+            for key in ["output_for_prompt", "pre_formatted", "content", "text"] {
+                if let Some(val) = obj.get(key) {
+                    if let Some(s) = val.as_str() {
+                        if !s.is_empty() {
+                            return Some(s.to_owned());
+                        }
+                    } else if val.is_array() {
+                        return extract_read_result_text(Some(val));
+                    }
+                }
+            }
+            if let Some(file_obj) = obj.get("file").and_then(Value::as_object)
+                && let Some(s) = file_obj.get("content").and_then(Value::as_str)
+                && !s.is_empty()
+            {
+                return Some(s.to_owned());
+            }
+            if let Some(succ) = obj.get("success") {
+                return extract_read_result_text(Some(succ));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn path_has_hidden_agent_dir(path: &Path) -> bool {
+    path.components().any(|c| {
+        matches!(c, Component::Normal(seg) if seg.to_str().is_some_and(|s| s.starts_with(".grok") || s.starts_with(".claude")))
+    })
+}
+
+fn is_xray_code_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            let low = ext.to_ascii_lowercase();
+            XRAY_CODE_EXTS.contains(&low.as_str())
+        })
+}
+
+fn is_fallback_decl_line(trimmed: &str, ext: &str) -> bool {
+    if trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+        || trimmed.starts_with("(*")
+    {
+        return false;
+    }
+    match ext {
+        "ml" | "mli" => {
+            trimmed.starts_with("let ")
+                || trimmed.starts_with("and ")
+                || trimmed.starts_with("type ")
+                || trimmed.starts_with("module ")
+                || trimmed.starts_with("val ")
+                || trimmed.starts_with("exception ")
+                || trimmed.starts_with("external ")
+        }
+        "v" => {
+            trimmed.starts_with("Definition ")
+                || trimmed.starts_with("Fixpoint ")
+                || trimmed.starts_with("Inductive ")
+                || trimmed.starts_with("Record ")
+                || trimmed.starts_with("Lemma ")
+                || trimmed.starts_with("Theorem ")
+                || trimmed.starts_with("Module ")
+                || trimmed.starts_with("Section ")
+        }
+        "rb" => {
+            trimmed.starts_with("class ")
+                || trimmed.starts_with("module ")
+                || trimmed.starts_with("def ")
+        }
+        _ => {
+            trimmed.starts_with("class ")
+                || trimmed.starts_with("def ")
+                || trimmed.starts_with("async def ")
+                || trimmed.starts_with("fn ")
+                || trimmed.starts_with("pub fn ")
+                || trimmed.starts_with("pub async fn ")
+                || trimmed.starts_with("struct ")
+                || trimmed.starts_with("pub struct ")
+                || trimmed.starts_with("enum ")
+                || trimmed.starts_with("pub enum ")
+                || trimmed.starts_with("trait ")
+                || trimmed.starts_with("pub trait ")
+                || trimmed.starts_with("impl ")
+                || trimmed.starts_with("impl<")
+                || trimmed.starts_with("func ")
+                || trimmed.starts_with("interface ")
+                || trimmed.starts_with("type ")
+                || trimmed.starts_with("function ")
+                || trimmed.starts_with("export function ")
+                || trimmed.starts_with("export class ")
+                || trimmed.starts_with("namespace ")
+        }
+    }
+}
+
+fn clip_single_line(s: &str, max_chars: usize) -> Cow<'_, str> {
+    if s.chars().count() <= max_chars {
+        return Cow::Borrowed(s);
+    }
+    let cut = s
+        .char_indices()
+        .nth(max_chars.saturating_sub(3))
+        .map_or(s.len(), |(i, _)| i);
+    Cow::Owned(format!("{}...", s[..cut].trim_end()))
+}
+
+fn build_read_xray_outline(canon_path: &Path, disk_lines: &[String]) -> String {
+    let rel_str = canon_path.to_string_lossy();
+    let lang = xray_context::Lang::from_rel_path(&rel_str);
+    let ext = canon_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    let mut out = String::new();
+    let mut entries = 0usize;
+    let mut used_chars = 0usize;
+    for idx in XRAY_HEAD_LINES..disk_lines.len() {
+        let raw_line = &disk_lines[idx];
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_decl = if lang.is_code() {
+            xray_context::classify_decl(disk_lines, idx, lang).is_some()
+        } else {
+            is_fallback_decl_line(trimmed, &ext)
+        };
+        if !is_decl {
+            continue;
+        }
+        let entry = format!("L{}: {}", idx + 1, clip_single_line(trimmed, 120));
+        let entry_chars = entry.chars().count() + 1;
+        if entries >= XRAY_MAX_OUTLINE_ENTRIES || used_chars + entry_chars > XRAY_MAX_OUTLINE_CHARS
+        {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&entry);
+        used_chars += entry_chars;
+        entries += 1;
+    }
+    if out.is_empty() {
+        format!(
+            "(no top-level symbols detected in lines {}..={})",
+            XRAY_HEAD_LINES + 1,
+            disk_lines.len()
+        )
+    } else {
+        out
+    }
+}
+
+fn eval_post_read_hook(
+    req: &Value,
+    tool_input: &Map<String, Value>,
+    tool_result: Option<&Value>,
+    session_id: Option<&str>,
+    cwd_buf: &Path,
+    workspace_root: &Path,
+) -> Value {
+    let Some(sid) = session_id else {
+        return json!({});
+    };
+    let Some(ledger_path) = session_ledger_path(sid) else {
+        return json!({});
+    };
+
+    let raw_file = req
+        .get("resolvedPath")
+        .and_then(Value::as_str)
+        .or_else(|| tool_input.get("file_path").and_then(Value::as_str))
+        .or_else(|| tool_input.get("path").and_then(Value::as_str))
+        .or_else(|| tool_input.get("target_file").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(raw_file) = raw_file else {
+        return json!({});
+    };
+    let resolved = crate::resolve_at(cwd_buf, raw_file);
+    let Ok(canon_path) = fs::canonicalize(&resolved) else {
+        return json!({});
+    };
+    if !canon_path.is_file() {
+        return json!({});
+    }
+
+    let Some(rendered_text) = extract_read_result_text(tool_result) else {
+        return json!({});
+    };
+    let Ok(meta) = fs::metadata(&canon_path) else {
+        return json!({});
+    };
+    let size_bytes = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0u128, |d| d.as_nanos());
+
+    let offset = tool_input
+        .get("offset")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    let limit = tool_input.get("limit").and_then(Value::as_u64).unwrap_or(0);
+    let rendered_chars = rendered_text.chars().count();
+
+    let enc_path = encode_tsv_field(&canon_path.to_string_lossy());
+    let existing_ledger = fs::read_to_string(&ledger_path).unwrap_or_default();
+    let mut seen_verbatim_same = false;
+    let mut seen_xray = false;
+    for line in existing_ledger.lines() {
+        let mut cols = line.split('\t');
+        match cols.next() {
+            Some("V")
+                if cols.next() == Some(enc_path.as_str())
+                    && cols.next().and_then(|v| v.parse::<u64>().ok()) == Some(offset)
+                    && cols.next().and_then(|v| v.parse::<u64>().ok()) == Some(limit)
+                    && cols.next().and_then(|v| v.parse::<u128>().ok()) == Some(mtime_ns)
+                    && cols.next().and_then(|v| v.parse::<u64>().ok()) == Some(size_bytes) =>
+            {
+                seen_verbatim_same = true;
+            }
+            Some("X") if cols.next() == Some(enc_path.as_str()) => {
+                seen_xray = true;
+            }
+            _ => {}
+        }
+    }
+
+    // Check 1 (G1-159D): Unchanged duplicate-read dedup (>3,200 chars, identical mtime_ns + size).
+    if rendered_chars > DUP_READ_MIN_CHARS && seen_verbatim_same {
+        let msg = format!(
+            "[hyp: unchanged duplicate read of {} (offset={}, limit={}, size={}B, mtime unchanged since earlier read in this session); use lines already in context]",
+            canon_path.display(),
+            offset,
+            limit,
+            size_bytes
+        );
+        return json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "updatedToolOutput": msg,
+            }
+        });
+    }
+
+    // Check 2 (G1-159B..C): First-touch unbounded large in-workspace code-file X-Ray.
+    let canon_ws =
+        fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    if !seen_xray
+        && canon_path.starts_with(&canon_ws)
+        && !path_has_hidden_agent_dir(&canon_path)
+        && is_xray_code_ext(&canon_path)
+        && size_bytes > XRAY_MIN_FILE_BYTES
+        && rendered_chars > XRAY_MIN_RENDERED_CHARS
+        && offset <= 1
+        && (limit == 0 || limit >= 320)
+        && let Ok(disk_text) = fs::read_to_string(&canon_path)
+    {
+        let disk_lines: Vec<String> = disk_text.lines().map(str::to_owned).collect();
+        if disk_lines.len() > XRAY_MIN_FILE_LINES {
+            append_session_ledger_line(&ledger_path, &format!("X\t{enc_path}\n"));
+            let head90: String = rendered_text
+                .lines()
+                .take(XRAY_HEAD_LINES)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let outline = build_read_xray_outline(&canon_path, &disk_lines);
+            let xray_string = format!(
+                "{head90}\n--- [hyp structural X-Ray outline of remaining lines (file={size_bytes}B, {}L)] ---\n{outline}\n[Call Read/read_file with explicit offset & limit<=200 on target lines before editing, or re-read unbounded once more for full text]",
+                disk_lines.len()
+            );
+            return json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "updatedToolOutput": xray_string,
+                }
+            });
+        }
+    }
+
+    if rendered_chars > DUP_READ_MIN_CHARS {
+        append_session_ledger_line(
+            &ledger_path,
+            &format!("V\t{enc_path}\t{offset}\t{limit}\t{mtime_ns}\t{size_bytes}\n"),
+        );
+    }
+    json!({})
+}
+
 pub fn eval_hook_json(opts: ClaudeHookOpts, stdin_bytes: &[u8]) -> Value {
     let Ok(req) = serde_json::from_slice::<Value>(stdin_bytes) else {
         return json!({});
     };
-    if let Some(ev) = req.get("hook_event_name").and_then(Value::as_str)
-        && ev != "PreToolUse"
-    {
-        return json!({});
-    }
-    let Some(raw_tool_name) = req.get("tool_name").and_then(Value::as_str) else {
+    let event = match non_empty_str_field(&req, "hook_event_name", "hookEventName") {
+        None | Some("PreToolUse") | Some("pre_tool_use") => HookEvent::PreToolUse,
+        Some("PostToolUse") | Some("post_tool_use") => HookEvent::PostToolUse,
+        Some(_) => return json!({}),
+    };
+    let Some(raw_tool_name) = non_empty_str_field(&req, "tool_name", "toolName") else {
         return json!({});
     };
+    let tool_input_opt = req
+        .get("tool_input")
+        .or_else(|| req.get("toolInput"))
+        .and_then(Value::as_object);
+    let session_id = non_empty_str_field(&req, "session_id", "sessionId")
+        .map(str::to_owned)
+        .or_else(|| {
+            env::var("GROK_SESSION_ID")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            env::var("CLAUDE_SESSION_ID")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+    let cwd_buf = non_empty_str_field(&req, "cwd", "workspaceRoot")
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var("GROK_WORKSPACE_ROOT")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let workspace_root = non_empty_str_field(&req, "workspaceRoot", "cwd")
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var("GROK_WORKSPACE_ROOT")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| cwd_buf.clone());
+
+    if event == HookEvent::PostToolUse {
+        if matches!(raw_tool_name, "Read" | "read_file") {
+            let Some(tool_input) = tool_input_opt else {
+                return json!({});
+            };
+            let tool_result = req.get("toolResult").or_else(|| req.get("tool_response"));
+            return eval_post_read_hook(
+                &req,
+                tool_input,
+                tool_result,
+                session_id.as_deref(),
+                &cwd_buf,
+                &workspace_root,
+            );
+        }
+        // W44-B post_compact hook point
+        if let Some(reply) = crate::post_compact::eval_post_tool_compact(&req) {
+            return reply;
+        }
+        return json!({});
+    }
+
     let tool_name = match raw_tool_name {
         "Grep" | "grep" => "Grep",
         "Glob" | "glob" => "Glob",
         _ => return json!({}),
     };
-    let Some(tool_input) = req.get("tool_input").and_then(Value::as_object) else {
+    let Some(tool_input) = tool_input_opt else {
         return json!({});
     };
-
-    let cwd_buf = req
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."));
     if !cwd_buf.is_dir() {
         return json!({});
     }
@@ -566,18 +1167,21 @@ pub fn eval_hook_json(opts: ClaudeHookOpts, stdin_bytes: &[u8]) -> Value {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let mut is_single_file = false;
     if let Some(raw_p) = raw_path_opt {
         if !crate::scope_exists_at(&cwd_buf, raw_p) {
             return json!({});
         }
+        is_single_file = crate::resolve_at(&cwd_buf, raw_p).is_file();
         // `Glob` cannot search inside a regular file path; let the built-in tool handle it.
-        if tool_name == "Glob" && crate::resolve_at(&cwd_buf, raw_p).is_file() {
+        if tool_name == "Glob" && is_single_file {
             return json!({});
         }
     }
 
     // Skip empty, greenfield, or tiny workspaces (`<= 8` non-hidden files) so zero hook context
     // or cache-creation overhead is added where built-in tools or direct reads suffice (`#143`, `#144`).
+    // Guard G1-157D: also check up to 2 non-system ancestors of `explicit_dir` for external trees.
     let min_files = min_workspace_files_from_env();
     let explicit_dir = raw_path_opt
         .map(|p| crate::resolve_at(&cwd_buf, p))
@@ -590,18 +1194,15 @@ pub fn eval_hook_json(opts: ClaudeHookOpts, stdin_bytes: &[u8]) -> Value {
         })
         .filter(|p| p.is_dir());
     let has_enough_files = dir_has_at_least_files(&cwd_buf, min_files)
-        || explicit_dir
-            .as_deref()
-            .is_some_and(|p| dir_has_at_least_files(p, min_files));
+        || explicit_dir_or_ancestors_have_files(explicit_dir.as_deref(), min_files);
     if !has_enough_files {
         return json!({});
     }
 
-    let session_id = req.get("session_id").and_then(Value::as_str);
     let mut shared_client: Option<client::HelperClient> = None;
 
     let run_query = |argv: &[String], client_slot: &mut Option<client::HelperClient>| {
-        savings::with_session_id(session_id, || {
+        savings::with_session_id(session_id.as_deref(), || {
             eval_cli_query_with_client(
                 "hyp",
                 argv,
@@ -615,13 +1216,13 @@ pub fn eval_hook_json(opts: ClaudeHookOpts, stdin_bytes: &[u8]) -> Value {
 
     let exec_res = match tool_name {
         "Grep" => {
-            let Some(argv_rx) = build_grep_argv(tool_input, true) else {
+            let Some(argv_rx) = build_grep_argv(tool_input, true, is_single_file) else {
                 return json!({});
             };
             match run_query(&argv_rx, &mut shared_client) {
                 Ok((rc, bytes)) if rc == 0 || rc == 1 => Ok((rc, bytes)),
                 _ => {
-                    let Some(argv_auto) = build_grep_argv(tool_input, false) else {
+                    let Some(argv_auto) = build_grep_argv(tool_input, false, is_single_file) else {
                         return json!({});
                     };
                     run_query(&argv_auto, &mut shared_client)
@@ -697,7 +1298,7 @@ mod tests {
             "-i": true
         }))
         .unwrap();
-        let argv = build_grep_argv(&g, true).unwrap();
+        let argv = build_grep_argv(&g, true, false).unwrap();
         assert_eq!(
             argv,
             vec![
@@ -714,12 +1315,64 @@ mod tests {
             ]
         );
 
+        // G1-157A: `-m 15` activates ONLY on single regular file or specific leaf filename glob.
+        let single_argv = build_grep_argv(&g, true, true).unwrap();
+        assert!(
+            single_argv.windows(2).any(|w| w == ["-m", "15"]),
+            "{single_argv:?}"
+        );
+        let leaf_glob = serde_json::from_value::<Map<String, Value>>(json!({
+            "pattern": "foo",
+            "glob": "**/query.py"
+        }))
+        .unwrap();
+        let leaf_argv = build_grep_argv(&leaf_glob, true, false).unwrap();
+        assert!(
+            leaf_argv.windows(2).any(|w| w == ["-m", "15"]),
+            "{leaf_argv:?}"
+        );
+        let wild_glob = serde_json::from_value::<Map<String, Value>>(json!({
+            "pattern": "foo",
+            "glob": "*.py"
+        }))
+        .unwrap();
+        let wild_argv = build_grep_argv(&wild_glob, true, false).unwrap();
+        assert!(!wild_argv.contains(&"-m".to_owned()), "{wild_argv:?}");
+
+        // G1-157B: `files_with_matches` -> `-l` + `-N <head_limit>`
+        let fwm = serde_json::from_value::<Map<String, Value>>(json!({
+            "pattern": "foo",
+            "output_mode": "files_with_matches",
+            "head_limit": 25
+        }))
+        .unwrap();
+        let fwm_argv = build_grep_argv(&fwm, true, false).unwrap();
+        assert!(fwm_argv.contains(&"-l".to_owned()), "{fwm_argv:?}");
+        assert!(
+            fwm_argv.windows(2).any(|w| w == ["-N", "25"]),
+            "{fwm_argv:?}"
+        );
+
+        // G1-157C: match-all pattern + glob/type routes directly to `hyp --files -t f`.
+        let match_all = serde_json::from_value::<Map<String, Value>>(json!({
+            "pattern": ".*",
+            "type": "rust",
+            "path": "src",
+            "head_limit": 50
+        }))
+        .unwrap();
+        let files_argv = build_grep_argv(&match_all, true, false).unwrap();
+        assert_eq!(
+            files_argv,
+            vec!["--files", "-t", "f", "-n", "50", "-e", "rs", "-d", "src"]
+        );
+
         let multi = serde_json::from_value::<Map<String, Value>>(json!({
             "pattern": "foo",
             "multiline": true
         }))
         .unwrap();
-        assert!(build_grep_argv(&multi, true).is_none());
+        assert!(build_grep_argv(&multi, true, false).is_none());
 
         let gl = serde_json::from_value::<Map<String, Value>>(json!({
             "pattern": "crates/hyperdrive-ext4/**/*.rs"
@@ -834,7 +1487,9 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(
-            grok_reason.starts_with("[hyp Grep]:") && grok_reason.contains("0xef53"),
+            grok_reason.starts_with(
+                "[hyp Grep (indexed, complete up to budget; read target lines directly)]:"
+            ) && grok_reason.contains("0xef53"),
             "{grok_reason}"
         );
 
@@ -949,7 +1604,196 @@ mod tests {
                 "mode={mode:?} len={}",
                 txt.chars().count()
             );
-            assert!(txt.ends_with("... (capped)"), "missing suffix: {txt}");
+            assert!(
+                txt.ends_with("# narrow path or pattern for more hits"),
+                "missing suffix: {txt}"
+            );
         }
+    }
+
+    #[test]
+    fn issue_159_posttooluse_read_xray_one_shot_escape_and_duplicate_dedup() {
+        let base = env::temp_dir().join(format!(
+            "hd-w44-159-ut-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ws = base.join("ws");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        let big_py = ws.join("src/big_module.py");
+        let mut content = String::new();
+        for i in 1..=420 {
+            if i % 20 == 0 {
+                content.push_str(&format!(
+                    "def compute_stage_{i}(value, factor=1):\n    return value * factor + {i}\n"
+                ));
+            } else {
+                content.push_str(&format!(
+                    "VAL_{i:04} = 'padding_payload_for_wave44_read_xray_test_{i:04}'\n"
+                ));
+            }
+        }
+        assert!(content.len() > 16_000);
+        fs::write(&big_py, &content).unwrap();
+        let readme = ws.join("README.md");
+        fs::write(&readme, "markdown docs ".repeat(1_500)).unwrap();
+
+        let sid = format!(
+            "ut159_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+
+        // 1. PreToolUse Read|read_file NEVER denies (preserves read-before-edit invariant G1-CRIT-1).
+        let pre_read = json!({
+            "hookEventName": "pre_tool_use",
+            "sessionId": sid,
+            "workspaceRoot": ws.to_string_lossy(),
+            "toolName": "read_file",
+            "toolInput": { "path": "src/big_module.py" }
+        });
+        assert_eq!(
+            eval_hook_json(
+                ClaudeHookOpts::default(),
+                &serde_json::to_vec(&pre_read).unwrap()
+            ),
+            json!({})
+        );
+
+        // 2. First-touch unbounded PostToolUse on >16KB .py emits head-90 + X-Ray outline JSON string.
+        let post_read = json!({
+            "hookEventName": "post_tool_use",
+            "sessionId": sid,
+            "workspaceRoot": ws.to_string_lossy(),
+            "toolName": "read_file",
+            "toolInput": { "path": "src/big_module.py" },
+            "toolResult": { "content": content }
+        });
+        let r1 = eval_hook_json(
+            ClaudeHookOpts::default(),
+            &serde_json::to_vec(&post_read).unwrap(),
+        );
+        assert_eq!(r1["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+        assert!(r1.get("decision").is_none());
+        let u1 = r1["hookSpecificOutput"]["updatedToolOutput"]
+            .as_str()
+            .expect("plain string updatedToolOutput");
+        assert!(u1.contains("VAL_0001"), "{u1}");
+        assert!(u1.contains("hyp structural X-Ray outline"), "{u1}");
+        assert!(u1.contains("def compute_stage_100"), "{u1}");
+        assert!(u1.len() < content.len() / 2, "expected >50% shrink");
+
+        // 3. One-shot escape hatch: 2nd unbounded read of same file passes through `{}` verbatim!
+        let r2 = eval_hook_json(
+            ClaudeHookOpts::default(),
+            &serde_json::to_vec(&post_read).unwrap(),
+        );
+        assert_eq!(r2, json!({}));
+
+        // 4. 3rd identical unbounded read with unchanged (mtime, size) triggers duplicate-read dedup!
+        let r3 = eval_hook_json(
+            ClaudeHookOpts::default(),
+            &serde_json::to_vec(&post_read).unwrap(),
+        );
+        let u3 = r3["hookSpecificOutput"]["updatedToolOutput"]
+            .as_str()
+            .expect("dup dedup string");
+        assert!(u3.contains("unchanged duplicate read"), "{u3}");
+
+        // 5. After file edit (size/mtime changes), read passes through `{}` verbatim again!
+        let modified = format!("{content}\n# edited\n");
+        fs::write(&big_py, &modified).unwrap();
+        let post_read_edited = json!({
+            "hookEventName": "post_tool_use",
+            "sessionId": sid,
+            "workspaceRoot": ws.to_string_lossy(),
+            "toolName": "read_file",
+            "toolInput": { "path": "src/big_module.py" },
+            "toolResult": { "content": modified }
+        });
+        assert_eq!(
+            eval_hook_json(
+                ClaudeHookOpts::default(),
+                &serde_json::to_vec(&post_read_edited).unwrap()
+            ),
+            json!({})
+        );
+
+        // 6. Never X-Ray `.md` files!
+        let md_body = fs::read_to_string(&readme).unwrap();
+        let post_md = json!({
+            "hookEventName": "post_tool_use",
+            "sessionId": sid,
+            "workspaceRoot": ws.to_string_lossy(),
+            "toolName": "Read",
+            "toolInput": { "file_path": readme.to_string_lossy() },
+            "toolResult": { "content": md_body }
+        });
+        assert_eq!(
+            eval_hook_json(
+                ClaudeHookOpts::default(),
+                &serde_json::to_vec(&post_md).unwrap()
+            ),
+            json!({})
+        );
+
+        if let Some(lp) = session_ledger_path(&sid) {
+            let _ = fs::remove_file(lp);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn issue_157_external_subpath_ancestor_file_count_activates_hook() {
+        let base = env::temp_dir().join(format!(
+            "hd-w44-157-anc-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let tiny_cwd = base.join("app");
+        let ext_repo = base.join("CompCert");
+        let leaf_dir = ext_repo.join("driver");
+        fs::create_dir_all(&tiny_cwd).unwrap();
+        fs::create_dir_all(&leaf_dir).unwrap();
+        seed_filler_files(&ext_repo, DEFAULT_MIN_WORKSPACE_FILES);
+        let driver_ml = leaf_dir.join("Driver.ml");
+        fs::write(&driver_ml, "let compile_unit x = x + 42\n").unwrap();
+
+        let req = json!({
+            "hookEventName": "pre_tool_use",
+            "workspaceRoot": tiny_cwd.to_string_lossy(),
+            "toolName": "grep",
+            "toolInput": {
+                "pattern": "compile_unit",
+                "path": driver_ml.to_string_lossy()
+            }
+        });
+        let out = eval_hook_json(
+            ClaudeHookOpts {
+                mode: Some(ClaudeHookMode::Deny),
+            },
+            &serde_json::to_vec(&req).unwrap(),
+        );
+        assert_eq!(
+            out["hookSpecificOutput"]["permissionDecision"], "deny",
+            "{out}"
+        );
+        assert!(
+            out["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap()
+                .contains("compile_unit")
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

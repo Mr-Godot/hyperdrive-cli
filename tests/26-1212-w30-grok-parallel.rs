@@ -129,9 +129,10 @@ fn w30_grok_rules_block_is_isolated_to_grok_and_preserves_claude_and_agy_byte_fo
     let agy_txt = fs::read_to_string(home.0.join(".gemini/GEMINI.md")).unwrap();
     let codex_txt = fs::read_to_string(home.0.join(".codex/AGENTS.md")).unwrap();
     assert!(
-        claude_txt.len() <= 190
+        claude_txt.len() <= 240
             && claude_txt.contains(">=10 files")
-            && claude_txt.contains("empty/greenfield")
+            && claude_txt.contains("greenfield")
+            && claude_txt.contains("limit<=180")
     );
     assert_eq!(agy_txt, hyp_rules);
     assert_eq!(codex_txt, hyp_rules);
@@ -154,10 +155,9 @@ fn w30_grok_rules_block_is_isolated_to_grok_and_preserves_claude_and_agy_byte_fo
     for needle in [
         ">=10 files",
         "hyp g 'A|B' [DIR]",
-        "hyp QUERY [DIR]",
-        "Read/Edit directly",
-        "empty/greenfield",
-        "known file paths",
+        "greenfield",
+        "known paths",
+        "limit<=180",
     ] {
         assert!(
             grok_block.contains(needle),

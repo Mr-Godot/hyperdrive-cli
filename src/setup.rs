@@ -135,19 +135,19 @@ patch (f.. --old A --new B)+|rename Old New (code-only) [--verify 'CMD'];brief;r
 <!-- hyp:end -->
 ";
 
-/// CLI-first `<= 240` B idiom card for `.grok/AGENTS.md` (`#152`):
-/// directs Grok to run `hyp g 'A|B' [DIR]` (or `hyp QUERY [DIR]`) via shell on existing repos
-/// (`>=10` files), then Read/Edit directly, and skip `hyp` on empty/greenfield dirs or known paths.
+/// CLI-first `<= 240` B idiom card for `.grok/AGENTS.md` (`#152`, `#159`):
+/// directs Grok to run `hyp g 'A|B' [DIR]` via shell on existing repos (`>=10` files), skip `hyp`
+/// on `<10`-file/greenfield dirs or known paths, and read bounded line spans (`limit<=180`).
 pub const GROK_RULES_BLOCK: &str = "<!-- hyp:start -->
-Search existing repos (>=10 files) for unknown paths/symbols via shell: `hyp g 'A|B' [DIR]` (or `hyp QUERY [DIR]`), then Read/Edit directly. Never run hyp on empty/greenfield dirs or known file paths.
+Search existing repos (>=10 files) via shell: `hyp g 'A|B' [DIR]` (batch terms; never run hyp on <10-file/greenfield dirs or known paths), then read bounded line spans (`limit<=180`).
 <!-- hyp:end -->
 ";
 
-/// Minimal `179` B (`~26` inner tokens) idiom card for `~/.claude/CLAUDE.md` (`#143`, `#144`):
-/// qualifies `hyp` strictly for searching existing multi-file repos (`>=10` files) for unknown
-/// paths or symbols, and instructs Claude to skip `hyp` on empty/greenfield dirs or known paths.
+/// Minimal `<= 240` B idiom card for `~/.claude/CLAUDE.md` (`#143`, `#144`, `#159`):
+/// qualifies `hyp` strictly for searching existing multi-file repos (`>=10` files), skips
+/// `<10`-file/greenfield dirs or known paths, and directs bounded Read spans (`limit<=180`).
 pub const CLAUDE_RULES_BLOCK: &str = "<!-- hyp:start -->
-Search existing repos (>=10 files) for unknown paths/symbols with `hyp g 'A|B'`. Never run hyp on empty/greenfield dirs or known file paths.
+Search existing repos (>=10 files) with `hyp g 'A|B' [DIR]` (skip hyp on <10-file/greenfield dirs or known paths), then Read bounded line spans (`limit<=180`).
 <!-- hyp:end -->
 ";
 
@@ -1526,31 +1526,28 @@ fn claude_pretooluse_hook_cmd(hyp_bin: Option<&Path>) -> String {
     }
 }
 
-fn upsert_claude_pretooluse_hook(
-    path: &Path,
-    hyp_bin: Option<&Path>,
-    dry_run: bool,
-) -> Result<&'static str, String> {
-    let mut data = load_json_or_jsonc(path)?;
-    let mut hooks_obj = match obj_get(&data, "hooks") {
-        Some(J::Obj(pairs)) => pairs.clone(),
-        _ => Vec::new(),
-    };
-    let mut pre_arr = match obj_get(&hooks_obj, "PreToolUse") {
+fn upsert_claude_hook_event(
+    hooks_obj: &mut Vec<(String, J)>,
+    event_key: &str,
+    matcher: &str,
+    cmd: &str,
+    timeout: &str,
+) -> bool {
+    let mut arr = match obj_get(hooks_obj, event_key) {
         Some(J::Arr(items)) => items.clone(),
         _ => Vec::new(),
     };
     let desired_inner = jobj(vec![
         ("type", js("command")),
-        ("command", js(&claude_pretooluse_hook_cmd(hyp_bin))),
-        ("timeout", J::Num("10".into())),
+        ("command", js(cmd)),
+        ("timeout", J::Num(timeout.into())),
     ]);
     let desired_entry = jobj(vec![
-        ("matcher", js("Grep|Glob")),
+        ("matcher", js(matcher)),
         ("hooks", J::Arr(vec![desired_inner])),
     ]);
 
-    let existing_idx = pre_arr.iter().position(|entry| {
+    let existing_idx = arr.iter().position(|entry| {
         let J::Obj(ep) = entry else {
             return false;
         };
@@ -1563,21 +1560,47 @@ fn upsert_claude_pretooluse_hook(
             };
             matches!(
                 obj_get(hp, "command"),
-                Some(J::Str(cmd)) if cmd.contains(CLAUDE_PRETOOLUSE_HOOK_MARKER)
+                Some(J::Str(c)) if c.contains(CLAUDE_PRETOOLUSE_HOOK_MARKER)
             )
         })
     });
 
     if let Some(idx) = existing_idx {
-        if pre_arr[idx] == desired_entry {
-            return Ok(STATUS_ALREADY);
+        if arr[idx] == desired_entry {
+            return false;
         }
-        pre_arr[idx] = desired_entry;
+        arr[idx] = desired_entry;
     } else {
-        pre_arr.push(desired_entry);
+        arr.push(desired_entry);
+    }
+    obj_set(hooks_obj, event_key, J::Arr(arr));
+    true
+}
+
+fn upsert_claude_pretooluse_hook(
+    path: &Path,
+    hyp_bin: Option<&Path>,
+    dry_run: bool,
+) -> Result<&'static str, String> {
+    let mut data = load_json_or_jsonc(path)?;
+    let mut hooks_obj = match obj_get(&data, "hooks") {
+        Some(J::Obj(pairs)) => pairs.clone(),
+        _ => Vec::new(),
+    };
+    let cmd = claude_pretooluse_hook_cmd(hyp_bin);
+    let pre_changed =
+        upsert_claude_hook_event(&mut hooks_obj, "PreToolUse", "Grep|Glob", &cmd, "10");
+    let post_changed = upsert_claude_hook_event(
+        &mut hooks_obj,
+        "PostToolUse",
+        "Bash|TaskOutput|Read",
+        &cmd,
+        "5",
+    );
+    if !pre_changed && !post_changed {
+        return Ok(STATUS_ALREADY);
     }
 
-    obj_set(&mut hooks_obj, "PreToolUse", J::Arr(pre_arr));
     obj_set(&mut data, "hooks", J::Obj(hooks_obj));
     if !dry_run {
         atomic_write_text(path, &(py_dumps(&J::Obj(data)) + "\n"), 0o600)?;
@@ -1585,10 +1608,12 @@ fn upsert_claude_pretooluse_hook(
     Ok(STATUS_UPDATED)
 }
 
-/// Returns `true` if `stripped` is a nested sub-table header under `[[hooks.PreToolUse]]`
-/// (such as `[[hooks.PreToolUse.hooks]]` or `[hooks.PreToolUse.env]`).
-fn is_grok_pretooluse_subtable(stripped: &str) -> bool {
-    stripped.starts_with("[[hooks.PreToolUse.") || stripped.starts_with("[hooks.PreToolUse.")
+/// Returns `true` if `stripped` is a nested sub-table header under `[[hooks.<event>]]`
+/// (such as `[[hooks.PreToolUse.hooks]]` or `[hooks.PostToolUse.env]`).
+fn is_grok_hook_subtable(stripped: &str, event: &str) -> bool {
+    let arr_prefix = format!("[[hooks.{event}.");
+    let tbl_prefix = format!("[hooks.{event}.");
+    stripped.starts_with(&arr_prefix) || stripped.starts_with(&tbl_prefix)
 }
 
 fn grok_pretooluse_hook_block(hyp_bin: Option<&Path>) -> String {
@@ -1598,8 +1623,66 @@ fn grok_pretooluse_hook_block(hyp_bin: Option<&Path>) -> String {
     )
 }
 
-/// Removes only Hyperdrive's managed `[[hooks.PreToolUse]]` entry (`--claude-hook`) from Grok's
-/// `config.toml`, preserving all user-defined `[[hooks.PreToolUse]]` entries and other TOML keys.
+fn grok_posttooluse_hook_block(hyp_bin: Option<&Path>) -> String {
+    let cmd_toml = py_json_str(&claude_pretooluse_hook_cmd(hyp_bin));
+    format!(
+        "[[hooks.PostToolUse]]\nmatcher = \"run_terminal_command|Bash|bash|TaskOutput|ListDir|list_dir|Read|read_file\"\n[[hooks.PostToolUse.hooks]]\ntype = \"command\"\ncommand = {cmd_toml}\ntimeout = 5\n"
+    )
+}
+
+fn upsert_toml_grok_hook_event(raw: &str, event: &str, desired: &str) -> String {
+    let header = format!("[[hooks.{event}]]");
+    if raw.contains(CLAUDE_PRETOOLUSE_HOOK_MARKER) && raw.contains(&header) {
+        let lines = py_splitlines_keepends(raw);
+        let mut out = String::with_capacity(raw.len() + desired.len());
+        let mut replaced = false;
+        let mut i = 0usize;
+        while i < lines.len() {
+            if py_strip(lines[i]) == header {
+                let start = i;
+                i += 1;
+                while i < lines.len() {
+                    let s = py_strip(lines[i]);
+                    if s.starts_with('[') && !is_grok_hook_subtable(s, event) {
+                        break;
+                    }
+                    i += 1;
+                }
+                let block: String = lines[start..i].concat();
+                if block.contains(CLAUDE_PRETOOLUSE_HOOK_MARKER) {
+                    if !replaced {
+                        out.push_str(desired);
+                        if i < lines.len() && !out.ends_with("\n\n") && !lines[i].starts_with('\n')
+                        {
+                            out.push('\n');
+                        }
+                        replaced = true;
+                    }
+                    continue;
+                }
+                out.push_str(&block);
+                continue;
+            }
+            out.push_str(lines[i]);
+            i += 1;
+        }
+        if replaced {
+            return out;
+        }
+    }
+
+    let sep = if raw.is_empty() || raw.ends_with("\n\n") {
+        ""
+    } else if raw.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    format!("{raw}{sep}{desired}")
+}
+
+/// Removes only Hyperdrive's managed `[[hooks.PreToolUse]]` and `[[hooks.PostToolUse]]` entries
+/// (`--claude-hook`) from Grok's `config.toml`, preserving all user-defined hooks and TOML keys.
 fn remove_toml_grok_pretooluse_hook_text(raw: &str) -> String {
     if !raw.contains(CLAUDE_PRETOOLUSE_HOOK_MARKER) {
         return raw.to_owned();
@@ -1608,12 +1691,20 @@ fn remove_toml_grok_pretooluse_hook_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut i = 0usize;
     while i < lines.len() {
-        if py_strip(lines[i]) == "[[hooks.PreToolUse]]" {
+        let stripped = py_strip(lines[i]);
+        let matched_event = if stripped == "[[hooks.PreToolUse]]" {
+            Some("PreToolUse")
+        } else if stripped == "[[hooks.PostToolUse]]" {
+            Some("PostToolUse")
+        } else {
+            None
+        };
+        if let Some(ev) = matched_event {
             let start = i;
             i += 1;
             while i < lines.len() {
                 let s = py_strip(lines[i]);
-                if s.starts_with('[') && !is_grok_pretooluse_subtable(s) {
+                if s.starts_with('[') && !is_grok_hook_subtable(s, ev) {
                     break;
                 }
                 i += 1;
@@ -1630,8 +1721,9 @@ fn remove_toml_grok_pretooluse_hook_text(raw: &str) -> String {
     out
 }
 
-/// Idempotently upserts Hyperdrive's `[[hooks.PreToolUse]]` (`Grep|Glob|grep|glob` ->
-/// `hyp --claude-hook`) into `~/.grok/config.toml`, preserving all user keys and hooks (`#153`).
+/// Idempotently upserts Hyperdrive's `[[hooks.PreToolUse]]` (`Grep|Glob|grep|glob`) and
+/// `[[hooks.PostToolUse]]` (`run_terminal_command|Bash|bash|TaskOutput|ListDir|list_dir|Read|read_file`)
+/// into `~/.grok/config.toml`, preserving all user keys and hooks (`#153`, `#158`, `#159`).
 fn upsert_grok_pretooluse_hook(
     path: &Path,
     hyp_bin: Option<&Path>,
@@ -1642,62 +1734,21 @@ fn upsert_grok_pretooluse_hook(
     } else {
         String::new()
     };
-    let desired = grok_pretooluse_hook_block(hyp_bin);
-
-    if existing.contains(CLAUDE_PRETOOLUSE_HOOK_MARKER) {
-        let lines = py_splitlines_keepends(&existing);
-        let mut out = String::with_capacity(existing.len() + desired.len());
-        let mut replaced = false;
-        let mut i = 0usize;
-        while i < lines.len() {
-            if py_strip(lines[i]) == "[[hooks.PreToolUse]]" {
-                let start = i;
-                i += 1;
-                while i < lines.len() {
-                    let s = py_strip(lines[i]);
-                    if s.starts_with('[') && !is_grok_pretooluse_subtable(s) {
-                        break;
-                    }
-                    i += 1;
-                }
-                let block: String = lines[start..i].concat();
-                if block.contains(CLAUDE_PRETOOLUSE_HOOK_MARKER) {
-                    if !replaced {
-                        out.push_str(&desired);
-                        if i < lines.len() && !out.ends_with("\n\n") && !lines[i].starts_with('\n')
-                        {
-                            out.push('\n');
-                        }
-                        replaced = true;
-                    }
-                    continue;
-                }
-                out.push_str(&block);
-                continue;
-            }
-            out.push_str(lines[i]);
-            i += 1;
-        }
-        if replaced {
-            if out == existing {
-                return Ok(STATUS_ALREADY);
-            }
-            if !dry_run {
-                atomic_write_text(path, &out, 0o600)?;
-            }
-            return Ok(STATUS_UPDATED);
-        }
+    let after_pre = upsert_toml_grok_hook_event(
+        &existing,
+        "PreToolUse",
+        &grok_pretooluse_hook_block(hyp_bin),
+    );
+    let after_both = upsert_toml_grok_hook_event(
+        &after_pre,
+        "PostToolUse",
+        &grok_posttooluse_hook_block(hyp_bin),
+    );
+    if after_both == existing {
+        return Ok(STATUS_ALREADY);
     }
-
-    let sep = if existing.is_empty() || existing.ends_with("\n\n") {
-        ""
-    } else if existing.ends_with('\n') {
-        "\n"
-    } else {
-        "\n\n"
-    };
     if !dry_run {
-        atomic_write_text(path, &format!("{existing}{sep}{desired}"), 0o600)?;
+        atomic_write_text(path, &after_both, 0o600)?;
     }
     Ok(STATUS_UPDATED)
 }
@@ -3620,13 +3671,14 @@ fn remove_claude_hyperdrive_settings(path: &Path, dry_run: bool) -> Result<&'sta
     let mut data = load_json_or_jsonc(path)?;
     let mut changed = false;
 
-    // 1. Clean `hooks.UserPromptSubmit` (`CLAUDE_RULES_HOOK_MARKER`) and `hooks.PreToolUse`
-    //    (`CLAUDE_PRETOOLUSE_HOOK_MARKER`).
+    // 1. Clean `hooks.UserPromptSubmit` (`CLAUDE_RULES_HOOK_MARKER`), `hooks.PreToolUse`, and
+    //    `hooks.PostToolUse` (`CLAUDE_PRETOOLUSE_HOOK_MARKER`).
     if let Some(J::Obj(mut hooks_obj)) = obj_get(&data, "hooks").cloned() {
         let mut any_hook_changed = false;
         for (event_key, marker) in [
             ("UserPromptSubmit", CLAUDE_RULES_HOOK_MARKER),
             ("PreToolUse", CLAUDE_PRETOOLUSE_HOOK_MARKER),
+            ("PostToolUse", CLAUDE_PRETOOLUSE_HOOK_MARKER),
         ] {
             if let Some(J::Arr(arr)) = obj_get(&hooks_obj, event_key).cloned() {
                 let mut new_arr = Vec::with_capacity(arr.len());
@@ -5998,6 +6050,19 @@ args = [\"--stdio\"]
                 .unwrap()
                 .contains("--claude-hook")
         );
+        let post_hooks = doc["hooks"]["PostToolUse"].as_array().unwrap();
+        assert_eq!(post_hooks.len(), 1, "{after_toml}");
+        assert_eq!(
+            post_hooks[0]["matcher"].as_str(),
+            Some("run_terminal_command|Bash|bash|TaskOutput|ListDir|list_dir|Read|read_file")
+        );
+        assert_eq!(post_hooks[0]["hooks"][0]["timeout"].as_integer(), Some(5));
+        assert!(
+            post_hooks[0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("--claude-hook")
+        );
 
         // Idempotent second run writes zero bytes.
         let snap1 = snapshot(home);
@@ -6006,7 +6071,7 @@ args = [\"--stdio\"]
         assert_eq!(s2.rules[0].status, STATUS_ALREADY);
         assert_eq!(snapshot(home), snap1);
 
-        // Revert strips Hyperdrive's hook & rules while preserving user `[models]` and `Bash` hook.
+        // Revert strips Hyperdrive's hooks & rules while preserving user `[models]` and `Bash` hook.
         let r1 = revert_with_env(
             &env,
             &RevertOpts {
@@ -6024,6 +6089,7 @@ args = [\"--stdio\"]
         let rev_hooks = rev_doc["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(rev_hooks.len(), 1, "{rev_toml}");
         assert_eq!(rev_hooks[0]["matcher"].as_str(), Some("Bash"));
+        assert!(rev_doc["hooks"].get("PostToolUse").is_none(), "{rev_toml}");
         assert!(!rev_toml.contains("--claude-hook"), "{rev_toml}");
     }
 
@@ -6065,13 +6131,14 @@ args = [\"--stdio\"]
     #[test]
     fn claude_rules_block_is_minimal_skips_greenfield_and_prunes_legacy_user_prompt_hook() {
         assert!(
-            CLAUDE_RULES_BLOCK.len() <= 190,
+            CLAUDE_RULES_BLOCK.len() <= 240,
             "CLAUDE_RULES_BLOCK too long: {}B\n{CLAUDE_RULES_BLOCK}",
             CLAUDE_RULES_BLOCK.len()
         );
         assert!(CLAUDE_RULES_BLOCK.contains(">=10 files"));
-        assert!(CLAUDE_RULES_BLOCK.contains("empty/greenfield"));
-        assert!(CLAUDE_RULES_BLOCK.contains("known file paths"));
+        assert!(CLAUDE_RULES_BLOCK.contains("greenfield"));
+        assert!(CLAUDE_RULES_BLOCK.contains("known paths"));
+        assert!(CLAUDE_RULES_BLOCK.contains("limit<=180"));
         assert!(!CLAUDE_RULES_BLOCK.contains("MUST run hyp FIRST"));
 
         let tmp = TempDir::new("w41-prune-ups");
@@ -6096,6 +6163,9 @@ args = [\"--stdio\"]
         let pre = st["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(pre.len(), 1, "PreToolUse hook must remain installed: {st}");
         assert_eq!(pre[0]["matcher"], "Grep|Glob");
+        let post = st["hooks"]["PostToolUse"].as_array().unwrap();
+        assert_eq!(post.len(), 1, "PostToolUse hook must be installed: {st}");
+        assert_eq!(post[0]["matcher"], "Bash|TaskOutput|Read");
 
         // Second run is strictly idempotent.
         let s2 = setup_with_env(&env, &s_opts).unwrap();

@@ -385,9 +385,9 @@ fn w34_grok_turn1_only_card_and_claude_hook_upgrade_idempotently_from_w33() {
     let grok = fs::read_to_string(home.0.join(".grok/AGENTS.md")).unwrap();
     assert!(grok.len() <= 240, "grok len={}: {grok}", grok.len());
     assert!(grok.contains("hyp g 'A|B' [DIR]"));
-    assert!(grok.contains("hyp QUERY [DIR]"));
-    assert!(grok.contains("Read/Edit directly"));
-    assert!(grok.contains("empty/greenfield"));
+    assert!(grok.contains("greenfield"));
+    assert!(grok.contains("known paths"));
+    assert!(grok.contains("limit<=180"));
     assert!(!grok.contains("slice") && !grok.contains("patch"));
 
     let st: Value =

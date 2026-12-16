@@ -16,6 +16,7 @@ mod multi_scope;
 pub mod pack;
 pub mod patch_check;
 pub mod patch_verify;
+pub mod post_compact;
 pub mod rename;
 pub mod run_compress;
 pub mod savings;
@@ -207,6 +208,7 @@ pub(crate) enum CommandMode {
     SavingsHelp,
     ClaudeHookHelp,
     ClaudeHook(claude_hook::ClaudeHookOpts),
+    ExecCompact(Vec<String>),
     TraceHelp,
     ImpactHelp,
     RunHelp,
@@ -1941,6 +1943,9 @@ pub(crate) fn parse_args_at(args: &[String], cwd: &Path) -> Result<CommandMode, 
                 Some(opts) => CommandMode::ClaudeHook(opts),
             });
         }
+        "--exec-compact" => {
+            return Ok(CommandMode::ExecCompact(args[1..].to_vec()));
+        }
         "--trace" | "--diag" => {
             return Ok(
                 match trace_diag::parse_trace_args_at(&args[1..], cwd)
@@ -3153,6 +3158,9 @@ pub(crate) fn guard_headless_mode(mode: &CommandMode) -> Result<(), String> {
         CommandMode::Run(_) if headless_exec_disabled() => {
             Err("run is disabled in headless/MCP mode (HYP_MCP_NO_EXEC=1)".into())
         }
+        CommandMode::ExecCompact(_) if headless_exec_disabled() => {
+            Err("exec-compact is disabled in headless/MCP mode (HYP_MCP_NO_EXEC=1)".into())
+        }
         CommandMode::Rename(opts)
             if opts.verify.is_some() && !opts.dry_run && headless_exec_disabled() =>
         {
@@ -3988,6 +3996,11 @@ pub(crate) fn run_mode_with_client(
         CommandMode::ClaudeHook(opts) => {
             return claude_hook::run_claude_hook(opts, out);
         }
+        CommandMode::ExecCompact(exec_args) => {
+            let code = post_compact::run_exec_compact_cli(&exec_args, out, &mut io::stderr());
+            out.flush().map_err(|e| e.to_string())?;
+            return Ok(code);
+        }
         CommandMode::TraceHelp => {
             writeln!(out, "{}", trace_diag::trace_help_text(prog)).map_err(|e| e.to_string())?;
             out.flush().map_err(|e| e.to_string())?;
@@ -4170,6 +4183,7 @@ pub(crate) fn run_mode_with_client(
         | CommandMode::SavingsHelp
         | CommandMode::ClaudeHookHelp
         | CommandMode::ClaudeHook(_)
+        | CommandMode::ExecCompact(_)
         | CommandMode::TraceHelp
         | CommandMode::ImpactHelp
         | CommandMode::RunHelp

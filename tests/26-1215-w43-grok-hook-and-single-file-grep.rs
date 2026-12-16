@@ -251,7 +251,9 @@ fn issue_153_grok_setup_wires_pretooluse_hook_and_claude_hook_intercepts_lowerca
         .as_str()
         .unwrap();
     assert!(
-        reason.starts_with("[hyp Grep]:") && reason.contains("PreToolUse matcher"),
+        reason.starts_with(
+            "[hyp Grep (indexed, complete up to budget; read target lines directly)]:"
+        ) && reason.contains("PreToolUse matcher"),
         "{reason}"
     );
 

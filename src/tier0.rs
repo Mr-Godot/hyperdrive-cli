@@ -464,6 +464,8 @@ pub struct Matcher {
     symbol: bool,
     /// True when whole-buffer `&[u8]` scanning is safe (no needle contains `\n` or `\r`).
     whole_buf_safe: bool,
+    /// True when whole-buffer `!re.is_match(text)` negative pre-check is sound (`#156`, `G1-156B`).
+    regex_precheck_safe: bool,
 }
 
 impl Matcher {
@@ -514,6 +516,7 @@ impl Matcher {
                 kind,
                 symbol,
                 whole_buf_safe,
+                regex_precheck_safe: false,
             });
         }
 
@@ -526,13 +529,17 @@ impl Matcher {
             };
             regex_lite::RegexBuilder::new(&anchored)
                 .case_insensitive(insensitive)
+                .multi_line(true)
+                .crlf(true)
+                .dot_matches_new_line(false)
                 .size_limit(2 << 20)
                 .build()
                 .map(Kind::Regex)
                 .map_err(|e| format!("invalid regex: {}", first_line(&e.to_string())))
         };
-        let (kind, whole_buf_safe) = if regex {
-            (build(patterns[0].to_owned())?, false)
+        let (kind, whole_buf_safe, regex_precheck_safe) = if regex {
+            let precheck_safe = !patterns[0].contains("(?-");
+            (build(patterns[0].to_owned())?, false, precheck_safe)
         } else if insensitive && !ascii {
             (
                 build(
@@ -543,6 +550,7 @@ impl Matcher {
                         .join("|"),
                 )?,
                 false,
+                true,
             )
         } else if o.line_regexp {
             let needles = patterns
@@ -560,6 +568,7 @@ impl Matcher {
                     needles,
                     fold: insensitive,
                 },
+                false,
                 false,
             )
         } else {
@@ -584,12 +593,13 @@ impl Matcher {
                         .collect(),
                 )
             };
-            (k, safe)
+            (k, safe, false)
         };
         Ok(Self {
             kind,
             symbol,
             whole_buf_safe,
+            regex_precheck_safe,
         })
     }
 
@@ -1825,10 +1835,13 @@ fn scan_bytes(plan: &Plan<'_>, buf: &[u8], is_utf16: bool, redacted: bool) -> (u
     }
 
     // Regex pre-check on whole buffer before line splitting (avoids Vec<&str> on non-matching files).
+    // Guard G1-156B: bypass shortcut if pattern overrides inline flags (`(?-`) or buffer has bare `\r`.
     if let Kind::Regex(re) = &plan.matcher.kind
+        && plan.matcher.regex_precheck_safe
         && !o.invert
         && !o.files_without_match
         && !o.line_regexp
+        && !(memchr(b'\r', buf).is_some() && memchr(b'\n', buf).is_none())
         && let Ok(text) = std::str::from_utf8(buf)
         && !re.is_match(text)
     {
@@ -2876,5 +2889,41 @@ mod tests {
             sec_inc[2][0].as_str().unwrap().contains(fake_hf),
             "{sec_inc:?}"
         );
+    }
+
+    #[test]
+    fn issue_156_multiline_regex_anchors_and_crlf_match_lines_past_line_one() {
+        let f = Fixture::new("w44-156");
+        f.write(
+            "mod.py",
+            b"# module header\ndef alpha(x):\n    return x\nclass Beta:\n    pass\n",
+        );
+        f.write(
+            "defs.h",
+            b"/* header */\nint keep = 1;\n#define MAX_SLOTS 64\n",
+        );
+        f.write("win.txt", b"first line\r\nsecond foo\r\nthird bar\r\n");
+        let s = f.s();
+
+        let py_rep = search(&opts(&["-E", "^def |^class ", &s]), &f.0).unwrap();
+        assert_eq!(py_rep["total_matching_files"], 1, "{py_rep}");
+        assert_eq!(py_rep["total_matches"], 2, "{py_rep}");
+        assert_eq!(names(&py_rep), ["mod.py"]);
+
+        let c_rep = search(&opts(&["-E", "^#define", &s]), &f.0).unwrap();
+        assert_eq!(c_rep["total_matching_files"], 1, "{c_rep}");
+        assert_eq!(c_rep["total_matches"], 1, "{c_rep}");
+        assert_eq!(names(&c_rep), ["defs.h"]);
+
+        let crlf_rep = search(&opts(&["-E", "foo$", &s]), &f.0).unwrap();
+        assert_eq!(crlf_rep["total_matching_files"], 1, "{crlf_rep}");
+        assert_eq!(crlf_rep["total_matches"], 1, "{crlf_rep}");
+        assert_eq!(names(&crlf_rep), ["win.txt"]);
+
+        // Guard G1-156B: inline `(?-m)` disables multiline inside pattern; per-line scan still matches line 2.
+        let inline_rep = search(&opts(&["-E", "(?-m)^def ", &s]), &f.0).unwrap();
+        assert_eq!(inline_rep["total_matching_files"], 1, "{inline_rep}");
+        assert_eq!(inline_rep["total_matches"], 1, "{inline_rep}");
+        assert_eq!(names(&inline_rep), ["mod.py"]);
     }
 }

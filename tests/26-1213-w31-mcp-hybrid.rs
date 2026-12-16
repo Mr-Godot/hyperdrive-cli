@@ -344,8 +344,8 @@ fn w31_mcp_hybrid_eager_mcp_sets_tool_search_false_with_zero_denied_tools_and_pa
     assert_eq!(inner.len(), 1, "{inner:?}");
     assert!(
         grok_txt.contains("hyp g 'A|B' [DIR]")
-            && grok_txt.contains("Read/Edit directly")
-            && grok_txt.contains("empty/greenfield"),
+            && grok_txt.contains("limit<=180")
+            && grok_txt.contains("greenfield"),
         "expected CLI-first Grok card: {grok_txt}"
     );
 
@@ -353,9 +353,10 @@ fn w31_mcp_hybrid_eager_mcp_sets_tool_search_false_with_zero_denied_tools_and_pa
     let hyp_rules = String::from_utf8(printed.stdout).unwrap();
     let claude_rules = fs::read_to_string(home.0.join(".claude/CLAUDE.md")).unwrap();
     assert!(
-        claude_rules.len() <= 190
+        claude_rules.len() <= 240
             && claude_rules.contains(">=10 files")
-            && claude_rules.contains("empty/greenfield")
+            && claude_rules.contains("greenfield")
+            && claude_rules.contains("limit<=180")
     );
     assert_eq!(
         fs::read_to_string(home.0.join(".gemini/GEMINI.md")).unwrap(),
