@@ -896,7 +896,7 @@ mod tests {
     #[test]
     fn make_build_24kb_preserves_midstream_error_and_exit_code_2() {
         let mut build = String::new();
-        for i in 1..=220 {
+        for i in 1..=260 {
             build.push_str(&format!(
                 "gcc -O2 -Wall -c src/module_{i:03}.c -o obj/module_{i:03}.o\n"
             ));
@@ -904,7 +904,7 @@ mod tests {
         build.push_str("src/driver.c:142:9: error: undeclared identifier 'COMPCERT_ABI'\n");
         build.push_str("  142 |     return COMPCERT_ABI;\n");
         build.push_str("      |            ^~~~~~~~~~~~\n");
-        for i in 221..=420 {
+        for i in 261..=520 {
             build.push_str(&format!(
                 "gcc -O2 -Wall -c src/extra_{i:03}.c -o obj/extra_{i:03}.o\n"
             ));
