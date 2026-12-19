@@ -1831,12 +1831,16 @@ mod tests {
         fs::create_dir_all(&ws).unwrap();
         let big_py = ws.join("big_engine.py");
         let mut src = String::from("# Big module\nimport os\n\n");
-        for i in 0..240 {
+        for i in 0..340 {
             src.push_str(&format!(
                 "def pad_{i:03}(x):\n    \"\"\"Pad doc {i}.\"\"\"\n    return x + {i}\n\n"
             ));
         }
         src.push_str("def target_compute_magic(n):\n    return n + 100\n");
+        assert!(
+            src.len() > 18_000,
+            "fixture must exceed XRAY_MIN_FILE_BYTES"
+        );
         fs::write(&big_py, &src).unwrap();
 
         let sid = format!("w44-grok-wire-{}", std::process::id());
