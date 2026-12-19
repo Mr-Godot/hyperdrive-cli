@@ -1831,15 +1831,16 @@ mod tests {
         fs::create_dir_all(&ws).unwrap();
         let big_py = ws.join("big_engine.py");
         let mut src = String::from("# Big module\nimport os\n\n");
-        for i in 0..340 {
+        for i in 0..70 {
             src.push_str(&format!(
-                "def pad_{i:03}(x):\n    \"\"\"Pad doc {i}.\"\"\"\n    return x + {i}\n\n"
+                "def pad_{i:03}(x):\n    \"\"\"Realistic multi-line padding function {i} to exceed 16KB while staying under 95 symbols.\"\"\"\n    acc = x + {i}\n    acc += {i} * 2\n    acc += {i} * 3\n    acc += {i} * 4\n    acc += {i} * 5\n    acc += {i} * 6\n    acc += {i} * 7\n    acc += {i} * 8\n    return acc + {i}\n\n"
             ));
         }
         src.push_str("def target_compute_magic(n):\n    return n + 100\n");
         assert!(
-            src.len() > 18_000,
-            "fixture must exceed XRAY_MIN_FILE_BYTES"
+            src.len() > 17_000,
+            "fixture must exceed XRAY_MIN_FILE_BYTES (got {})",
+            src.len()
         );
         fs::write(&big_py, &src).unwrap();
 
