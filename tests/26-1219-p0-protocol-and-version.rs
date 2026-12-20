@@ -16,8 +16,14 @@ impl TempDir {
         let ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("hd-p0-{tag}-{}-{ns}", std::process::id()));
+            .as_nanos()
+            % 1_000_000_000;
+        let base_tmp = if cfg!(unix) && Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base_tmp.join(format!("hd-p0-{tag}-{}-{ns}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         Self(fs::canonicalize(&dir).unwrap_or(dir))
     }
@@ -66,7 +72,12 @@ struct LiveHelper {
 impl LiveHelper {
     fn spawn(root: &Path) -> Option<Self> {
         let bin = find_helper_bin()?;
-        let base = std::env::temp_dir().join(format!(
+        let base_tmp = if cfg!(unix) && Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let base = base_tmp.join(format!(
             "hd-p0-h-{}-{}",
             std::process::id(),
             SystemTime::now()
@@ -240,6 +251,7 @@ fn issue_164_hdb1_malformed_request_retries_jsonl_and_falls_back_fast_with_helpe
         .args(["g", "tatiana_marker"])
         .current_dir(&repo.0)
         .env_remove("HYPERDRIVE_TIER0")
+        .env("HYP_FORCE_HUMAN", "1")
         .env("HYPERDRIVE_SOCK", &sock_ok)
         .env("HYPERDRIVE_WIRE", "binary")
         .output()
@@ -301,6 +313,7 @@ fn issue_164_hdb1_malformed_request_retries_jsonl_and_falls_back_fast_with_helpe
         .args(["g", "tatiana_marker"])
         .current_dir(&repo.0)
         .env_remove("HYPERDRIVE_TIER0")
+        .env("HYP_FORCE_HUMAN", "1")
         .env("HYPERDRIVE_SOCK", &sock_bad)
         .env("HYPERDRIVE_WIRE", "binary")
         .output()
