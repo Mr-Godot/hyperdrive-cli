@@ -10,6 +10,7 @@ pub mod epistemic_cert;
 mod format;
 mod gitignore;
 mod grep;
+pub use grep::looks_like_regex;
 mod idiom_absorb;
 pub mod impact;
 mod multi_scope;
