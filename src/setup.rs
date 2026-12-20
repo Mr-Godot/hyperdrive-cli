@@ -160,6 +160,12 @@ On >=10 files, batch parallel hd_grep/hd_find (or `hyp g 'A|B' [DIR]`) + bounded
 <!-- hyp:end -->
 ";
 
+/// CLI-only `<= 240` B idiom card for Antigravity `~/.gemini/GEMINI.md` when `--no-mcp` is active (`#180`).
+pub const AGY_NO_MCP_RULES_BLOCK: &str = "<!-- hyp:start -->
+On >=10 files, search via run_command `hyp g 'A|B' [DIR]` or `hyp --files -g '*.py'` (not grep/rg/find; skip hyp on <10-file/greenfield dirs or known paths) and read_file bounded (`<=180` lines).
+<!-- hyp:end -->
+";
+
 /// Legacy marker retained for idempotent upgrade cleanup and `--revert` of Wave 32-40
 /// `UserPromptSubmit` rules hooks in `~/.claude/settings.json`.
 const CLAUDE_RULES_HOOK_MARKER: &str = "Use hyp for search";
@@ -2692,7 +2698,7 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
     let det = cd_path.parent().is_some_and(Path::is_dir) || cd_path.is_file();
     r.json_agent("claude-desktop", det, &cd_path, "mcpServers", &stdio_std)?;
 
-    // 3. Antigravity
+    // 3. Antigravity (`--no-mcp` / `HYP_NO_MCP=1` skips `mcp_config.json` per `#180`)
     let agy_dir = env.dir_var(
         "ANTIGRAVITY_CLI_CONFIG_DIR",
         home.join(".gemini").join("config"),
@@ -2701,17 +2707,31 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
     let det = env.has_bin("agy")
         || home.join(".gemini").join("antigravity-cli").is_dir()
         || agy_dir.is_dir();
-    let agy_entry = with_env_if_unified(
-        vec![
-            ("command", js(mcp)),
-            ("args", args_stdio()),
-            ("disabled", J::Bool(false)),
-        ],
-        "env",
-        opts.mcp_unified,
-        allow_exec,
-    );
-    r.json_agent("agy", det, &agy_mcp, "mcpServers", &agy_entry)?;
+    if claude_no_mcp {
+        if r.should_run("agy", det) {
+            let st =
+                if remove_json_mcp_keys(&agy_mcp, "mcpServers", false, r.dry)? == STATUS_REVERTED {
+                    STATUS_UPDATED
+                } else {
+                    STATUS_ALREADY
+                };
+            r.record("agy", det, st, &[&agy_mcp]);
+        } else {
+            r.record("agy", false, STATUS_SKIPPED, &[&agy_mcp]);
+        }
+    } else {
+        let agy_entry = with_env_if_unified(
+            vec![
+                ("command", js(mcp)),
+                ("args", args_stdio()),
+                ("disabled", J::Bool(false)),
+            ],
+            "env",
+            opts.mcp_unified,
+            allow_exec,
+        );
+        r.json_agent("agy", det, &agy_mcp, "mcpServers", &agy_entry)?;
+    }
 
     // 4. Gemini CLI
     let gem_cfg = home.join(".gemini").join("settings.json");
@@ -3143,7 +3163,15 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
                     .iter()
                     .any(|a| a.agent == "agy" && a.status != STATUS_SKIPPED)
                 {
-                    AGY_RULES_BLOCK
+                    if opts.no_mcp
+                        || std::env::var("HYP_NO_MCP")
+                            .ok()
+                            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+                    {
+                        AGY_NO_MCP_RULES_BLOCK
+                    } else {
+                        AGY_RULES_BLOCK
+                    }
                 } else {
                     HYP_RULES_BLOCK
                 },

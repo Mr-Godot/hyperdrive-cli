@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const MIN_BRANCHES: usize = 2;
-const MAX_BRANCHES: usize = 16;
-const MAX_PROBE_BRANCHES: usize = 16;
+const MAX_BRANCHES: usize = 25;
+const MAX_PROBE_BRANCHES: usize = 25;
 const AGENT_MAX_FILES: usize = 25;
 const AGENT_PER_FILE: usize = 3;
 const AGENT_SINGLE_FILE_PER_FILE: usize = 25;
@@ -106,6 +106,9 @@ impl BranchMatcher {
             .size_limit(1 << 20)
             .build()
             .ok()?;
+        if re.is_match("") {
+            return None;
+        }
         Some(Self::Regex {
             re,
             has_word_boundary: pattern.contains(r"\b") || pattern.contains(r"\B"),
@@ -336,22 +339,50 @@ fn extract_specs(opts: &GrepOpts) -> Option<Vec<BranchSpec>> {
         .then_some(parts)
 }
 
-/// Splits a simple regex on top-level unescaped `|`, rejecting nested parens, character classes,
-/// repetition braces, quantifiers, line anchors, and exotic escapes.
+/// Splits a top-level regex alternation on unescaped `|` outside `[...]` character classes
+/// (`#179`), supporting character classes (`[0-9A-Z]`), repetition braces (`{16}`, `{10,}`),
+/// quantifiers (`*`, `+`, `?`), and line anchors (`^`, `$`), while rejecting parentheses
+/// (nested groups / inline flags) and exotic backreferences.
 fn split_simple_regex_branches(pat: &str) -> Option<Vec<BranchSpec>> {
     let mut specs = Vec::new();
     let mut start = 0usize;
     let mut has_regex_syntax = false;
+    let mut in_class = false;
+    let mut class_just_opened = false;
+    let mut in_brace = false;
     let mut chars = pat.char_indices().peekable();
     while let Some((idx, ch)) = chars.next() {
-        match ch {
-            '\\' => {
-                let (_, esc) = chars.next()?;
-                if !is_allowed_escape(esc) {
-                    return None;
-                }
-                has_regex_syntax = true;
+        if ch == '\\' {
+            let (_, esc) = chars.next()?;
+            if !is_allowed_escape(esc) {
+                return None;
             }
+            has_regex_syntax = true;
+            class_just_opened = false;
+            continue;
+        }
+        if in_class {
+            if ch == '^' && class_just_opened {
+                continue;
+            }
+            if ch == ']' && !class_just_opened {
+                in_class = false;
+            } else {
+                class_just_opened = false;
+            }
+            continue;
+        }
+        if in_brace {
+            match ch {
+                '0'..='9' | ',' => continue,
+                '}' => {
+                    in_brace = false;
+                    continue;
+                }
+                _ => return None,
+            }
+        }
+        match ch {
             '|' => {
                 let piece = &pat[start..idx];
                 if piece.is_empty() {
@@ -364,12 +395,24 @@ fn split_simple_regex_branches(pat: &str) -> Option<Vec<BranchSpec>> {
                 start = idx + 1;
                 has_regex_syntax = false;
             }
-            '.' => {
+            '[' => {
+                in_class = true;
+                class_just_opened = true;
                 has_regex_syntax = true;
             }
-            '(' | ')' | '[' | ']' | '{' | '}' | '*' | '+' | '?' | '^' | '$' => return None,
+            '{' => {
+                in_brace = true;
+                has_regex_syntax = true;
+            }
+            '.' | '*' | '+' | '?' | '^' | '$' => {
+                has_regex_syntax = true;
+            }
+            '(' | ')' | ']' | '}' => return None,
             _ => {}
         }
+    }
+    if in_class || in_brace {
+        return None;
     }
     let tail = &pat[start..];
     if tail.is_empty() {
@@ -1741,6 +1784,23 @@ mod tests {
             BranchPlan::from_opts(&agent_opts(&["a|b|c|d|e|f|g|h|i|j"])).expect("10 branches");
         assert_eq!(plan_ten.branches.len(), 10);
 
+        for accept_re in [
+            &["[a-z]+|foo"][..],
+            &["foo.*|bar"],
+            &["a+|b"],
+            &["^a|b$"],
+            &["AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]+|hf_[A-Za-z0-9]{10,}|token"],
+        ] {
+            assert!(
+                BranchPlan::from_opts(&agent_opts(accept_re)).is_some(),
+                "{accept_re:?} should branch-split (#179)"
+            );
+        }
+
+        let twenty_six = (1..=26)
+            .map(|i| format!("b{i}"))
+            .collect::<Vec<_>>()
+            .join("|");
         for reject in [
             &["single_pattern"][..],
             &["-F", "a|b"],
@@ -1749,12 +1809,10 @@ mod tests {
             &["-c", "a|b"],
             &["(a|b)|c"],
             &["foo(bar|baz)"],
-            &["[a-z]|foo"],
-            &["foo.*|bar"],
-            &["a+|b"],
-            &["^a|b$"],
+            &["a*|b"],
+            &["[unclosed|b"],
             &["a||b"],
-            &["a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q"],
+            &[twenty_six.as_str()],
             &[r"a\|b"],
         ] {
             assert!(

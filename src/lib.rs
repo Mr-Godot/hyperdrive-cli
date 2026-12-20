@@ -4416,9 +4416,11 @@ pub(crate) fn run_mode_with_client(
                     if !no_wait {
                         let _ = client.request_waiting_for_base(
                             json!({
-                                "op": "find",
+                                "op": "grep",
+                                "format": "agent",
+                                "pattern": "a",
                                 "scope": r.to_string_lossy(),
-                                "limit": 1,
+                                "max_files": 1,
                             }),
                             true,
                         );
