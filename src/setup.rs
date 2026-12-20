@@ -3142,10 +3142,6 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
                 if r.results
                     .iter()
                     .any(|a| a.agent == "agy" && a.status != STATUS_SKIPPED)
-                    && !r
-                        .results
-                        .iter()
-                        .any(|a| a.agent == "gemini" && a.status != STATUS_SKIPPED)
                 {
                     AGY_RULES_BLOCK
                 } else {
@@ -5515,7 +5511,10 @@ mod tests {
             claude.starts_with("# my rules\n\n<!-- hyp:start -->"),
             "{claude}"
         );
-        assert!(text(home.join(".gemini").join("GEMINI.md")).unwrap() == HYP_RULES_BLOCK);
+        assert_eq!(
+            text(home.join(".gemini").join("GEMINI.md")).unwrap(),
+            AGY_RULES_BLOCK
+        );
         assert!(!home.join(".codex").join("AGENTS.md").exists());
         let again = setup_with_env(&env, &o).unwrap();
         assert!(again.rules.iter().all(|r| r.status == STATUS_ALREADY));
