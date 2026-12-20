@@ -4412,6 +4412,16 @@ pub(crate) fn run_mode_with_client(
                 if let Ok(add_rep) = client.request(add_req)
                     && add_rep["ok"] == true
                 {
+                    if !no_wait {
+                        let _ = client.request_waiting_for_base(
+                            json!({
+                                "op": "find",
+                                "scope": r.to_string_lossy(),
+                                "limit": 1,
+                            }),
+                            true,
+                        );
+                    }
                     reply = client.request_waiting_for_base(req, !no_wait)?;
                 }
             }
