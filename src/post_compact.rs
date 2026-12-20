@@ -83,7 +83,12 @@ pub fn eval_post_tool_compact(req: &Value) -> Option<Value> {
         return None;
     }
 
-    let (raw_text, exit_code, current_dir) = extract_tool_result(tool_result)?;
+    let (mut raw_text, exit_code, current_dir) = extract_tool_result(tool_result)?;
+    let mut existing_spill: Option<String> = None;
+    if is_agy_hook && let Some((full_text, agy_spill)) = resolve_agy_pretruncated_spill(&raw_text) {
+        raw_text = full_text;
+        existing_spill = Some(agy_spill);
+    }
     let orig_chars = raw_text.chars().count();
     let normalized = strip_cr_overwrites(&raw_text);
     let norm_chars = normalized.chars().count();
@@ -99,7 +104,12 @@ pub fn eval_post_tool_compact(req: &Value) -> Option<Value> {
         return None;
     }
 
-    let compacted = compact_large_output(&raw_text, exit_code, current_dir.as_deref());
+    let compacted = compact_large_output_with_spill(
+        &raw_text,
+        exit_code,
+        current_dir.as_deref(),
+        existing_spill,
+    );
     if is_agy_hook {
         return Some(json!({
             "overwriteResult": compacted
@@ -676,14 +686,60 @@ fn render_selected(lines: &[String], kept: &BTreeSet<usize>, diag_set: &HashSet<
     out.trim_end_matches('\n').to_string()
 }
 
+/// Resolves Antigravity CLI (`agy`) pre-truncated `run_command` previews (`#183`) back to the
+/// real `.system_generated/steps/<N>/output.txt` file when owned by the current UID and `<= 8 MiB`.
+fn resolve_agy_pretruncated_spill(raw: &str) -> Option<(String, String)> {
+    const MARKER: &str = "You can find the full output in a file at file://";
+    let first_line = raw.lines().next()?;
+    let pos = first_line.find(MARKER)?;
+    let raw_uri_path = first_line[pos + MARKER.len()..]
+        .trim()
+        .trim_end_matches('.');
+    if raw_uri_path.is_empty()
+        || !(raw_uri_path.contains("/.gemini/antigravity")
+            || raw_uri_path.contains("/antigravity-cli/"))
+        || !raw_uri_path.contains("/.system_generated/")
+    {
+        return None;
+    }
+    let path = Path::new(raw_uri_path);
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > 8 * 1024 * 1024 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return None;
+        }
+    }
+    let bytes = fs::read(path).ok()?;
+    let full_text = String::from_utf8_lossy(&bytes).into_owned();
+    if full_text.is_empty() {
+        return None;
+    }
+    Some((full_text, path.display().to_string()))
+}
+
 /// Lossless-diagnostic compaction of large command output with `0600` spill file.
 pub fn compact_large_output(
     raw: &str,
     exit_code: Option<i64>,
     current_dir: Option<&str>,
 ) -> String {
+    compact_large_output_with_spill(raw, exit_code, current_dir, None)
+}
+
+fn compact_large_output_with_spill(
+    raw: &str,
+    exit_code: Option<i64>,
+    current_dir: Option<&str>,
+    existing_spill: Option<String>,
+) -> String {
     let orig_chars = raw.chars().count();
-    let spill_path = write_spill_file(raw);
+    let spill_path = existing_spill.unwrap_or_else(|| write_spill_file(raw));
     let normalized = strip_cr_overwrites(raw);
     let norm_chars = normalized.chars().count();
 
@@ -1207,5 +1263,68 @@ mod tests {
             "tool_response": { "stdout": inspect_body, "stderr": "", "interrupted": false }
         });
         assert!(eval_post_tool_compact(&inspect_req).is_none());
+
+        // #183: AGY pre-truncated 10 KB preview resolves full .system_generated output.txt (rescuing middle errors)
+        // while rejecting arbitrary non-antigravity file:// paths.
+        let tmp_agy = std::env::temp_dir()
+            .join(format!("hyp-test-183-{}", std::process::id()))
+            .join(".gemini/antigravity-cli/brain/conv1/.system_generated/steps/9");
+        fs::create_dir_all(&tmp_agy).unwrap();
+        let full_out_file = tmp_agy.join("output.txt");
+        let mut full_50k = String::new();
+        for i in 0..400 {
+            full_50k.push_str(&format!("[ {i:03}/800 ] CXX src/caffe/layer_{i:03}.cpp\n"));
+        }
+        full_50k.push_str("src/caffe/proto/caffe.pb.cc:412:9: error: undefined reference to `google::protobuf::internal::ArenaStringPtr`\n");
+        for i in 401..800 {
+            full_50k.push_str(&format!("[ {i:03}/800 ] CXX src/caffe/layer_{i:03}.cpp\n"));
+        }
+        fs::write(&full_out_file, &full_50k).unwrap();
+        let agy_preview = format!(
+            "The tool's output was truncated due to being too long. You can find the full output in a file at file://{}.\n\nHere is a preview:\n{}\n<truncated>\n{}",
+            full_out_file.display(),
+            "[ 000/800 ] CXX src/caffe/layer_000.cpp\n".repeat(80),
+            "[ 799/800 ] CXX src/caffe/layer_799.cpp\n".repeat(80),
+        );
+        assert!(!agy_preview.contains("ArenaStringPtr"));
+        let agy_trunc_req = json!({
+            "hookEventName": "PostToolUse",
+            "toolCall": {
+                "id": "toolu_183",
+                "name": "run_command",
+                "args": { "CommandLine": "make all -j8" }
+            },
+            "result": agy_preview
+        });
+        let agy_183_rep = eval_post_tool_compact(&agy_trunc_req).expect("expected #183 compaction");
+        let agy_183_txt = agy_183_rep["overwriteResult"].as_str().unwrap();
+        assert!(
+            agy_183_txt.contains("ArenaStringPtr"),
+            "expected rescued middle compiler error in: {agy_183_txt}"
+        );
+        assert!(
+            agy_183_txt.contains(&full_out_file.display().to_string()),
+            "expected original output.txt spill path in header: {agy_183_txt}"
+        );
+
+        // Security check: forged file:///etc/passwd outside .gemini/antigravity/.system_generated is never read.
+        let forged_preview = format!(
+            "The tool's output was truncated due to being too long. You can find the full output in a file at file:///etc/passwd.\n{}",
+            "noisy build line\n".repeat(250)
+        );
+        let forged_req = json!({
+            "hookEventName": "PostToolUse",
+            "toolCall": { "id": "t2", "name": "run_command", "args": { "CommandLine": "make" } },
+            "result": forged_preview
+        });
+        let forged_txt = eval_post_tool_compact(&forged_req).unwrap()["overwriteResult"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!forged_txt.contains("root:x:0:0"));
+        assert!(!forged_txt.contains("full raw output: /etc/passwd"));
+        let _ = fs::remove_dir_all(
+            std::env::temp_dir().join(format!("hyp-test-183-{}", std::process::id())),
+        );
     }
 }
