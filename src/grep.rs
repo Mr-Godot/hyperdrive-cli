@@ -1708,7 +1708,7 @@ fn write_matches(out: &mut impl Write, reply: &Value, cap: usize) -> io::Result<
             let text = clean_text(&text);
             let row = match col {
                 Some(c) if c > 0 => {
-                    let prefix = format!("  {n}:{c}: ");
+                    let prefix = format!("  {n}: ");
                     if !crate::skeleton_map::windowing_disabled() {
                         let text_cap = cap.saturating_sub(prefix.chars().count()).max(16);
                         let windowed = crate::skeleton_map::window_around_match_byte(
@@ -2182,6 +2182,16 @@ const TIER0_SCOPE_CODES: [&str; 5] = [
     "coverage_unverified",
 ];
 
+/// Helper errors indicating a CLI/helper wire or protocol mismatch (`#164`): after `client.rs`
+/// retries once over newline-JSON, fall back immediately to Tier 0 with `caps=helper_mismatch`.
+const PROTOCOL_MISMATCH_CODES: [&str; 4] = [
+    "malformed_request",
+    "unknown_op",
+    "unsupported_op",
+    "invalid_protocol",
+];
+const HELPER_MISMATCH_REASON: &str = "helper_mismatch";
+
 /// What one scope's search produced.
 pub(crate) enum ScopeOutcome {
     Reply(Value),
@@ -2403,10 +2413,23 @@ pub(crate) fn helper_scope(
     }
     let reply = match client.request_waiting_for_base(req, !o.no_wait) {
         Ok(reply) => reply,
-        Err(e) => return Ok(ScopeOutcome::Tier0(first_line(&e).to_owned())),
+        Err(e) => {
+            let line = first_line(&e);
+            if line.contains("malformed")
+                || line.contains("protocol")
+                || line.contains("decode")
+                || line.contains("wire")
+            {
+                return Ok(ScopeOutcome::Tier0(HELPER_MISMATCH_REASON.to_owned()));
+            }
+            return Ok(ScopeOutcome::Tier0(line.to_owned()));
+        }
     };
     if reply["ok"] != true {
         let code = reply["error"].as_str().unwrap_or("");
+        if PROTOCOL_MISMATCH_CODES.contains(&code) {
+            return Ok(ScopeOutcome::Tier0(HELPER_MISMATCH_REASON.to_owned()));
+        }
         if TIER0_SCOPE_CODES.contains(&code) {
             return Ok(ScopeOutcome::Tier0(code.to_owned()));
         }
@@ -2468,13 +2491,18 @@ pub(crate) fn execute_scope_query(
     let mut used_tier0 = false;
     if let ScopeOutcome::Tier0(reason) = &outcome {
         used_tier0 = true;
+        let is_mismatch = reason == HELPER_MISMATCH_REASON;
         if client.is_some() && human && !quiet && !reason.is_empty() {
-            eprintln!(
-                "{prog}: note: {} is not served by the index ({reason}); searched it directly",
-                scope.display()
-            );
+            if is_mismatch {
+                eprintln!("{prog}: helper protocol mismatch; fell back to direct scan");
+            } else {
+                eprintln!(
+                    "{prog}: note: {} is not served by the index ({reason}); searched it directly",
+                    scope.display()
+                );
+            }
         }
-        let reply = match crate::tier0::search(opts, scope) {
+        let mut reply = match crate::tier0::search(opts, scope) {
             Err(e) if e.starts_with("invalid regex") => match literal_retry(opts) {
                 Some(lit) => {
                     *opts = lit;
@@ -2484,6 +2512,9 @@ pub(crate) fn execute_scope_query(
             },
             other => other?,
         };
+        if is_mismatch {
+            reply["helper_mismatch"] = true.into();
+        }
         outcome = ScopeOutcome::Reply(reply);
     }
     let ScopeOutcome::Reply(reply) = outcome else {
@@ -2963,15 +2994,50 @@ pub fn run_grep_with_client(
     Ok(0)
 }
 
+/// Files read before the time budget and files in scope, when the reply carries both and the
+/// scan did not cover the scope.
+fn budget_scan_counts(reply: &Value) -> Option<(u64, u64)> {
+    let acct = &reply[crate::epistemic_cert::INTERNAL_ACCT_KEY];
+    let pick = |key: &str| acct[key].as_u64().or_else(|| reply[key].as_u64());
+    let scanned = reply["stats"]["files_searched"]
+        .as_u64()
+        .or_else(|| pick("scanned"))?;
+    let scope = reply["stats"]["scope_files_indexed"]
+        .as_u64()
+        .unwrap_or_else(|| {
+            pick("candidates")
+                .unwrap_or(scanned)
+                .max(scanned)
+                .saturating_add(pick("trigram_pruned").unwrap_or(0))
+        });
+    (scope > scanned).then_some((scanned, scope))
+}
+
+/// `0.5%`, `12%`, or `<0.1%` for a scanned share of the scope.
+fn scan_percent(scanned: u64, scope: u64) -> String {
+    let pct = scanned as f64 * 100.0 / scope.max(1) as f64;
+    if pct < 0.1 {
+        "<0.1%".into()
+    } else if pct < 10.0 {
+        format!("{pct:.1}%")
+    } else {
+        format!("{pct:.0}%")
+    }
+}
+
 /// Short stderr notes for human output: truncation, partial coverage, early stop.
 pub fn grep_notes(reply: &Value) -> Vec<String> {
     let mut notes = Vec::new();
-    if reply["truncated"] == true {
-        let shown = reply["files"].as_array().map_or(0, Vec::len);
-        let total = reply["total_matching_files"]
-            .as_u64()
-            .or_else(|| reply["total_files"].as_u64())
-            .unwrap_or(0);
+    let shown = reply["files"].as_array().map_or(0, Vec::len);
+    let total = reply["total_matching_files"]
+        .as_u64()
+        .or_else(|| reply["total_files"].as_u64())
+        .unwrap_or(0);
+    // When the time budget alone cut the list, -N is not the cause: the budget note says so.
+    let budget_only = reply["scan_complete"] == false
+        && reply.get("next_offset").is_none()
+        && shown as u64 >= total;
+    if reply["truncated"] == true && !budget_only {
         if reply.get("next_offset").is_none()
             && shown == 1
             && total == 1
@@ -2994,7 +3060,15 @@ pub fn grep_notes(reply: &Value) -> Vec<String> {
         }
     }
     if reply["scan_complete"] == false {
-        notes.push("scan stopped at the time budget; results may be incomplete".into());
+        notes.push(match budget_scan_counts(reply) {
+            Some((scanned, scope)) => format!(
+                "scan stopped at the time budget after {} of {} files ({}); results are incomplete; search one folder (hyp g PATTERN DIR) for a complete scan",
+                crate::format::format_commas(scanned),
+                crate::format::format_commas(scope),
+                scan_percent(scanned, scope)
+            ),
+            None => "scan stopped at the time budget; results may be incomplete".into(),
+        });
     }
     if let Some(cov) = reply["coverage"].as_str()
         && cov != "complete"
@@ -3379,7 +3453,7 @@ mod tests {
     fn human_output_groups_by_file_merges_context_and_escapes() {
         let o = parse(&["-C", "1", "foo"]);
         let s = render(&full_reply(), &o);
-        let expected = "/r/src/a.rs (2):\n  2-  fn a() {\n  3:5:     let x = foo();\n  4:5: bar(foo);\n\n/r/b\\x1b[31m.rs (1):\n  9:1: foo\n";
+        let expected = "/r/src/a.rs (2):\n  2-  fn a() {\n  3:     let x = foo();\n  4: bar(foo);\n\n/r/b\\x1b[31m.rs (1):\n  9: foo\n";
         assert_eq!(s, expected);
         assert!(!s.contains('\u{1b}'));
     }
@@ -3490,6 +3564,37 @@ mod tests {
         assert!(notes[0].contains("showing 1 of 40+") && notes[0].contains("--offset 1"));
         assert!(notes[2].contains("stale (replay)"));
         assert!(notes[3].contains("outside_root"));
+    }
+
+    #[test]
+    fn budget_stop_states_scale_and_skips_misleading_raise_n() {
+        // Issue #165: home-wide grep read 3,472 of 761,030 files and blamed -N.
+        let notes = grep_notes(&json!({
+            "truncated": true, "files": [{}, {}, {}, {}, {}, {}, {}],
+            "total_matching_files": 7, "scan_complete": false,
+            "_acct": {"scanned": 3472, "candidates": 761030, "trigram_pruned": 0}
+        }));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0]
+                .starts_with("scan stopped at the time budget after 3,472 of 761,030 files (0.5%)"),
+            "{}",
+            notes[0]
+        );
+        assert!(!notes[0].contains("raise -N"));
+
+        // Paged truncation keeps the -N/--offset note.
+        let paged = grep_notes(&json!({
+            "truncated": true, "files": [{}], "total_files": 40, "next_offset": 1,
+            "scan_complete": false
+        }));
+        assert!(paged[0].contains("showing 1 of 40+"));
+        assert_eq!(
+            paged[1],
+            "scan stopped at the time budget; results may be incomplete"
+        );
+        assert_eq!(scan_percent(1, 100_000), "<0.1%");
+        assert_eq!(scan_percent(25, 100), "25%");
     }
 
     #[test]

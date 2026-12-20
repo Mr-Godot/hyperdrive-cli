@@ -3922,7 +3922,10 @@ pub(crate) fn run_mode_with_client(
             return Ok(0);
         }
         CommandMode::Version => {
-            writeln!(out, "{prog} {}", env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?;
+            let ver = env!("CARGO_PKG_VERSION");
+            let sha = option_env!("HYP_GIT_SHA").unwrap_or("unknown");
+            let date = option_env!("HYP_BUILD_DATE").unwrap_or("unknown");
+            writeln!(out, "{prog} {ver} ({sha}, {date})").map_err(|e| e.to_string())?;
             out.flush().map_err(|e| e.to_string())?;
             return Ok(0);
         }

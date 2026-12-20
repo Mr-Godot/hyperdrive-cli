@@ -197,6 +197,9 @@ pub(crate) fn stamp_always(reply: &mut Value, opts: &GrepOpts, scope: &Path, ctx
     if ci_omitted {
         caps.push("ci");
     }
+    if reply.get("helper_mismatch").and_then(Value::as_bool) == Some(true) {
+        caps.push("helper_mismatch");
+    }
 
     let show_artifact_count = m == 0 && !opts.include_artifacts && acct.filtered_artifacts > 0;
 

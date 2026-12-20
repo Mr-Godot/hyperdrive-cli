@@ -51,6 +51,18 @@ pub fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
 pub struct HelperClient {
     transport: platform::Transport,
     next_id: u64,
+    #[cfg(unix)]
+    explicit_sock: Option<PathBuf>,
+}
+
+fn is_protocol_mismatch_reply(reply: &Value) -> bool {
+    if reply["ok"] == true {
+        return false;
+    }
+    matches!(
+        reply["error"].as_str(),
+        Some("malformed_request" | "unknown_op" | "unsupported_op" | "invalid_protocol")
+    )
 }
 
 fn encode_request_with_id(id: u64, payload: &Value) -> Result<Vec<u8>, String> {
@@ -82,6 +94,8 @@ impl HelperClient {
         Ok(Self {
             transport,
             next_id: 1,
+            #[cfg(unix)]
+            explicit_sock: None,
         })
     }
 
@@ -92,7 +106,17 @@ impl HelperClient {
         Ok(Self {
             transport,
             next_id: 1,
+            explicit_sock: Some(sock.to_path_buf()),
         })
+    }
+
+    fn reconnect_transport(&self) -> Result<platform::Transport, String> {
+        #[cfg(unix)]
+        if let Some(sock) = &self.explicit_sock {
+            return platform::Transport::connect(sock)
+                .map_err(|e| format!("cannot connect to {}: {e}", sock.display()));
+        }
+        platform::connect_or_spawn()
     }
 
     pub fn request(&mut self, payload: Value) -> Result<Value, String> {
@@ -112,18 +136,58 @@ impl HelperClient {
             crate::wire::WireMode::Binary => crate::wire::encode_binary_request(id, payload)?,
             crate::wire::WireMode::Jsonl => encode_request_with_id(id, payload)?,
         };
-        let frame = match self.transport.exchange(&buf) {
-            Ok(frame) => frame,
+        let first_attempt = match self.transport.exchange(&buf) {
+            Ok(frame) => crate::wire::decode_any_reply(&frame),
             Err(first_err) if id > 1 => {
                 // Reconnect once if a long-lived client socket (e.g. hyperdrive-mcp) dropped
                 // between calls due to daemon restart or idle timeout.
-                let fresh = platform::connect_or_spawn().map_err(|_| first_err)?;
-                self.transport = fresh;
-                self.transport.exchange(&buf)?
+                match self.reconnect_transport() {
+                    Ok(fresh) => {
+                        self.transport = fresh;
+                        self.transport
+                            .exchange(&buf)
+                            .and_then(|f| crate::wire::decode_any_reply(&f))
+                    }
+                    Err(_) => Err(first_err),
+                }
             }
-            Err(err) => return Err(err),
+            Err(err) => Err(err),
         };
-        crate::wire::decode_any_reply(&frame)
+
+        // `#164`: When an HDB1 binary request hits an older JSON-only helper or gets a
+        // wire/protocol rejection (`malformed_request` incl. `id: null`, `unknown_op`, or
+        // frame error), immediately downgrade to newline-JSON and retry ONCE (<10 ms).
+        if wire_mode == crate::wire::WireMode::Binary {
+            let needs_jsonl_retry = match &first_attempt {
+                Err(_) => true,
+                Ok(reply) => is_protocol_mismatch_reply(reply),
+            };
+            if needs_jsonl_retry {
+                let jsonl_buf = encode_request_with_id(id, payload)?;
+                if first_attempt.is_err()
+                    && let Ok(fresh) = self.reconnect_transport()
+                {
+                    self.transport = fresh;
+                }
+                self.transport.set_legacy_jsonl();
+                let retry_res = match self.transport.exchange(&jsonl_buf) {
+                    Ok(frame) => crate::wire::decode_any_reply(&frame),
+                    Err(_) => {
+                        if let Ok(mut fresh) = self.reconnect_transport() {
+                            fresh.set_legacy_jsonl();
+                            self.transport = fresh;
+                            self.transport
+                                .exchange(&jsonl_buf)
+                                .and_then(|f| crate::wire::decode_any_reply(&f))
+                        } else {
+                            first_attempt
+                        }
+                    }
+                };
+                return retry_res;
+            }
+        }
+        first_attempt
     }
 
     /// Ensures the hidden complement index is leased and waits briefly if still building on first use.
@@ -245,6 +309,11 @@ mod platform {
             }
         }
 
+        #[inline]
+        pub fn set_legacy_jsonl(&mut self) {
+            self.legacy_jsonl = true;
+        }
+
         pub fn connect(sock: &Path) -> io::Result<Self> {
             let stream = UnixStream::connect(sock)?;
             if !same_user_peer(&stream) {
@@ -282,18 +351,33 @@ mod platform {
         }
 
         let runtime_sock = default_runtime_socket();
-        if let Ok(t) = Transport::connect(&runtime_sock) {
+        let published_hdb1 = default_cache_dir()
+            .ok()
+            .and_then(|cd| read_published_socket(&cd));
+        if let Ok(mut t) = Transport::connect(&runtime_sock) {
+            if let Some((ep_sock, supports_hdb1)) = &published_hdb1
+                && *ep_sock == runtime_sock
+                && !*supports_hdb1
+            {
+                t.legacy_jsonl = true;
+            }
             return Ok(t);
         }
         if let Some(canon_sock) = canonical_runtime_socket()
             && canon_sock != runtime_sock
-            && let Ok(t) = Transport::connect(&canon_sock)
+            && let Ok(mut t) = Transport::connect(&canon_sock)
         {
+            if let Some((ep_sock, supports_hdb1)) = &published_hdb1
+                && (*ep_sock == canon_sock || *ep_sock == runtime_sock)
+                && !*supports_hdb1
+            {
+                t.legacy_jsonl = true;
+            }
             return Ok(t);
         }
 
         let cache_dir = default_cache_dir()?;
-        if let Some((ep_sock, supports_hdb1)) = read_published_socket(&cache_dir)
+        if let Some((ep_sock, supports_hdb1)) = published_hdb1
             && let Ok(mut t) = Transport::connect(&ep_sock)
         {
             t.legacy_jsonl = !supports_hdb1;
@@ -815,6 +899,7 @@ mod platform {
                 let mut client = HelperClient {
                     transport,
                     next_id: 1,
+                    explicit_sock: Some(runtime_sock.to_path_buf()),
                 };
                 if let Ok(hello) = client.request(json!({"op": "hello"}))
                     && hello["ok"] == true
@@ -987,6 +1072,7 @@ mod platform {
                     Some(HelperClient {
                         transport: t,
                         next_id: 1,
+                        explicit_sock: Some(sock.to_path_buf()),
                     })
                 }
                 Err(e) => {
@@ -1417,6 +1503,11 @@ mod platform {
             {
                 self.legacy_jsonl
             }
+        }
+
+        #[inline]
+        pub fn set_legacy_jsonl(&mut self) {
+            self.legacy_jsonl = true;
         }
 
         fn connect(pipe: &str, expected_pid: Option<u32>, timeout: Duration) -> io::Result<Self> {
