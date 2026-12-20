@@ -449,7 +449,13 @@ const AGENT_ENV_VARS: [&str; 16] = [
 /// Whether an AI agent runs the CLI: stdout is not a terminal, one of `AGENT_ENV_VARS` is set
 /// (non-empty, not `0`), and `HYP_FORCE_HUMAN=1` is not set.
 fn agent_env_from(stdout_is_tty: bool, var: impl Fn(&str) -> Option<String>) -> bool {
-    if stdout_is_tty || var("HYP_FORCE_HUMAN").is_some_and(|v| v == "1") {
+    if var("HYP_FORCE_HUMAN").is_some_and(|v| v == "1") {
+        return false;
+    }
+    if var("ANTIGRAVITY_SOURCE_METADATA").is_some_and(|v| v.contains("\"toolCall\"")) {
+        return true;
+    }
+    if stdout_is_tty {
         return false;
     }
     AGENT_ENV_VARS
@@ -5195,6 +5201,23 @@ mod tests {
             with(&[("GROK_SESSION_ID", "sess-123")])
         ));
         assert!(!agent_env_from(true, with(&[("CLAUDECODE", "1")])));
+        assert!(agent_env_from(
+            true,
+            with(&[(
+                "ANTIGRAVITY_SOURCE_METADATA",
+                "{\"tool\":{\"toolCall\":{\"name\":\"run_command\"}}}"
+            )])
+        ));
+        assert!(!agent_env_from(
+            true,
+            with(&[
+                (
+                    "ANTIGRAVITY_SOURCE_METADATA",
+                    "{\"tool\":{\"toolCall\":{\"name\":\"run_command\"}}}"
+                ),
+                ("HYP_FORCE_HUMAN", "1")
+            ])
+        ));
         assert!(!agent_env_from(false, with(&[])));
         assert!(!agent_env_from(false, with(&[("CLAUDECODE", "")])));
         assert!(!agent_env_from(false, with(&[("CLAUDECODE", "0")])));
