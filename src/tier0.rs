@@ -895,6 +895,8 @@ fn search_with(o: &GrepOpts, scope: &Path, hidden_only: bool) -> Result<Value, S
             .clamp(1, MAX_FILESIZE),
         max_files: if o.quiet && !o.json && !o.agent {
             1
+        } else if o.output == Output::Files && !o.agent {
+            o.raw_limit().or(o.limit).unwrap_or(DEFAULT_MAX_FILES)
         } else {
             o.limit.unwrap_or(if o.agent {
                 AGENT_MAX_FILES

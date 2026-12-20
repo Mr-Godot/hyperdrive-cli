@@ -2329,6 +2329,26 @@ fn parse_root_subcommand_at(args: &[String], cwd: &Path) -> Result<CommandMode, 
                 no_wait,
             })
         }
+        other if pos.get(1).copied() == Some("content") => {
+            let root = Some(canonical_dir_at(cwd, other)?);
+            let action = match pos.get(2).copied() {
+                None | Some("status") => "status",
+                Some("on") => "on",
+                Some("off") => "off",
+                Some("rebuild") => "rebuild",
+                Some(act) => {
+                    return Err(format!(
+                        "unknown root content action '{act}' (expected status, on, off, rebuild)"
+                    ));
+                }
+            };
+            Ok(CommandMode::RootContent {
+                action,
+                root,
+                json,
+                no_wait,
+            })
+        }
         other => Err(format!(
             "unknown root subcommand '{other}' (expected list, add, remove, content)"
         )),
@@ -4376,10 +4396,25 @@ pub(crate) fn run_mode_with_client(
                 "action": action,
                 "wait": !no_wait && matches!(action, "on" | "rebuild"),
             });
-            if let Some(root) = root {
-                req["root"] = root.to_string_lossy().into_owned().into();
+            if let Some(ref r) = root {
+                req["root"] = r.to_string_lossy().into_owned().into();
             }
-            let reply = client.request_waiting_for_base(req, !no_wait)?;
+            let mut reply = client.request_waiting_for_base(req.clone(), !no_wait)?;
+            if reply["ok"] != true
+                && reply["error"].as_str() == Some("unknown_root")
+                && matches!(action, "on" | "rebuild")
+                && let Some(ref r) = root
+            {
+                let add_req = json!({
+                    "op": "root_add",
+                    "path": r.to_string_lossy(),
+                });
+                if let Ok(add_rep) = client.request(add_req)
+                    && add_rep["ok"] == true
+                {
+                    reply = client.request_waiting_for_base(req, !no_wait)?;
+                }
+            }
             if reply["ok"] != true {
                 let msg = reply["message"]
                     .as_str()

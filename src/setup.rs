@@ -98,6 +98,8 @@ pub struct SetupOpts {
     pub rules: bool,
     /// `--claude-hook`: wire native `<2ms` `hyp --claude-hook` into Claude `.claude/settings.json` `hooks.PreToolUse` (`Grep|Glob`).
     pub claude_hook: bool,
+    /// `--no-mcp`: skip writing `mcpServers` for hook-capable CLI agents (`claude`) so zero MCP tool-schema tokens are billed.
+    pub no_mcp: bool,
     /// `--print-rules`: print the idiom card and exit.
     pub print_rules: bool,
     /// `--revert` / `--uninstall`: remove Hyperdrive MCP entries, rules, hooks, shims, and links.
@@ -135,19 +137,26 @@ patch (f.. --old A --new B)+|rename Old New (code-only) [--verify 'CMD'];brief;r
 <!-- hyp:end -->
 ";
 
-/// CLI-first `<= 240` B idiom card for `.grok/AGENTS.md` (`#152`, `#159`):
-/// directs Grok to run `hyp g 'A|B' [DIR]` via shell on existing repos (`>=10` files), skip `hyp`
-/// on `<10`-file/greenfield dirs or known paths, and read bounded line spans (`limit<=180`).
+/// CLI-first `<= 240` B idiom card for `.grok/AGENTS.md` (`#152`, `#159`, `#173`):
+/// keeps native parallel `grep`/`glob`/`read_file` 1-turn batching on `>=10`-file repos, skips
+/// `<10`-file/greenfield dirs or known paths, and directs bounded reads (`limit<=180`).
 pub const GROK_RULES_BLOCK: &str = "<!-- hyp:start -->
-Search existing repos (>=10 files) via shell: `hyp g 'A|B' [DIR]` (batch terms; never run hyp on <10-file/greenfield dirs or known paths), then read bounded line spans (`limit<=180`).
+On >=10 files, batch parallel grep/glob/read_file calls in 1 turn (hyp hooks accelerate) or `hyp g 'A|B' [DIR]`; never run hyp on <10-file/greenfield dirs or known paths; read bounded (`limit<=180`).
 <!-- hyp:end -->
 ";
 
-/// Minimal `<= 240` B idiom card for `~/.claude/CLAUDE.md` (`#143`, `#144`, `#159`):
-/// qualifies `hyp` strictly for searching existing multi-file repos (`>=10` files), skips
+/// Minimal `<= 240` B idiom card for `~/.claude/CLAUDE.md` (`#143`, `#144`, `#159`, `#173`):
+/// preserves parallel `Grep`/`Glob`/`Read` 1-turn batching on `>=10`-file repos, skips
 /// `<10`-file/greenfield dirs or known paths, and directs bounded Read spans (`limit<=180`).
 pub const CLAUDE_RULES_BLOCK: &str = "<!-- hyp:start -->
-Search existing repos (>=10 files) with `hyp g 'A|B' [DIR]` (skip hyp on <10-file/greenfield dirs or known paths), then Read bounded line spans (`limit<=180`).
+On >=10 files, batch parallel Grep/Glob/Read calls in 1 turn (hyp hooks accelerate) or `hyp g 'A|B' [DIR]`; skip hyp on <10-file/greenfield dirs or known paths; Read bounded (`limit<=180`).
+<!-- hyp:end -->
+";
+
+/// Minimal `<= 240` B idiom card for Antigravity `~/.gemini/GEMINI.md` (`#172`):
+/// adds `<10`-file greenfield guard, parallel `hd_grep`/`hd_find`/`read_file` batching, and bounded `read_file` spans.
+pub const AGY_RULES_BLOCK: &str = "<!-- hyp:start -->
+On >=10 files, batch parallel hd_grep/hd_find (or `hyp g 'A|B' [DIR]`) + bounded read_file (`<=180` lines) in 1 turn; skip hyp/hd_* on <10-file/greenfield dirs or known paths.
 <!-- hyp:end -->
 ";
 
@@ -175,6 +184,7 @@ pub fn parse_setup_args(args: &[String]) -> Result<Option<SetupOpts>, String> {
             "--eager-mcp" => opts.eager_mcp = true,
             "--rules" => opts.rules = true,
             "--claude-hook" => opts.claude_hook = true,
+            "--no-mcp" => opts.no_mcp = true,
             "--print-rules" => opts.print_rules = true,
             "--revert" | "--uninstall" => opts.revert = true,
             "--agent" => {
@@ -1608,6 +1618,53 @@ fn upsert_claude_pretooluse_hook(
     Ok(STATUS_UPDATED)
 }
 
+fn upsert_agy_hooks_json(
+    path: &Path,
+    hyp_bin: Option<&Path>,
+    dry_run: bool,
+) -> Result<&'static str, String> {
+    let mut data = load_json_or_jsonc(path)?;
+    let cmd = claude_pretooluse_hook_cmd(hyp_bin);
+    let desired_inner = jobj(vec![
+        ("type", js("command")),
+        ("command", js(&cmd)),
+        ("timeout", J::Num("5".into())),
+    ]);
+    let desired_group = jobj(vec![
+        ("matcher", js("run_command|read_file")),
+        ("hooks", J::Arr(vec![desired_inner])),
+    ]);
+    let desired_entry = jobj(vec![("PostToolUse", J::Arr(vec![desired_group]))]);
+    if obj_get(&data, "hyperdrive") == Some(&desired_entry) {
+        return Ok(STATUS_ALREADY);
+    }
+    obj_set(&mut data, "hyperdrive", desired_entry);
+    if !dry_run {
+        atomic_write_text(path, &(py_dumps(&J::Obj(data)) + "\n"), 0o600)?;
+    }
+    Ok(STATUS_UPDATED)
+}
+
+fn remove_agy_hooks_json(path: &Path, dry_run: bool) -> Result<&'static str, String> {
+    if !path.is_file() {
+        return Ok(STATUS_CLEAN);
+    }
+    let mut data = load_json_or_jsonc(path)?;
+    let before = data.len();
+    data.retain(|(k, _)| k != "hyperdrive");
+    if data.len() == before {
+        return Ok(STATUS_CLEAN);
+    }
+    if !dry_run {
+        if data.is_empty() {
+            let _ = fs::remove_file(path);
+        } else {
+            atomic_write_text(path, &(py_dumps(&J::Obj(data)) + "\n"), 0o600)?;
+        }
+    }
+    Ok(STATUS_REVERTED)
+}
+
 /// Returns `true` if `stripped` is a nested sub-table header under `[[hooks.<event>]]`
 /// (such as `[[hooks.PreToolUse.hooks]]` or `[hooks.PostToolUse.env]`).
 fn is_grok_hook_subtable(stripped: &str, event: &str) -> bool {
@@ -2588,15 +2645,27 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
     let c_dir = env.dir_var("CLAUDE_CONFIG_DIR", home.join(".claude"));
     let c_json = home.join(".claude.json");
     let det = env.has_bin("claude") || c_dir.is_dir() || c_json.is_file();
+    let claude_no_mcp = opts.no_mcp
+        || std::env::var("HYP_NO_MCP")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
     if r.should_run("claude", det) {
-        let mut st = upsert_json_mcp_key(
-            &c_json,
-            "mcpServers",
-            srv_key,
-            Some(stale_key),
-            &stdio_typed,
-            r.dry,
-        )?;
+        let mut st = if claude_no_mcp {
+            if remove_json_mcp_keys(&c_json, "mcpServers", false, r.dry)? == STATUS_REVERTED {
+                STATUS_UPDATED
+            } else {
+                STATUS_ALREADY
+            }
+        } else {
+            upsert_json_mcp_key(
+                &c_json,
+                "mcpServers",
+                srv_key,
+                Some(stale_key),
+                &stdio_typed,
+                r.dry,
+            )?
+        };
         let c_settings = c_dir.join("settings.json");
         let mut targets = vec![c_json.as_path()];
         if opts.slim_tools {
@@ -3070,7 +3139,14 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
                 "gemini",
                 &["gemini", "agy"],
                 home.join(".gemini").join("GEMINI.md"),
-                HYP_RULES_BLOCK,
+                if r.results
+                    .iter()
+                    .any(|a| a.agent == "agy" && a.status != STATUS_SKIPPED)
+                {
+                    AGY_RULES_BLOCK
+                } else {
+                    HYP_RULES_BLOCK
+                },
             ),
             (
                 "grok",
@@ -3137,6 +3213,17 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
                     st = STATUS_UPDATED;
                 }
                 targets.push(pstr(&grok_toml));
+            } else if name == "gemini"
+                && r.results
+                    .iter()
+                    .any(|a| a.agent == "agy" && a.status != STATUS_SKIPPED)
+            {
+                let agy_hooks = agy_dir.join("hooks.json");
+                let hyp_p = (!env.hyp_bin.is_empty()).then(|| Path::new(env.hyp_bin.as_str()));
+                if upsert_agy_hooks_json(&agy_hooks, hyp_p, opts.dry_run)? == STATUS_UPDATED {
+                    st = STATUS_UPDATED;
+                }
+                targets.push(pstr(&agy_hooks));
             }
             rules.push(AgentResult {
                 agent: name.to_owned(),
@@ -3172,6 +3259,20 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
                 detected: g_ag.detected,
                 status: st,
                 targets: vec![pstr(&grok_toml)],
+            });
+        }
+        if let Some(a_ag) = r
+            .results
+            .iter()
+            .find(|a| a.agent == "agy" && a.status != STATUS_SKIPPED)
+        {
+            let agy_hooks = agy_dir.join("hooks.json");
+            let st = upsert_agy_hooks_json(&agy_hooks, hyp_p, opts.dry_run)?;
+            rules.push(AgentResult {
+                agent: "agy".to_owned(),
+                detected: a_ag.detected,
+                status: st,
+                targets: vec![pstr(&agy_hooks)],
             });
         }
     }
@@ -3974,15 +4075,21 @@ pub fn revert_with_env(env: &SetupEnv, opts: &RevertOpts) -> Result<RevertSummar
         home.join(".gemini").join("config"),
     );
     let agy_mcp = agy_dir.join("mcp_config.json");
+    let agy_hooks = agy_dir.join("hooks.json");
     let gem_md = home.join(".gemini").join("GEMINI.md");
     let det_agy = env.has_bin("agy")
         || home.join(".gemini").join("antigravity-cli").is_dir()
         || agy_dir.is_dir()
-        || agy_mcp.is_file();
+        || agy_mcp.is_file()
+        || agy_hooks.is_file();
     if should_run("agy", det_agy) {
         let mut rev =
             remove_json_mcp_keys(&agy_mcp, "mcpServers", false, opts.dry_run)? == STATUS_REVERTED;
         let mut targets = vec![pstr(&agy_mcp)];
+        if remove_agy_hooks_json(&agy_hooks, opts.dry_run)? == STATUS_REVERTED {
+            rev = true;
+            targets.push(pstr(&agy_hooks));
+        }
         // If `gemini` is not also selected, let `agy` clean shared `~/.gemini/GEMINI.md`.
         if !selected.is_empty()
             && !selected.contains("gemini")

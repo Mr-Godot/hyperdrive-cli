@@ -264,8 +264,20 @@ pub struct GrepOpts {
 
 const OPT_INCLUDE_SECRETS_KEY: &str = "\0hyp_opt:include_secrets";
 const OPT_THREADS_KEY: &str = "\0hyp_opt:threads";
+const OPT_RAW_LIMIT_KEY: &str = "\0hyp_opt:raw_limit";
 
 impl GrepOpts {
+    #[inline]
+    pub fn raw_limit(&self) -> Option<u64> {
+        self.resolved_scopes
+            .get(Path::new(OPT_RAW_LIMIT_KEY))
+            .and_then(|v| v.parse::<u64>().ok())
+    }
+
+    pub fn set_raw_limit(&mut self, n: u64) {
+        self.resolved_scopes
+            .insert(PathBuf::from(OPT_RAW_LIMIT_KEY), n.to_string());
+    }
     /// True when `--include-secrets` / `--no-redact` explicitly disabled secret redaction (#138).
     #[inline]
     pub fn include_secrets(&self) -> bool {
@@ -895,7 +907,9 @@ pub fn parse_grep_args_at(args: &[String], cwd: &Path) -> Result<Option<GrepOpts
                     o.before_context = Some(parse_context(val, "--before-context")?);
                 }
                 "limit" | "max-files" | "max-results" => {
-                    o.limit = Some(parse_range(val, "--limit", 1, 2_000)?);
+                    let raw_n = parse_range(val, "--limit", 1, 100_000)?;
+                    o.set_raw_limit(raw_n);
+                    o.limit = Some(raw_n.min(2_000));
                 }
                 "max-count" => o.per_file = Some(parse_range(val, "--max-count", 1, 500)?),
                 "max-columns" => {
@@ -1024,7 +1038,9 @@ pub fn parse_grep_args_at(args: &[String], cwd: &Path) -> Result<Option<GrepOpts
                 o.before_context = Some(parse_context(&next_val(&mut i, arg)?, arg)?);
             }
             "--limit" | "--max-files" | "--max-results" => {
-                o.limit = Some(parse_range(&next_val(&mut i, arg)?, arg, 1, 2_000)?);
+                let raw_n = parse_range(&next_val(&mut i, arg)?, arg, 1, 100_000)?;
+                o.set_raw_limit(raw_n);
+                o.limit = Some(raw_n.min(2_000));
             }
             "--max-count" => {
                 o.per_file = Some(parse_range(&next_val(&mut i, arg)?, arg, 1, 500)?);
@@ -1150,7 +1166,9 @@ pub fn parse_grep_args_at(args: &[String], cwd: &Path) -> Result<Option<GrepOpts
                         }
                         'N' | 'M' => {
                             let val = take_val(&mut i, ch)?;
-                            o.limit = Some(parse_range(&val, &format!("-{ch}"), 1, 2_000)?);
+                            let raw_n = parse_range(&val, &format!("-{ch}"), 1, 100_000)?;
+                            o.set_raw_limit(raw_n);
+                            o.limit = Some(raw_n.min(2_000));
                             break;
                         }
                         'm' => {
@@ -2458,6 +2476,47 @@ pub(crate) fn helper_scope(
         return Ok(ScopeOutcome::Tier0(
             "helper predates grep v2 options".into(),
         ));
+    }
+    let mut reply = reply;
+    // #168: When `-l` (`Output::Files`) is invoked with an explicit `-N > 2000` (e.g. Linux Kernel K2),
+    // auto-page the helper (`MAX_FILES = 2000` per RPC) up to `raw_limit` so file lists are not capped at 2,000.
+    if o.output == Output::Files
+        && !o.agent
+        && o.offset.is_none()
+        && let Some(target_max) = o.raw_limit()
+        && target_max > 2_000
+        && reply["truncated"].as_bool() == Some(true)
+    {
+        let mut collected = reply["files"].as_array().cloned().unwrap_or_default();
+        let mut next_offset = collected.len() as u64;
+        while (collected.len() as u64) < target_max && next_offset <= 100_000 {
+            let rem = (target_max - collected.len() as u64).min(2_000);
+            let (mut page_req, _) = build_grep_request_for_scope(o, Some(scope));
+            page_req["offset"] = next_offset.into();
+            page_req["max_files"] = rem.into();
+            let Ok(page_rep) = client.request_waiting_for_base(page_req, !o.no_wait) else {
+                break;
+            };
+            if page_rep["ok"] != true {
+                break;
+            }
+            let Some(page_files) = page_rep["files"].as_array() else {
+                break;
+            };
+            if page_files.is_empty() {
+                reply["truncated"] = false.into();
+                break;
+            }
+            let got_n = page_files.len() as u64;
+            collected.extend(page_files.iter().cloned());
+            next_offset += got_n;
+            let more = page_rep["truncated"].as_bool() == Some(true) && got_n == rem;
+            reply["truncated"] = more.into();
+            if !more {
+                break;
+            }
+        }
+        reply["files"] = Value::Array(collected);
     }
     Ok(ScopeOutcome::Reply(reply))
 }

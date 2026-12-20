@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PASSTHROUGH_CHARS: usize = 2_400;
-const INSPECTION_PASSTHROUGH_CHARS: usize = 6_000;
+const INSPECTION_PASSTHROUGH_CHARS: usize = 24_000;
 const TARGET_BODY_CHARS: usize = 2_100;
 const HEAD_KEEP_LINES: usize = 22;
 const TAIL_KEEP_LINES: usize = 32;
@@ -42,14 +42,17 @@ Behavior:
 ///
 /// Returns `None` when the output should pass through 100% untouched (`{}`).
 pub fn eval_post_tool_compact(req: &Value) -> Option<Value> {
+    let is_agy_hook = req.get("toolCall").is_some();
     let tool_name = req
         .get("tool_name")
         .or_else(|| req.get("toolName"))
+        .or_else(|| req.get("toolCall").and_then(|tc| tc.get("name")))
         .and_then(Value::as_str)?;
 
     if !matches!(
         tool_name,
         "run_terminal_command"
+            | "run_command"
             | "Bash"
             | "bash"
             | "TaskOutput"
@@ -60,8 +63,14 @@ pub fn eval_post_tool_compact(req: &Value) -> Option<Value> {
         return None;
     }
 
-    let tool_input = req.get("tool_input").or_else(|| req.get("toolInput"));
-    let tool_result = req.get("toolResult").or_else(|| req.get("tool_response"))?;
+    let tool_input = req
+        .get("tool_input")
+        .or_else(|| req.get("toolInput"))
+        .or_else(|| req.get("toolCall").and_then(|tc| tc.get("args")));
+    let tool_result = req
+        .get("toolResult")
+        .or_else(|| req.get("tool_response"))
+        .or_else(|| req.get("result"))?;
 
     if has_binary_media_block(tool_result) {
         return None;
@@ -91,10 +100,28 @@ pub fn eval_post_tool_compact(req: &Value) -> Option<Value> {
     }
 
     let compacted = compact_large_output(&raw_text, exit_code, current_dir.as_deref());
+    if is_agy_hook {
+        return Some(json!({
+            "overwriteResult": compacted
+        }));
+    }
+    let updated_output = if let Some(obj) = req.get("tool_response").and_then(Value::as_object)
+        && obj.contains_key("interrupted")
+        && obj.contains_key("stdout")
+    {
+        let mut cloned = obj.clone();
+        cloned.insert("stdout".into(), Value::String(compacted));
+        if cloned.contains_key("stderr") {
+            cloned.insert("stderr".into(), Value::String(String::new()));
+        }
+        Value::Object(cloned)
+    } else {
+        Value::String(compacted)
+    };
     Some(json!({
         "hookSpecificOutput": {
             "hookEventName": "PostToolUse",
-            "updatedToolOutput": compacted
+            "updatedToolOutput": updated_output
         }
     }))
 }
@@ -207,17 +234,56 @@ fn is_env_assignment(tok: &str) -> bool {
 }
 
 fn is_bounded_inspection_cmd(cmd: &str) -> bool {
-    let trimmed = cmd.trim_start();
-    let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("git diff")
-        || lower.starts_with("git show")
-        || lower.starts_with("sed -n")
-        || lower.starts_with("nl -ba")
-        || lower.starts_with("awk ")
-        || lower.contains("&& git diff")
-        || lower.contains("&& git show")
-        || lower.contains("&& sed -n")
-        || lower.contains("&& nl -ba")
+    let segments = split_shell_segments(cmd);
+    let mut saw_any = false;
+    for seg in segments {
+        let mut tokens = seg.split_whitespace().peekable();
+        let mut seg_exec: Option<(&str, Option<&str>)> = None;
+        while let Some(tok) = tokens.next() {
+            let clean = tok.trim_matches(['\'', '"', '(', ')']);
+            if clean.is_empty() || is_env_assignment(clean) {
+                continue;
+            }
+            let base = clean.rsplit('/').next().unwrap_or(clean);
+            if matches!(base, "cd" | "pwd" | "true" | "echo" | "printf") {
+                break;
+            }
+            if matches!(base, "env" | "sudo" | "time" | "command" | "nohup" | "exec") {
+                continue;
+            }
+            if base == "timeout" {
+                while let Some(next_tok) = tokens.peek() {
+                    if next_tok.starts_with('-') {
+                        tokens.next();
+                    } else {
+                        tokens.next();
+                        break;
+                    }
+                }
+                continue;
+            }
+            let sub = tokens.next().map(|s| s.trim_matches(['\'', '"']));
+            seg_exec = Some((base, sub));
+            break;
+        }
+        let Some((base, sub)) = seg_exec else {
+            continue;
+        };
+        saw_any = true;
+        let is_inspect = match base {
+            "sed" | "awk" | "gawk" | "nl" | "cat" | "head" | "tail" | "rg" | "grep" | "egrep"
+            | "fgrep" | "python" | "python3" | "gdb" | "valgrind" | "jq" | "stat" | "wc" => true,
+            "git" => matches!(
+                sub,
+                Some("diff" | "show" | "status" | "log" | "blame" | "grep")
+            ),
+            _ => false,
+        };
+        if !is_inspect {
+            return false;
+        }
+    }
+    saw_any
 }
 
 fn has_binary_media_block(v: &Value) -> bool {
@@ -249,6 +315,7 @@ fn extract_command<'a>(tool_input: Option<&'a Value>, tool_result: &'a Value) ->
         && let Some(c) = inp
             .get("command")
             .or_else(|| inp.get("cmd"))
+            .or_else(|| inp.get("CommandLine"))
             .and_then(Value::as_str)
     {
         return Some(c);
@@ -1076,5 +1143,69 @@ mod tests {
             }
         });
         assert!(eval_post_tool_compact(&req).is_none());
+    }
+
+    #[test]
+    fn issue_171_claude_bash_structured_output_and_172_agy_overwrite_result_and_173_inspection() {
+        let mut build = String::new();
+        for i in 0..320 {
+            build.push_str(&format!("   Compiling dep_crate_{i:03} v0.1.0\n"));
+        }
+        build.push_str("error[E0425]: cannot find value `MISSING_CONST` in this scope\n");
+        assert!(build.len() > 10_000);
+
+        // #171: Claude Code 2.1.x structured Bash tool_response preserves object envelope.
+        let claude_req = json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": "cargo test --workspace" },
+            "tool_response": {
+                "stdout": build,
+                "stderr": "error: could not compile `demo`\n",
+                "interrupted": false,
+                "isImage": false
+            }
+        });
+        let claude_rep = eval_post_tool_compact(&claude_req).expect("expected claude compaction");
+        let upd = &claude_rep["hookSpecificOutput"]["updatedToolOutput"];
+        assert!(
+            upd.is_object(),
+            "expected structured object for Claude Bash: {upd}"
+        );
+        assert_eq!(upd["interrupted"], false);
+        assert_eq!(upd["isImage"], false);
+        assert_eq!(upd["stderr"], "");
+        let c_stdout = upd["stdout"].as_str().unwrap();
+        assert!(c_stdout.contains("MISSING_CONST"));
+        assert!(c_stdout.len() < 2_600);
+
+        // #172: Antigravity (agy 1.6.x) strict protojson overwriteResult.
+        let agy_req = json!({
+            "hookEventName": "PostToolUse",
+            "toolCall": {
+                "id": "toolu_01",
+                "name": "run_command",
+                "args": { "CommandLine": "cargo test --workspace" }
+            },
+            "result": build
+        });
+        let agy_rep = eval_post_tool_compact(&agy_req).expect("expected agy compaction");
+        assert!(
+            agy_rep.get("hookSpecificOutput").is_none(),
+            "agy protojson forbids hookSpecificOutput"
+        );
+        let agy_out = agy_rep["overwriteResult"].as_str().unwrap();
+        assert!(agy_out.contains("MISSING_CONST"));
+
+        // #173 (W45-1): Intentional python3 / sed / rg inspection up to 24,000 chars passes through.
+        let inspect_body = "line_of_inspected_source_code = 42\n".repeat(400);
+        assert!(inspect_body.len() > 12_000 && inspect_body.len() < 24_000);
+        let inspect_req = json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": "cd /repo && python3 -c \"print(open('a.py').read())\"" },
+            "tool_response": { "stdout": inspect_body, "stderr": "", "interrupted": false }
+        });
+        assert!(eval_post_tool_compact(&inspect_req).is_none());
     }
 }

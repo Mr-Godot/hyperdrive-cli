@@ -19,9 +19,9 @@ const MAX_HOOK_STDIN_BYTES: usize = 512 * 1024;
 /// Minimum non-hidden workspace files before the hook intercepts `Grep`/`Glob` (`<= 8` files
 /// passes through `{}` so empty or greenfield workspaces pay 0 hook tokens).
 pub const DEFAULT_MIN_WORKSPACE_FILES: usize = 9;
-/// Hard ceiling on emitted hook text (`~1,150` tokens) so complete match sets land in Turn 1 (`#157`).
-pub const MAX_HOOK_CONTEXT_CHARS: usize = 4_600;
-const HOOK_GREP_TOKEN_BUDGET: &str = "1100";
+/// Hard ceiling on emitted hook text (`~1,400` tokens) so complete match sets land in Turn 1 (`#157`, `#173`).
+pub const MAX_HOOK_CONTEXT_CHARS: usize = 5_600;
+const HOOK_GREP_TOKEN_BUDGET: &str = "1400";
 const MAX_COUNT_WALK_DEPTH: usize = 6;
 const MAX_COUNT_WALK_DIRS: usize = 128;
 const MAX_SESSION_LEDGER_BYTES: u64 = 256 * 1024;
@@ -284,6 +284,59 @@ fn is_match_all_pattern(pattern: &str) -> bool {
     matches!(pattern.trim(), "." | ".*" | "^.+$" | "^.*$")
 }
 
+fn mentions_credential_audit_pattern(pattern: &str) -> bool {
+    let low = pattern.to_ascii_lowercase();
+    [
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "akia",
+        "asia",
+        "hf_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "private key",
+        "begin rsa",
+        "begin openssh",
+        "api_key",
+        "apikey",
+        "secret_key",
+        "access_token",
+        "refresh_token",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
+}
+
+fn append_omitted_files_hint(toon_text: &str) -> Cow<'_, str> {
+    let Some(first_line) = toon_text.lines().next() else {
+        return Cow::Borrowed(toon_text);
+    };
+    if !first_line.starts_with("# ") {
+        return Cow::Borrowed(toon_text);
+    }
+    let mut shown_files: Option<u64> = None;
+    let mut total_files: Option<u64> = None;
+    for tok in first_line.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("files=") {
+            shown_files = v.parse::<u64>().ok();
+        } else if let Some(v) = tok.strip_prefix("tf=") {
+            total_files = v.parse::<u64>().ok();
+        }
+    }
+    if let (Some(f), Some(tf)) = (shown_files, total_files)
+        && tf > f
+    {
+        let omitted = tf - f;
+        let note = format!(
+            "\n# +{omitted} more matching files ({f}/{tf} shown); narrow path or use output_mode=\"files_with_matches\" for all {tf} paths"
+        );
+        return Cow::Owned(format!("{}{note}", toon_text.trim_end()));
+    }
+    Cow::Borrowed(toon_text)
+}
+
 /// Returns `true` when `glob` names a specific leaf filename without wildcards (e.g. `bottle.py`,
 /// `**/query.py`, `**/related_descriptors.py`), so `-m 15` is safe without directory fan-out (`G1-157A`).
 fn glob_targets_single_leaf_file(glob: &str) -> bool {
@@ -390,7 +443,7 @@ fn build_grep_argv(
             argv.push(HOOK_GREP_TOKEN_BUDGET.to_owned());
             if is_single_file || glob_opt.is_some_and(glob_targets_single_leaf_file) {
                 argv.push("-m".to_owned());
-                argv.push("15".to_owned());
+                argv.push("30".to_owned());
             }
         }
         Some(_) => return None,
@@ -439,11 +492,16 @@ fn build_grep_argv(
         argv.push(g.to_owned());
     }
 
-    if mentions_hidden_dotfile(pattern)
+    let is_cred_audit = mentions_credential_audit_pattern(pattern);
+    if is_cred_audit
+        || mentions_hidden_dotfile(pattern)
         || path_opt.is_some_and(mentions_hidden_dotfile)
         || glob_opt.is_some_and(mentions_hidden_dotfile)
     {
         argv.push("-.".to_owned());
+    }
+    if is_cred_audit {
+        argv.push("--include-secrets".to_owned());
     }
 
     argv.push("--".to_owned());
@@ -815,7 +873,46 @@ fn extract_read_result_text(val: Option<&Value>) -> Option<String> {
 
 fn path_has_hidden_agent_dir(path: &Path) -> bool {
     path.components().any(|c| {
-        matches!(c, Component::Normal(seg) if seg.to_str().is_some_and(|s| s.starts_with(".grok") || s.starts_with(".claude")))
+        matches!(
+            c,
+            Component::Normal(seg)
+                if seg.to_str().is_some_and(|s| {
+                    s.starts_with(".grok") || s.starts_with(".claude") || s.starts_with(".gemini")
+                })
+        )
+    })
+}
+
+fn wrap_post_read_output(req: &Value, replacement: String) -> Value {
+    if req.get("toolCall").is_some() {
+        return json!({
+            "overwriteResult": replacement
+        });
+    }
+    if let Some(obj) = req.get("tool_response").and_then(Value::as_object)
+        && let Some(file_obj) = obj.get("file").and_then(Value::as_object)
+        && file_obj.contains_key("content")
+    {
+        let mut cloned = obj.clone();
+        let mut cloned_file = file_obj.clone();
+        let line_count = replacement.lines().count().max(1);
+        cloned_file.insert("content".into(), Value::String(replacement));
+        if cloned_file.contains_key("numLines") {
+            cloned_file.insert("numLines".into(), json!(line_count));
+        }
+        cloned.insert("file".into(), Value::Object(cloned_file));
+        return json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "updatedToolOutput": Value::Object(cloned),
+            }
+        });
+    }
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUse",
+            "updatedToolOutput": replacement,
+        }
     })
 }
 
@@ -970,6 +1067,7 @@ fn eval_post_read_hook(
         .and_then(Value::as_str)
         .or_else(|| tool_input.get("file_path").and_then(Value::as_str))
         .or_else(|| tool_input.get("path").and_then(Value::as_str))
+        .or_else(|| tool_input.get("Path").and_then(Value::as_str))
         .or_else(|| tool_input.get("target_file").and_then(Value::as_str))
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -990,6 +1088,14 @@ fn eval_post_read_hook(
     {
         return json!({});
     }
+    if tool_input
+        .get("ByteOffset")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        > 0
+    {
+        return json!({});
+    }
     let Some(rendered_text) = extract_read_result_text(tool_result) else {
         return json!({});
     };
@@ -1005,9 +1111,19 @@ fn eval_post_read_hook(
 
     let offset = tool_input
         .get("offset")
+        .or_else(|| tool_input.get("StartLine"))
         .and_then(Value::as_u64)
         .unwrap_or(1);
-    let limit = tool_input.get("limit").and_then(Value::as_u64).unwrap_or(0);
+    let limit = tool_input
+        .get("limit")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            tool_input
+                .get("EndLine")
+                .and_then(Value::as_u64)
+                .map(|end| end.saturating_sub(offset.max(1)) + 1)
+        })
+        .unwrap_or(0);
     let rendered_chars = rendered_text.chars().count();
 
     let enc_path = encode_tsv_field(&canon_path.to_string_lossy());
@@ -1042,12 +1158,7 @@ fn eval_post_read_hook(
             limit,
             size_bytes
         );
-        return json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PostToolUse",
-                "updatedToolOutput": msg,
-            }
-        });
+        return wrap_post_read_output(req, msg);
     }
 
     // Check 2 (G1-159B..C): First-touch unbounded large in-workspace code-file X-Ray.
@@ -1076,12 +1187,7 @@ fn eval_post_read_hook(
                 "{head90}\n--- [hyp structural X-Ray outline of remaining lines (file={size_bytes}B, {}L)] ---\n{outline}\n[Call Read/read_file with explicit offset & limit<=200 on target lines before editing, or re-read unbounded once more for full text]",
                 disk_lines.len()
             );
-            return json!({
-                "hookSpecificOutput": {
-                    "hookEventName": "PostToolUse",
-                    "updatedToolOutput": xray_string,
-                }
-            });
+            return wrap_post_read_output(req, xray_string);
         }
     }
 
@@ -1103,14 +1209,22 @@ pub fn eval_hook_json(opts: ClaudeHookOpts, stdin_bytes: &[u8]) -> Value {
         Some("PostToolUse") | Some("post_tool_use") => HookEvent::PostToolUse,
         Some(_) => return json!({}),
     };
-    let Some(raw_tool_name) = non_empty_str_field(&req, "tool_name", "toolName") else {
+    let Some(raw_tool_name) = non_empty_str_field(&req, "tool_name", "toolName").or_else(|| {
+        req.get("toolCall")
+            .and_then(|tc| tc.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }) else {
         return json!({});
     };
     let tool_input_opt = req
         .get("tool_input")
         .or_else(|| req.get("toolInput"))
+        .or_else(|| req.get("toolCall").and_then(|tc| tc.get("args")))
         .and_then(Value::as_object);
     let session_id = non_empty_str_field(&req, "session_id", "sessionId")
+        .or_else(|| non_empty_str_field(&req, "conversationId", "conversation_id"))
         .map(str::to_owned)
         .or_else(|| {
             env::var("GROK_SESSION_ID")
@@ -1123,8 +1237,22 @@ pub fn eval_hook_json(opts: ClaudeHookOpts, stdin_bytes: &[u8]) -> Value {
                 .ok()
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            env::var("ANTIGRAVITY_CONVERSATION_ID")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
         });
+    let agy_ws_first = req
+        .get("workspacePaths")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let cwd_buf = non_empty_str_field(&req, "cwd", "workspaceRoot")
+        .or(agy_ws_first)
         .map(PathBuf::from)
         .or_else(|| {
             env::var("GROK_WORKSPACE_ROOT")
@@ -1136,6 +1264,7 @@ pub fn eval_hook_json(opts: ClaudeHookOpts, stdin_bytes: &[u8]) -> Value {
         .or_else(|| env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
     let workspace_root = non_empty_str_field(&req, "workspaceRoot", "cwd")
+        .or(agy_ws_first)
         .map(PathBuf::from)
         .or_else(|| {
             env::var("GROK_WORKSPACE_ROOT")
@@ -1151,7 +1280,10 @@ pub fn eval_hook_json(opts: ClaudeHookOpts, stdin_bytes: &[u8]) -> Value {
             let Some(tool_input) = tool_input_opt else {
                 return json!({});
             };
-            let tool_result = req.get("toolResult").or_else(|| req.get("tool_response"));
+            let tool_result = req
+                .get("toolResult")
+                .or_else(|| req.get("tool_response"))
+                .or_else(|| req.get("result"));
             return eval_post_read_hook(
                 &req,
                 tool_input,
@@ -1265,7 +1397,8 @@ pub fn eval_hook_json(opts: ClaudeHookOpts, stdin_bytes: &[u8]) -> Value {
         return json!({});
     }
 
-    let toon_text = String::from_utf8_lossy(&out_bytes);
+    let raw_toon = String::from_utf8_lossy(&out_bytes);
+    let toon_text = append_omitted_files_hint(&raw_toon);
     format_hook_reply(opts.effective_mode(), tool_name, tool_input, &toon_text)
 }
 
@@ -1335,10 +1468,10 @@ mod tests {
             ]
         );
 
-        // G1-157A: `-m 15` activates ONLY on single regular file or specific leaf filename glob.
+        // G1-157A / W45-3: `-m 30` activates ONLY on single regular file or specific leaf filename glob.
         let single_argv = build_grep_argv(&g, true, true).unwrap();
         assert!(
-            single_argv.windows(2).any(|w| w == ["-m", "15"]),
+            single_argv.windows(2).any(|w| w == ["-m", "30"]),
             "{single_argv:?}"
         );
         let leaf_glob = serde_json::from_value::<Map<String, Value>>(json!({
@@ -1348,9 +1481,19 @@ mod tests {
         .unwrap();
         let leaf_argv = build_grep_argv(&leaf_glob, true, false).unwrap();
         assert!(
-            leaf_argv.windows(2).any(|w| w == ["-m", "15"]),
+            leaf_argv.windows(2).any(|w| w == ["-m", "30"]),
             "{leaf_argv:?}"
         );
+        let cred_q = serde_json::from_value::<Map<String, Value>>(json!({
+            "pattern": "ghp_[A-Za-z0-9]{20,}|AKIA"
+        }))
+        .unwrap();
+        let cred_argv = build_grep_argv(&cred_q, true, false).unwrap();
+        assert!(
+            cred_argv.contains(&"--include-secrets".to_owned()),
+            "{cred_argv:?}"
+        );
+        assert!(cred_argv.contains(&"-.".to_owned()), "{cred_argv:?}");
         let wild_glob = serde_json::from_value::<Map<String, Value>>(json!({
             "pattern": "foo",
             "glob": "*.py"
