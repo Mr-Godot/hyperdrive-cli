@@ -3142,6 +3142,10 @@ pub fn setup_with_env(env: &SetupEnv, opts: &SetupOpts) -> Result<SetupSummary, 
                 if r.results
                     .iter()
                     .any(|a| a.agent == "agy" && a.status != STATUS_SKIPPED)
+                    && !r
+                        .results
+                        .iter()
+                        .any(|a| a.agent == "gemini" && a.status != STATUS_SKIPPED)
                 {
                     AGY_RULES_BLOCK
                 } else {
