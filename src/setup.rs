@@ -149,7 +149,7 @@ On >=10 files, batch parallel grep/glob/read_file calls in 1 turn (hyp hooks acc
 /// preserves parallel `Grep`/`Glob`/`Read` 1-turn batching on `>=10`-file repos, skips
 /// `<10`-file/greenfield dirs or known paths, and directs bounded Read spans (`limit<=180`).
 pub const CLAUDE_RULES_BLOCK: &str = "<!-- hyp:start -->
-On >=10 files, batch parallel Grep/Glob/Read calls in 1 turn (hyp hooks accelerate) or `hyp g 'A|B' [DIR]`; skip hyp on <10-file/greenfield dirs or known paths; Read bounded (`limit<=180`).
+On >=10 files, search via Bash with `hyp g 'A|B' [DIR]` or `hyp --files -g '*.py'` (not grep/rg/find; skip hyp on <10-file/greenfield dirs or known paths) and Read bounded (`limit<=180`).
 <!-- hyp:end -->
 ";
 
