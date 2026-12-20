@@ -4406,7 +4406,7 @@ pub(crate) fn run_mode_with_client(
                 && let Some(ref r) = root
             {
                 let add_req = json!({
-                    "op": "root_add",
+                    "op": "add_root",
                     "path": r.to_string_lossy(),
                 });
                 if let Ok(add_rep) = client.request(add_req)
